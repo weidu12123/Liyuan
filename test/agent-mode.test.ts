@@ -230,8 +230,10 @@ test("多项目物理隔离：第二个项目绝对禁止读取或修改第一�
 		assert.equal(sandboxVerdict("read", { path: join(chat1.dir, "会话", "a.jsonl") }, scope2, grants).kind, "deny");
 		assert.equal(sandboxVerdict("read", { path: join(chat1.dir, "历史", "检查点.jsonl") }, scope2, grants).kind, "deny");
 
-		// 列出对话总根（探测其他项目）：拒绝
+		// 列出对话总根（探测其他项目）：扮演对话 / 写作对话 / 旧对话 一律拒绝
 		assert.equal(sandboxVerdict("ls", { path: join(cardDir, "对话") }, scope2, grants).kind, "deny");
+		assert.equal(sandboxVerdict("ls", { path: join(cardDir, "扮演对话") }, scope2, grants).kind, "deny");
+		assert.equal(sandboxVerdict("ls", { path: join(cardDir, "写作对话") }, scope2, grants).kind, "deny");
 
 		// 读写 chat2 自己的正文与项目记忆资产（含相对路径）：放行
 		assert.equal(sandboxVerdict("read", { path: join(chat2.dir, "正文", "001-长街.md") }, scope2, grants).kind, "allow");
@@ -274,7 +276,7 @@ test("多项目物理隔离：第二个项目绝对禁止读取或修改第一�
 		const lsFiltered = filterSandboxResultText(
 			"ls",
 			{ path: "cards/某卡" },
-			"某卡.json\nAGENTS.md\n对话/\n记忆/\n创作/",
+			"某卡.json\nAGENTS.md\n扮演对话/\n写作对话/\n对话/\n记忆/\n创作/",
 			scope2,
 		);
 		assert.equal(lsFiltered, "某卡.json\nAGENTS.md\n创作/");
@@ -282,18 +284,18 @@ test("多项目物理隔离：第二个项目绝对禁止读取或修改第一�
 		const findFiltered = filterSandboxResultText(
 			"find",
 			{ path: "cards/某卡" },
-			`某卡.json\n对话/${chat1.id}/正文/001-初雪.md\n对话/${chat2.id}/正文/001-长街.md\n记忆/常驻摘要.md`,
+			`某卡.json\n写作对话/${chat1.id}/正文/001-初雪.md\n写作对话/${chat2.id}/正文/001-长街.md\n记忆/常驻摘要.md`,
 			scope2,
 		);
-		assert.equal(findFiltered, `某卡.json\n对话/${chat2.id}/正文/001-长街.md`);
+		assert.equal(findFiltered, `某卡.json\n写作对话/${chat2.id}/正文/001-长街.md`);
 
 		const grepFiltered = filterSandboxResultText(
 			"grep",
 			{ path: "cards/某卡" },
-			`对话/${chat1.id}/正文/001-初雪.md:1: 项目1机密\n对话/${chat1.id}/正文/001-初雪.md-2- 上下文\n对话/${chat2.id}/正文/001-长街.md:1: 项目2公开\n记忆/记忆.md:3: 旧卡根记忆`,
+			`写作对话/${chat1.id}/正文/001-初雪.md:1: 项目1机密\n写作对话/${chat1.id}/正文/001-初雪.md-2- 上下文\n写作对话/${chat2.id}/正文/001-长街.md:1: 项目2公开\n记忆/记忆.md:3: 旧卡根记忆`,
 			scope2,
 		);
-		assert.equal(grepFiltered, `对话/${chat2.id}/正文/001-长街.md:1: 项目2公开`);
+		assert.equal(grepFiltered, `写作对话/${chat2.id}/正文/001-长街.md:1: 项目2公开`);
 
 		// 项目目录内调用 ls 时，自动隐藏内部托管文件与目录（面板.json/世界状态.json/会话/历史/助手/向量记忆），只展示干净的项目资产
 		const chatLsFiltered = filterSandboxResultText(

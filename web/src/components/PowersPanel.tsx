@@ -478,22 +478,31 @@ function McpSection({ toast }: { toast: (level: "info" | "warning" | "error", te
 	);
 }
 
-export function PowersPanel({ toast }: { toast: (level: "info" | "warning" | "error", text: string) => void }) {
-	const [tab, setTab] = useState<"skills" | "mcp">("skills");
+export function PowersPanel({
+	toast,
+	section = "all",
+}: {
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+	section?: "all" | "skills" | "mcp";
+}) {
+	const [tab, setTab] = useState<"skills" | "mcp">(section === "mcp" ? "mcp" : "skills");
+	const activeTab: "skills" | "mcp" = section === "all" ? tab : section;
 
 	return (
 		<div className="panel-body">
-			<div className="seg-row seg-tabs">
-				<button className={`seg ${tab === "skills" ? "active" : ""}`} onClick={() => setTab("skills")}>
-					{t("技能")}
-				</button>
-				<button className={`seg ${tab === "mcp" ? "active" : ""}`} onClick={() => setTab("mcp")}>
-					MCP
-				</button>
-			</div>
+			{section === "all" && (
+				<div className="seg-row seg-tabs">
+					<button className={`seg ${activeTab === "skills" ? "active" : ""}`} onClick={() => setTab("skills")}>
+						{t("技能")}
+					</button>
+					<button className={`seg ${activeTab === "mcp" ? "active" : ""}`} onClick={() => setTab("mcp")}>
+						MCP
+					</button>
+				</div>
+			)}
 
-			{tab === "skills" && <SkillLibrary toast={toast} />}
-			{tab === "mcp" && <McpSection toast={toast} />}
+			{activeTab === "skills" && <SkillLibrary toast={toast} />}
+			{activeTab === "mcp" && <McpSection toast={toast} />}
 		</div>
 	);
 }

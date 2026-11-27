@@ -18,8 +18,8 @@ import { type DenylistRule, matchDenylist, normalizeCommand, readDenylistRules }
 import type { ConversationEntry } from "./conversation-mode.ts";
 import { mountedLorebookPaths } from "./lorebook.ts";
 import {
+	ALL_CHATS_DIRS,
 	CARDS_ROOT,
-	CHATS_DIR,
 	CHAT_BTW_SESSIONS_DIR,
 	CHAT_DOCS_MEMORY_DIR,
 	CHAT_HISTORY_DIR,
@@ -31,8 +31,8 @@ import {
 	CHAT_WORLDLINE_FILE,
 	SHARED_LIBRARY_DIRS,
 	cardsRoot,
-	chatsRoot,
 	insidePath,
+	isChatsRootDirName,
 } from "./paths.ts";
 
 /** pi 原生工具 → 访问类别。键集＝工作模式开放的原生工具清单（stage/authoring.ts 从这里派生）。 */
@@ -223,10 +223,10 @@ function isOtherChatPath(cardDir: string | undefined, currentChatDir: string | u
 	const rel = relative(cardRoot, target);
 	if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) return false;
 	const segs = rel.split(sep);
-	if (segs[0] !== CHATS_DIR) return false;
-	// 目标就在 "对话" 目录本身（例如 ls 对话，列出所有子项目）
+	if (!isChatsRootDirName(segs[0]!)) return false;
+	// 目标就在 "扮演对话 / 写作对话 / 对话" 目录本身（例如 ls 扮演对话，列出所有子项目）
 	if (segs.length === 1) return true;
-	const targetChatDir = join(cardRoot, segs[0], segs[1]);
+	const targetChatDir = join(cardRoot, segs[0]!, segs[1]!);
 	// 目标属于其他子项目
 	return targetChatDir !== currentRoot && !insidePath(currentRoot, target);
 }
@@ -269,7 +269,7 @@ export function harnessManagedPath(cardDir: string | undefined, target: string):
 	const rel = relative(realExisting(cardDir), target);
 	if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) return false;
 	const segs = rel.split(sep);
-	if (segs[0] !== CHATS_DIR || segs.length < 3) return false;
+	if (!isChatsRootDirName(segs[0]!) || segs.length < 3) return false;
 	if (HARNESS_MANAGED_CHAT_DIRS.has(segs[2]!)) return true;
 	if (segs.length === 3 && HARNESS_MANAGED_CHAT_FILES.has(segs[2]!)) return true;
 	return false;
@@ -425,7 +425,7 @@ function boostRecursiveLimitIfNeeded(tool: string, input: Record<string, unknown
 	const target = sandboxTarget(tool, input, scope);
 	if (!target) return;
 	const targetAbs = realExisting(target);
-	if (!insidePath(targetAbs, realExisting(chatsRoot(scope.cardDir)))) return;
+	if (!ALL_CHATS_DIRS.some((d) => insidePath(targetAbs, realExisting(join(scope.cardDir!, d))))) return;
 	const defaultLimit = tool === "find" ? 1000 : 100;
 	const orig = typeof input.limit === "number" && input.limit > 0 ? input.limit : defaultLimit;
 	requestedLimitOf.set(input, orig);

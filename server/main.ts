@@ -165,7 +165,7 @@ import { DISCUSSION_SUMMARY_TYPE } from "../src/stage/discussion.ts";
 import { chatDirOf, chatSessionsDirOf, insidePath, sameCardPath } from "../src/paths.ts";
 import { readSessionCardInfo } from "../src/session-scan.ts";
 import { getUiLocale, t } from "../src/i18n/index.ts";
-import { cardFileIn, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isInternalChatWorkspacePath, listChatMarkdownAssets, loadCardConfig, mergeCardConfig, resolveCardSpace } from "../src/cardspace.ts";
+import { cardFileIn, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isInternalChatWorkspacePath, listChatMarkdownAssets, loadCardConfig, mergeCardConfig, migrateLegacyCardChats, resolveCardSpace } from "../src/cardspace.ts";
 import { chatSessionsOf, chatsOfCard, ensureStorySessionDir, newChatSessionDir, storySessionTarget } from "../src/story-guide.ts";
 import { alreadyMigrated, applyCardMigration, migrateLegacyCardMemoryToChatAssets, planCardMigration, planOrphanSessions, promoteStagedCard } from "../src/migrate-cards.ts";
 import {
@@ -271,6 +271,9 @@ if (!alreadyMigrated(cwd)) {
 		}
 		for (const line of migrateLegacyCardMemoryToChatAssets(cwd)) {
 			console.log(`[liyuan] 资产迁移 ${line}`); // i18n-ignore：终端日志
+		}
+		for (const line of migrateLegacyCardChats(cwd)) {
+			console.log(`[liyuan] 对话目录迁移 ${line}`); // i18n-ignore：终端日志
 		}
 	} catch (err) {
 		console.error(`[liyuan] 收散会话失败：${err instanceof Error ? err.message : String(err)}`); // i18n-ignore：终端日志

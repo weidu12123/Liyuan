@@ -26,6 +26,7 @@ import { copyPathSafe } from "./fs-copy.ts";
 import { readJsonFile } from "./jsonio.ts";
 import { buildZipBuffer, extractZipFile } from "./ziplite.ts";
 import {
+	ALL_CHATS_DIRS,
 	CARD_CONFIG_FILE,
 	CARDS_ROOT,
 	CHAT_BTW_SESSIONS_DIR,
@@ -40,7 +41,9 @@ import {
 	CHAT_STORY_DIR,
 	CHAT_SUMMARY_FILE,
 	CHAT_WORLDLINE_FILE,
+	CHATS_AGENT_DIR,
 	CHATS_DIR,
+	CHATS_RP_DIR,
 	cardDirOf,
 	cardsRoot,
 	chatDirOf,
@@ -51,6 +54,8 @@ import {
 	chatsRoot,
 	dir,
 	folderSafe,
+	isChatsRootDirName,
+	resolveExistingChatDir,
 } from "./paths.ts";
 import type { RpConfig } from "./types.ts";
 
@@ -213,7 +218,7 @@ export function readChatMeta(cardDir: string, chatId: string): ChatMeta | null {
 }
 
 export function writeChatMeta(cardDir: string, chatId: string, meta: ChatMeta): void {
-	const dirAbs = chatDirOf(cardDir, chatId);
+	const dirAbs = chatDirOf(cardDir, chatId, meta.mode === "agent" ? "agent" : "rp");
 	mkdirSync(dirAbs, { recursive: true });
 	writeFileSync(join(dirAbs, CHAT_META_FILE), `${JSON.stringify(meta, null, "\t")}\n`, "utf8");
 }
@@ -281,7 +286,6 @@ export function exportChatZip(cardDir: string, chatId: string): { data: Buffer; 
  * 临时目录放在卡文件夹内（同盘 rename，不撞跨盘 EXDEV）；`对话/` 只收正式项目，不受污染。
  */
 export function importChatZip(cardDir: string, zip: Buffer, currentCardRef: string): { chatId: string; fileCount: number } {
-	if (!existsSync(chatsRoot(cardDir))) mkdirSync(chatsRoot(cardDir), { recursive: true });
 	const tmp = join(cardDir, `.chat-import-${randomBytes(4).toString("hex")}`);
 	try {
 		const zipPath = join(tmp, "in.zip");
@@ -308,9 +312,18 @@ export function importChatZip(cardDir: string, zip: Buffer, currentCardRef: stri
 		if (!existsSync(join(root, CHAT_SESSIONS_DIR)) && !existsSync(join(root, CHAT_META_FILE))) {
 			throw new Error(t("不是子项目包（找不到 会话/ 或 对话.json）"));
 		}
+		let importedMode: "rp" | "agent" = "rp";
+		try {
+			const metaRaw = readJsonFile(join(root, CHAT_META_FILE)) as Partial<ChatMeta>;
+			if (metaRaw?.mode === "agent") importedMode = "agent";
+		} catch {
+			/* ignore */
+		}
+		const targetRoot = chatsRoot(cardDir, importedMode);
+		if (!existsSync(targetRoot)) mkdirSync(targetRoot, { recursive: true });
 		let chatId = newChatId();
-		while (existsSync(join(chatsRoot(cardDir), chatId))) chatId = newChatId();
-		const dest = join(chatsRoot(cardDir), chatId);
+		while (resolveExistingChatDir(cardDir, chatId)) chatId = newChatId();
+		const dest = join(targetRoot, chatId);
 		renameSync(root, dest);
 		mkdirSync(join(dest, CHAT_SESSIONS_DIR), { recursive: true }); // 空项目包没有会话目录：补上
 		rmSync(join(dest, "chat-manifest.json"), { force: true }); // 包元数据不进项目目录
@@ -373,9 +386,9 @@ function lastCardNameOf(lines: string[]): string {
 }
 
 /** 一个子项目的现状（会话数与最近活动时间取自会话目录，元数据缺失也照样列出） */
-export function chatInfo(cardDir: string, chatId: string): ChatInfo {
-	const dirAbs = chatDirOf(cardDir, chatId);
-	const sessionsDir = chatSessionsDirOf(cardDir, chatId);
+export function chatInfo(cardDir: string, chatId: string, knownDir?: string): ChatInfo {
+	const dirAbs = knownDir ?? chatDirOf(cardDir, chatId);
+	const sessionsDir = join(dirAbs, CHAT_SESSIONS_DIR);
 	let sessionCount = 0;
 	let modified = 0;
 	try {
@@ -395,39 +408,113 @@ export function chatInfo(cardDir: string, chatId: string): ChatInfo {
 			modified = 0;
 		}
 	}
-	const meta = readChatMeta(cardDir, chatId) ?? { createdAt: "" };
+	const rawMeta = readChatMeta(cardDir, chatId) ?? { createdAt: "" };
+	const inferredAgent = basename(dirname(dirAbs)) === CHATS_AGENT_DIR;
+	const meta: ChatMeta = inferredAgent && rawMeta.mode !== "agent" ? { ...rawMeta, mode: "agent" } : rawMeta;
 	return { id: chatId, dir: dirAbs, sessionsDir, meta, sessionCount, modified };
 }
 
-/** 本卡的全部子项目，按最近活动倒序 */
+/** 本卡的全部子项目（跨 扮演对话 / 写作对话 / 兼容旧 对话），按最近活动倒序 */
 export function listChats(cardDir: string): ChatInfo[] {
-	const root = chatsRoot(cardDir);
-	if (!existsSync(root)) return [];
 	const out: ChatInfo[] = [];
-	for (const id of readdirSync(root)) {
+	const seen = new Set<string>();
+	for (const rootName of ALL_CHATS_DIRS) {
+		const root = join(cardDir, rootName);
+		if (!existsSync(root)) continue;
+		let names: string[];
 		try {
-			if (!statSync(join(root, id)).isDirectory()) continue;
+			names = readdirSync(root);
 		} catch {
 			continue;
 		}
-		out.push(chatInfo(cardDir, id));
+		for (const id of names) {
+			if (seen.has(id)) continue;
+			const full = join(root, id);
+			try {
+				if (!statSync(full).isDirectory()) continue;
+			} catch {
+				continue;
+			}
+			seen.add(id);
+			out.push(chatInfo(cardDir, id, full));
+		}
 	}
 	// 最近活动倒序；时间戳并列（同一毫秒写入）时按 id 倒序兜底——id 本身就是可排序的时间戳，
 	// 不给兜底的话顺序由 readdir 决定，同一份磁盘上两次调用可能不一样。
 	return out.sort((a, b) => b.modified - a.modified || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 }
 
-/** 建一个新的子项目（＝「完全新开对话」）：目录 + 会话目录 + 元数据 */
+/** 建一个新的子项目（＝「完全新开对话」）：按模式落入 扮演对话/ 或 写作对话/ */
 export function createChat(cardDir: string, opts?: { id?: string; name?: string; now?: Date; mode?: "agent" }): ChatInfo {
 	const now = opts?.now ?? new Date();
 	const id = opts?.id ?? newChatId(now);
-	const cDir = chatDirOf(cardDir, id);
-	mkdirSync(chatSessionsDirOf(cardDir, id), { recursive: true });
+	const chatMode: "rp" | "agent" = opts?.mode === "agent" ? "agent" : "rp";
+	const cDir = chatDirOf(cardDir, id, chatMode);
+	mkdirSync(chatSessionsDirOf(cardDir, id, chatMode), { recursive: true });
 	mkdirSync(chatMemoryDocsDirOf(cDir), { recursive: true });
 	// agent 子项目：稿子目录与快照仓一开始就在（docs/PLAN-AGENT-CODING.md §三），打开目录就能看见项目的形状
-	if (opts?.mode === "agent") for (const d of [CHAT_STORY_DIR, CHAT_HISTORY_DIR]) mkdirSync(join(cDir, d), { recursive: true });
-	writeChatMeta(cardDir, id, { createdAt: now.toISOString(), ...(opts?.name ? { name: opts.name } : {}), ...(opts?.mode === "agent" ? { mode: "agent" } : {}) });
-	return chatInfo(cardDir, id);
+	if (chatMode === "agent") for (const d of [CHAT_STORY_DIR, CHAT_HISTORY_DIR]) mkdirSync(join(cDir, d), { recursive: true });
+	writeChatMeta(cardDir, id, { createdAt: now.toISOString(), ...(opts?.name ? { name: opts.name } : {}), ...(chatMode === "agent" ? { mode: "agent" } : {}) });
+	return chatInfo(cardDir, id, cDir);
+}
+
+/**
+ * 启动期一次性迁移：把历史 `cards/<卡>/对话/<id>` 按模式拆入 `扮演对话/<id>` 与 `写作对话/<id>`。
+ * 幂等、不覆盖已有目标，搬空后清理空 `对话/` 目录。
+ */
+export function migrateLegacyCardChats(cwd: string): string[] {
+	const log: string[] = [];
+	for (const space of listCardSpaces(cwd)) {
+		const legacyRoot = join(space.dir, CHATS_DIR);
+		if (!existsSync(legacyRoot)) continue;
+		let entries: string[];
+		try {
+			entries = readdirSync(legacyRoot);
+		} catch {
+			continue;
+		}
+		let moved = 0;
+		for (const id of entries) {
+			const src = join(legacyRoot, id);
+			try {
+				if (!statSync(src).isDirectory()) continue;
+			} catch {
+				continue;
+			}
+			let isAgent = false;
+			try {
+				const raw = readJsonFile(join(src, CHAT_META_FILE)) as Partial<ChatMeta>;
+				isAgent = raw?.mode === "agent";
+			} catch {
+				/* 按扮演对话兜底 */
+			}
+			const targetRootName = isAgent ? CHATS_AGENT_DIR : CHATS_RP_DIR;
+			const targetRoot = join(space.dir, targetRootName);
+			const dest = join(targetRoot, id);
+			if (existsSync(dest)) continue;
+			try {
+				mkdirSync(targetRoot, { recursive: true });
+				try {
+					renameSync(src, dest);
+				} catch (err) {
+					const code = (err as { code?: string }).code;
+					if (code !== "EXDEV" && code !== "EPERM") throw err;
+					copyPathSafe(src, dest);
+					rmSync(src, { recursive: true, force: true });
+				}
+				moved += 1;
+			} catch (err) {
+				log.push(`${space.folder}/${id} 迁移失败：${err instanceof Error ? err.message : String(err)}`); // i18n-ignore：终端日志
+			}
+		}
+		if (moved > 0) log.push(`${space.folder}：已归类 ${moved} 个历史项目到 扮演对话 / 写作对话`); // i18n-ignore：终端日志
+		try {
+			if (readdirSync(legacyRoot).length === 0) rmSync(legacyRoot, { recursive: true, force: true });
+		} catch {
+			/* ignore */
+		}
+	}
+	return log;
 }
 
 /** 最近活动的子项目（没有则 null——调用方决定是建一个还是报错） */
@@ -452,18 +539,19 @@ export function chatDirOfSessionDir(sessionDir: string | undefined): string | nu
 	return parent && parent !== norm ? parent : null;
 }
 
-/** 会话目录所属子项目的形态：`agent` 子项目返回 "agent"；扮演子项目、老布局、内存会话返回 undefined */
+/** 会话目录所属子项目的形态：`写作对话/` 目录或 meta.mode="agent" 返回 "agent"；其余返回 undefined */
 export function chatModeOfSessionDir(sessionDir: string | undefined): "agent" | undefined {
 	const chatDir = chatDirOfSessionDir(sessionDir);
 	const cardDir = chatDir ? cardDirOfChatDir(chatDir) : null;
 	if (!chatDir || !cardDir) return undefined;
+	if (basename(dirname(chatDir)) === CHATS_AGENT_DIR) return "agent";
 	return readChatMeta(cardDir, basename(chatDir))?.mode;
 }
 
-/** 子项目目录 → 卡文件夹目录（`cards/<卡>/<对话>/<id>` 的上两级）；不是这个形状返回 null */
+/** 子项目目录 → 卡文件夹目录（`cards/<卡>/{扮演对话|写作对话|对话}/<id>` 的上两级）；不是这个形状返回 null */
 export function cardDirOfChatDir(chatDir: string): string | null {
 	const up = dirname(chatDir);
-	if (basename(up) !== CHATS_DIR) return null;
+	if (!isChatsRootDirName(basename(up))) return null;
 	const cardDir = dirname(up);
 	return cardDir && cardDir !== up ? cardDir : null;
 }

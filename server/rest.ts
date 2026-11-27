@@ -89,7 +89,7 @@ import {
 	resolveConfigPath,
 	sameCardPath,
 } from "../src/paths.ts";
-import { createCardSpace, exportChatZip, importChatZip, isInternalChatWorkspacePath, listCardSpaces, listChatMarkdownAssets, listChats, loadCardConfig, renameChat, resolveCardSpace, saveCardConfig } from "../src/cardspace.ts";
+import { createCardSpace, deleteChat, exportChatZip, importChatZip, isInternalChatWorkspacePath, listCardSpaces, listChatMarkdownAssets, listChats, loadCardConfig, renameChat, resolveCardSpace, saveCardConfig } from "../src/cardspace.ts";
 import { scanSkillFiles, stageSkillRoot } from "../src/stage/materials.ts";
 import { deleteStageSkill, saveStageSkill } from "../src/stage/skill-store.ts";
 import type { WorldlineView } from "../src/worldline.ts";
@@ -197,6 +197,20 @@ import { promoteStagedCard } from "../src/migrate-cards.ts";
 import { DEFAULT_CONFIG, type LorebookEntry, type RpConfig } from "../src/types.ts";
 import { readJsonFile } from "../src/jsonio.ts";
 import { formatBytes, listMedia, listUploads, saveUpload } from "../src/uploads.ts";
+import {
+	deleteFsEntry,
+	listCardChatsByMode,
+	mimeTypeOfFile,
+	mkdirFsDir,
+	openPathInOs,
+	readFsFile,
+	renameFsPath,
+	resolveFsScopeTarget,
+	scanFsScopeTree,
+	uploadFsBuffer,
+	writeFsFile,
+	type FsScope,
+} from "../src/workspace-fs.ts";
 
 // ---------- 宿主接口（由 main.ts 实现；纯平面类型，pi 止步于 main） ----------
 
@@ -3004,21 +3018,26 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			}
 			// 子项目（对话层）改名：只动 对话.json 的 name，不触会话，流式中也无冲突
 			case "POST /api/chats/rename": {
-				const body = JSON.parse(await readBody(req)) as { chatId?: string; name?: string };
+				const body = JSON.parse(await readBody(req)) as { chatId?: string; name?: string; card?: string };
 				if (!body.chatId || !body.name?.trim()) throw new Error(t("缺少 chatId / name"));
-				const space = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				const cardRef = body.card?.trim()
+					? (body.card.trim().startsWith("cards/") ? body.card.trim() : `cards/${body.card.trim()}`)
+					: loadConfig(host.cwd).card;
+				const space = resolveCardSpace(host.cwd, cardRef);
 				if (!space) throw new Error(t("当前卡不在 cards/（老布局没有对话层）"));
 				if (!chatIdOk(body.chatId)) throw new Error(t("chatId 不合法"));
 				renameChat(space.dir, body.chatId, body.name);
 				sendJson(res, 200, { ok: true });
 				return true;
 			}
-			// 导出子项目：整个 对话/<id>/ 打成 zip 下载
+			// 导出子项目：整个子项目目录打成 zip 下载
 			case "GET /api/chats/export": {
 				const chatId = (query.get("chatId") ?? "").trim();
 				if (!chatId) throw new Error(t("缺少 chatId"));
 				if (!chatIdOk(chatId)) throw new Error(t("chatId 不合法"));
-				const space = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				const cardParam = (query.get("card") ?? "").trim();
+				const cardRef = cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card;
+				const space = resolveCardSpace(host.cwd, cardRef);
 				if (!space) throw new Error(t("当前卡不在 cards/（老布局没有对话层）"));
 				const r = exportChatZip(space.dir, chatId);
 				writeMaybeGzip(res, 200, r.data, {
@@ -3037,11 +3056,23 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				sendJson(res, 200, { ok: true, ...r });
 				return true;
 			}
-			// 删除整个子项目（含全部对话、正文、快照与卡级记忆遗忘；支持平滑删除当前项目）
+			// 删除整个子项目（含全部对话、正文、快照与卡级记忆遗忘；支持平滑删除当前项目或非当前卡项目）
 			case "DELETE /api/chats": {
 				const chatId = (query.get("chatId") ?? "").trim();
 				if (!chatId) throw new Error(t("缺少 chatId"));
 				if (!chatIdOk(chatId)) throw new Error(t("chatId 不合法"));
+				const cardParam = (query.get("card") ?? "").trim();
+				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				if (cardParam) {
+					const targetRef = cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`;
+					const targetSpace = resolveCardSpace(host.cwd, targetRef);
+					if (!targetSpace) throw new Error(t("角色卡不存在"));
+					if (!activeSpace || targetSpace.folder !== activeSpace.folder) {
+						deleteChat(targetSpace.dir, chatId);
+						sendJson(res, 200, { ok: true });
+						return true;
+					}
+				}
 				await host.deleteChat(chatId);
 				sendJson(res, 200, { ok: true });
 				return true;
@@ -3111,6 +3142,234 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (!insidePath(cDir, target)) throw new Error(t("路径越界"));
 				if (existsSync(target)) unlinkSync(target);
 				sendJson(res, 200, { ok: true, chatId, assets: listChatMarkdownAssets(cDir) });
+				return true;
+			}
+			// ---- 真实文件管理器接口（card / chat / uploads 三域） ----
+			case "GET /api/fs/card-chats": {
+				const cardParam = (query.get("card") ?? "").trim();
+				const cardRef = cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card;
+				const space = resolveCardSpace(host.cwd, cardRef);
+				if (!space) {
+					sendJson(res, 200, { ok: true, card: cardParam, rpChats: [], agentChats: [] });
+					return true;
+				}
+				const grouped = listCardChatsByMode(space.dir);
+				sendJson(res, 200, { ok: true, card: space.folder, ...grouped });
+				return true;
+			}
+			case "GET /api/fs/tree": {
+				const scopeKind = (query.get("scope") ?? "chat").trim();
+				const cardParam = (query.get("card") ?? "").trim();
+				const chatIdParam = (query.get("chatId") ?? host.currentChatId() ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					if (scopeKind === "card") scope = { kind: "card", card: curSpace.folder };
+					else {
+						if (!chatIdParam || !chatIdOk(chatIdParam)) throw new Error(t("chatId 不合法"));
+						scope = { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+					}
+				}
+				const tree = scanFsScopeTree(host.cwd, scope);
+				sendJson(res, 200, { ok: true, scope, tree });
+				return true;
+			}
+			case "GET /api/fs/file": {
+				const scopeKind = (query.get("scope") ?? "chat").trim();
+				const cardParam = (query.get("card") ?? "").trim();
+				const chatIdParam = (query.get("chatId") ?? host.currentChatId() ?? "").trim();
+				const relPath = (query.get("path") ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const data = readFsFile(host.cwd, scope, relPath);
+				sendJson(res, 200, { ok: true, ...data });
+				return true;
+			}
+			case "PUT /api/fs/file": {
+				const body = JSON.parse(await readBody(req)) as {
+					scope?: string;
+					card?: string;
+					chatId?: string;
+					path?: string;
+					content?: string;
+				};
+				const scopeKind = (body.scope ?? "chat").trim();
+				const cardParam = (body.card ?? "").trim();
+				const chatIdParam = (body.chatId ?? host.currentChatId() ?? "").trim();
+				const relPath = (body.path ?? "").trim().replace(/\\/g, "/");
+				const content = typeof body.content === "string" ? body.content : "";
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const storyPrefix = "正文/"; // i18n-ignore：磁盘固定目录名
+				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				const isCurrentChatStory =
+					scope.kind === "chat" &&
+					activeSpace?.folder === scope.card &&
+					host.currentChatId() === scope.chatId &&
+					relPath.startsWith(storyPrefix) &&
+					!relPath.slice(storyPrefix.length).includes("/");
+				if (isCurrentChatStory) {
+					const storyName = relPath.slice(storyPrefix.length);
+					await host.editStoryFile({ name: storyName, text: content });
+					sendJson(res, 200, { ok: true, relPath, sizeBytes: Buffer.byteLength(content, "utf8") });
+					return true;
+				}
+				const written = writeFsFile(host.cwd, scope, relPath, content);
+				if (
+					(scope.kind === "card" && (written.relPath === "AGENTS.md" || written.relPath === "APPEND_SYSTEM.md")) ||
+					(scope.kind === "chat" && written.relPath === "APPEND_SYSTEM.md")
+				) {
+					await host.softRefreshConfig();
+				}
+				sendJson(res, 200, { ok: true, ...written });
+				return true;
+			}
+			case "POST /api/fs/mkdir": {
+				const body = JSON.parse(await readBody(req)) as {
+					scope?: string;
+					card?: string;
+					chatId?: string;
+					path?: string;
+				};
+				const scopeKind = (body.scope ?? "chat").trim();
+				const cardParam = (body.card ?? "").trim();
+				const chatIdParam = (body.chatId ?? host.currentChatId() ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const r = mkdirFsDir(host.cwd, scope, body.path ?? "");
+				sendJson(res, 200, { ok: true, ...r });
+				return true;
+			}
+			case "POST /api/fs/rename": {
+				const body = JSON.parse(await readBody(req)) as {
+					scope?: string;
+					card?: string;
+					chatId?: string;
+					fromPath?: string;
+					toPath?: string;
+				};
+				const scopeKind = (body.scope ?? "chat").trim();
+				const cardParam = (body.card ?? "").trim();
+				const chatIdParam = (body.chatId ?? host.currentChatId() ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const r = renameFsPath(host.cwd, scope, body.fromPath ?? "", body.toPath ?? "");
+				sendJson(res, 200, { ok: true, ...r });
+				return true;
+			}
+			case "POST /api/fs/upload": {
+				const scopeKind = (query.get("scope") ?? "chat").trim();
+				const cardParam = (query.get("card") ?? "").trim();
+				const chatIdParam = (query.get("chatId") ?? host.currentChatId() ?? "").trim();
+				const targetDir = (query.get("dir") ?? "").trim();
+				const rawName = (query.get("name") ?? "").trim();
+				if (!rawName) throw new Error(t("缺少文件名"));
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const buf = await readBodyRaw(req, MAX_UPLOAD);
+				const r = uploadFsBuffer(host.cwd, scope, targetDir, rawName, buf);
+				sendJson(res, 200, { ok: true, ...r });
+				return true;
+			}
+			case "DELETE /api/fs/entry": {
+				const scopeKind = (query.get("scope") ?? "chat").trim();
+				const cardParam = (query.get("card") ?? "").trim();
+				const chatIdParam = (query.get("chatId") ?? host.currentChatId() ?? "").trim();
+				const relPath = (query.get("path") ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const r = deleteFsEntry(host.cwd, scope, relPath);
+				sendJson(res, 200, { ok: true, ...r });
+				return true;
+			}
+			case "GET /api/fs/raw": {
+				const scopeKind = (query.get("scope") ?? "chat").trim();
+				const cardParam = (query.get("card") ?? "").trim();
+				const chatIdParam = (query.get("chatId") ?? host.currentChatId() ?? "").trim();
+				const relPath = (query.get("path") ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const resolved = resolveFsScopeTarget(host.cwd, scope, relPath);
+				if (!resolved.relPath || !existsSync(resolved.targetAbs) || !statSync(resolved.targetAbs).isFile()) {
+					sendJson(res, 404, { error: t("文件不存在") });
+					return true;
+				}
+				const rawData = readFileSync(resolved.targetAbs);
+				res.writeHead(200, {
+					"content-type": mimeTypeOfFile(resolved.targetAbs),
+					"cache-control": "no-cache",
+					"content-length": String(rawData.byteLength),
+				});
+				res.end(rawData);
+				return true;
+			}
+			case "POST /api/fs/open-in-os": {
+				const body = JSON.parse(await readBody(req)) as {
+					scope?: string;
+					card?: string;
+					chatId?: string;
+					path?: string;
+				};
+				const scopeKind = (body.scope ?? "chat").trim();
+				const cardParam = (body.card ?? "").trim();
+				const chatIdParam = (body.chatId ?? host.currentChatId() ?? "").trim();
+				const relPath = (body.path ?? "").trim();
+				let scope: FsScope;
+				if (scopeKind === "uploads") {
+					scope = { kind: "uploads" };
+				} else {
+					const curSpace = resolveCardSpace(host.cwd, cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card);
+					if (!curSpace) throw new Error(t("角色卡不存在"));
+					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
+				}
+				const resolved = resolveFsScopeTarget(host.cwd, scope, relPath);
+				const opened = openPathInOs(resolved.targetAbs);
+				sendJson(res, 200, { ok: true, ...opened });
 				return true;
 			}
 			case "DELETE /api/sessions": {

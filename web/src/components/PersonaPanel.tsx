@@ -424,7 +424,7 @@ export function PersonaPanel({ toast }: { toast: (level: "info" | "warning" | "e
 	);
 }
 
-const BTW_PERSONA_TEMPLATES = [
+export const BTW_PERSONA_TEMPLATES = [
 	{
 		id: "sharp",
 		label: () => t("犀利搭子"),

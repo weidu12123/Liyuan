@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createChat, listChats, migrateLegacyCardChats, cardDirOfChatDir, chatModeOfSessionDir } from "../src/cardspace.ts";
+import { CHATS_AGENT_DIR, CHATS_DIR, CHATS_RP_DIR, chatDirOf } from "../src/paths.ts";
+import {
+	deleteFsEntry,
+	listCardChatsByMode,
+	mkdirFsDir,
+	readFsFile,
+	renameFsPath,
+	scanFsScopeTree,
+	uploadFsBuffer,
+	writeFsFile,
+} from "../src/workspace-fs.ts";
+
+function makeTempCardRoot(): { cwd: string; cardDir: string; folder: string } {
+	const cwd = mkdtempSync(join(tmpdir(), "liyuan-fs-test-"));
+	const folder = "林晚晴";
+	const cardDir = join(cwd, "cards", folder);
+	mkdirSync(cardDir, { recursive: true });
+	writeFileSync(join(cardDir, `${folder}.json`), JSON.stringify({ name: folder, first_mes: "你好" }), "utf8");
+	writeFileSync(join(cardDir, "AGENTS.md"), "# 卡档案\n", "utf8");
+	writeFileSync(join(cardDir, "APPEND_SYSTEM.md"), "## 身份\n", "utf8");
+	return { cwd, cardDir, folder };
+}
+
+test("对话目录拆分：扮演落 扮演对话/、写作落 写作对话/，旧 对话/ 可兼容读取与平滑迁移", () => {
+	const { cwd, cardDir, folder } = makeTempCardRoot();
+	try {
+		const rp = createChat(cardDir, { name: "初遇篇" });
+		const agent = createChat(cardDir, { name: "大纲重构", mode: "agent" });
+
+		assert.ok(rp.dir.includes(CHATS_RP_DIR), "扮演项目应落入 扮演对话/");
+		assert.ok(agent.dir.includes(CHATS_AGENT_DIR), "写作项目应落入 写作对话/");
+		assert.equal(cardDirOfChatDir(rp.dir), cardDir);
+		assert.equal(cardDirOfChatDir(agent.dir), cardDir);
+		assert.equal(chatModeOfSessionDir(rp.sessionsDir), undefined);
+		assert.equal(chatModeOfSessionDir(agent.sessionsDir), "agent");
+
+		// 模拟历史旧目录 对话/ 下各有一条扮演与写作项目
+		const legacyRp = join(cardDir, CHATS_DIR, "20260901-000001-aaaa");
+		const legacyAgent = join(cardDir, CHATS_DIR, "20260901-000002-bbbb");
+		mkdirSync(join(legacyRp, "会话"), { recursive: true });
+		mkdirSync(join(legacyAgent, "会话"), { recursive: true });
+		writeFileSync(join(legacyRp, "对话.json"), JSON.stringify({ createdAt: "2026-09-01T00:00:00Z", name: "老扮演" }), "utf8");
+		writeFileSync(join(legacyAgent, "对话.json"), JSON.stringify({ createdAt: "2026-09-01T00:00:01Z", name: "老写作", mode: "agent" }), "utf8");
+
+		// 迁移前 listChats 应同时列出 4 个项目
+		assert.equal(listChats(cardDir).length, 4);
+		const beforeGrouped = listCardChatsByMode(cardDir);
+		assert.equal(beforeGrouped.rpChats.length, 2);
+		assert.equal(beforeGrouped.agentChats.length, 2);
+
+		// 执行启动期迁移：旧 对话/ 归类清空
+		const logs = migrateLegacyCardChats(cwd);
+		assert.equal(logs.length, 1);
+		assert.ok(!existsSync(join(cardDir, CHATS_DIR)), "搬空后的旧 对话/ 应自动删除");
+		assert.ok(existsSync(join(cardDir, CHATS_RP_DIR, "20260901-000001-aaaa")));
+		assert.ok(existsSync(join(cardDir, CHATS_AGENT_DIR, "20260901-000002-bbbb")));
+		assert.equal(chatDirOf(cardDir, "20260901-000002-bbbb"), join(cardDir, CHATS_AGENT_DIR, "20260901-000002-bbbb"));
+
+		// 幂等再跑一次无日志、不丢数据
+		assert.deepEqual(migrateLegacyCardChats(cwd), []);
+		const afterGrouped = listCardChatsByMode(cardDir);
+		assert.equal(afterGrouped.rpChats.length, 2);
+		assert.equal(afterGrouped.agentChats.length, 2);
+		assert.equal(folder, "林晚晴");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("workspace-fs：三域真实目录树扫描、文件增删改重命名上传与安全边界拦截", () => {
+	const { cwd, cardDir, folder } = makeTempCardRoot();
+	try {
+		const agent = createChat(cardDir, { name: "正文工程", mode: "agent" });
+		writeFileSync(join(agent.dir, "世界状态.json"), "{}", "utf8");
+		writeFileSync(join(agent.dir, "正文", "001-雨夜.md"), "# 雨夜\n\n灯火阑珊。\n", "utf8");
+
+		const chatScope = { kind: "chat" as const, card: folder, chatId: agent.id };
+		const cardScope = { kind: "card" as const, card: folder };
+		const uploadsScope = { kind: "uploads" as const };
+
+		// 1. 项目树隐藏内部托管项，开放 正文/ 与 记忆/，且 正文/ 优先靠前
+		const chatTree = scanFsScopeTree(cwd, chatScope);
+		assert.equal(chatTree[0]?.name, "正文");
+		assert.ok(!chatTree.some((n) => n.name === "会话" || n.name === "历史" || n.name === "世界状态.json" || n.name === "对话.json"));
+
+		// 2. 新建文件夹、写入文件、读取、重命名、上传、删除
+		mkdirFsDir(cwd, chatScope, "设定/人物");
+		writeFsFile(cwd, chatScope, "设定/人物/阿青.md", "# 阿青\n剑客");
+		assert.equal(readFsFile(cwd, chatScope, "设定/人物/阿青.md").content, "# 阿青\n剑客");
+		renameFsPath(cwd, chatScope, "设定/人物/阿青.md", "设定/人物/沈青.md");
+		assert.equal(readFsFile(cwd, chatScope, "设定/人物/沈青.md").content, "# 阿青\n剑客");
+		const up = uploadFsBuffer(cwd, chatScope, "设定", "参考图.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+		assert.equal(up.relPath, "设定/参考图.png");
+		deleteFsEntry(cwd, chatScope, "设定/参考图.png");
+		assert.ok(!existsSync(join(agent.dir, "设定", "参考图.png")));
+
+		// 3. 写入 记忆/*.md 自动同步 MEMORY.md 索引
+		writeFsFile(cwd, chatScope, "记忆/初见之约.md", "# 初见之约\n约定立秋再会");
+		assert.ok(readFileSync(join(agent.dir, "记忆", "MEMORY.md"), "utf8").includes("初见之约.md"));
+
+		// 4. 卡级树隐藏 扮演对话/写作对话/卡.json，标出热注入 AGENTS.md
+		const cardTree = scanFsScopeTree(cwd, cardScope);
+		assert.ok(!cardTree.some((n) => n.name === CHATS_RP_DIR || n.name === CHATS_AGENT_DIR || n.name === "卡.json"));
+		const agentsNode = cardTree.find((n) => n.name === "AGENTS.md");
+		assert.equal(agentsNode?.hotInject, true);
+
+		// 5. 资料库支持上传与树扫描
+		const upGlobal = uploadFsBuffer(cwd, uploadsScope, "uploads", "备忘.txt", Buffer.from("hello", "utf8"));
+		assert.equal(upGlobal.relPath, "uploads/备忘.txt");
+		const upTree = scanFsScopeTree(cwd, uploadsScope);
+		assert.equal(upTree.length, 2);
+		assert.ok(upTree[0]?.children?.some((c) => c.name === "备忘.txt"));
+
+		// 6. 越界与受管路径拦截
+		assert.throws(() => readFsFile(cwd, chatScope, "../AGENTS.md"));
+		assert.throws(() => writeFsFile(cwd, chatScope, "世界状态.json", "{}"));
+		assert.throws(() => writeFsFile(cwd, chatScope, "会话/a.jsonl", "{}"));
+		assert.throws(() => deleteFsEntry(cwd, uploadsScope, "uploads"));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});

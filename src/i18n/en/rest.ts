@@ -202,4 +202,6 @@ export const rest: Record<string, string> = {
 	"已按快照写回素材（比快照多出来的文件进了回收站）": "Assets written back from the snapshot (files not in it went to the recycle bin)",
 	"聊天记录内容为空": "The chat log is empty",
 	"未知接口：{route}": "Unknown endpoint: {route}",
+	"角色卡不存在": "Character card not found",
+	"缺少文件名": "Missing file name",
 };

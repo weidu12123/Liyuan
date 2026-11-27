@@ -43,21 +43,23 @@ function invalidateAfterWrite(writePath: string): void {
 		},
 		// 换卡 / 卡详情写：必须连带清 cardfront 与 lorebooks（目标卡若保存过世界书选择会自动切换）
 		{ test: /^\/api\/cardfront/, prefixes: ["/api/cardfront"] },
-		{ test: /^\/api\/cards?/, prefixes: ["/api/card", "/api/cards", "/api/cardfront", "/api/card-agents", "/api/rules", "/api/lorebooks", "/api/lorebook", "/api/config"] },
+		{ test: /^\/api\/cards?/, prefixes: ["/api/card", "/api/cards", "/api/cardfront", "/api/card-agents", "/api/rules", "/api/lorebooks", "/api/lorebook", "/api/config", "/api/fs"] },
 		{ test: /^\/api\/persona/, prefixes: ["/api/personas", "/api/config"] },
 		// 挂载/改书 ⇒ 卡档案里的（世界书·…）镜像条目随之重写；装载/拨开关 ⇒ （预设）条目落进卡文件——两份文件的缓存一起失效
-		{ test: /^\/api\/lorebook/, prefixes: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents", "/api/rules"] },
-		{ test: /^\/api\/preset/, prefixes: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"] },
+		{ test: /^\/api\/lorebook/, prefixes: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents", "/api/rules", "/api/fs"] },
+		{ test: /^\/api\/preset/, prefixes: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules", "/api/fs"] },
 		{ test: /^\/api\/mcp/, prefixes: ["/api/mcp"] },
-		{ test: /^\/api\/skills/, prefixes: ["/api/skills"] },
-		{ test: /^\/api\/memory/, prefixes: ["/api/memory"] },
+		{ test: /^\/api\/skills/, prefixes: ["/api/skills", "/api/stage-skills", "/api/fs"] },
+		{ test: /^\/api\/memory/, prefixes: ["/api/memory", "/api/fs"] },
 		{ test: /^\/api\/agent-/, prefixes: ["/api/agent-config", "/api/agent-profiles", "/api/models"] },
 		{ test: /^\/api\/models/, prefixes: ["/api/models", "/api/agent-config"] },
 		{ test: /^\/api\/channels/, prefixes: ["/api/models", "/api/agent-config", "/api/agent-profiles"] },
 		{ test: /^\/api\/config/, prefixes: ["/api/config", "/api/commands", "/api/rules"] },
-		{ test: /^\/api\/chats/, prefixes: ["/api/chats"] },
+		{ test: /^\/api\/chats/, prefixes: ["/api/chats", "/api/fs"] },
+		{ test: /^\/api\/sessions/, prefixes: ["/api/sessions", "/api/fs"] },
+		{ test: /^\/api\/fs/, prefixes: ["/api/fs", "/api/chats", "/api/uploads", "/api/story", "/api/card-agents", "/api/rules"] },
 		{ test: /^\/api\/backup/, prefixes: [] },
-		{ test: /^\/api\/upload/, prefixes: ["/api/uploads"] },
+		{ test: /^\/api\/upload/, prefixes: ["/api/uploads", "/api/fs"] },
 	];
 	let hit = false;
 	for (const r of rules) {
@@ -150,11 +152,14 @@ export function apiGetCacheClearForPanel(panelId: string): void {
 		lorebook: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents"],
 		persona: ["/api/personas", "/api/config"],
 		preset: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
+		presets: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
 		connect: ["/api/models", "/api/agent-config", "/api/agent-profiles"],
-		powers: ["/api/mcp", "/api/skills"],
+		powers: ["/api/mcp", "/api/skills", "/api/stage-skills"],
+		skills: ["/api/skills", "/api/stage-skills"],
+		mcp: ["/api/mcp"],
 		settings: ["/api/config"],
 		// 媒体列表挂在 GET /api/uploads 的 media 字段，无独立 /api/media
-		uploads: ["/api/uploads"],
+		uploads: ["/api/uploads", "/api/fs"],
 		worldline: ["/api/worldline"],
 	};
 	const prefixes = map[panelId];
@@ -663,3 +668,141 @@ export function downloadText(filename: string, text: string): void {
 	a.click();
 	URL.revokeObjectURL(url);
 }
+
+// ---------- 真实文件管理器（/api/fs/*） ----------
+
+export type FsFileCategory = "directory" | "markdown" | "text" | "image" | "video" | "audio" | "other";
+
+export interface FsTreeNode {
+	name: string;
+	relPath: string;
+	kind: "file" | "directory";
+	category: FsFileCategory;
+	sizeBytes?: number;
+	mtimeMs: number;
+	hotInject?: boolean;
+	children?: FsTreeNode[];
+}
+
+export type FsScope =
+	| { kind: "card"; card: string }
+	| { kind: "chat"; card: string; chatId: string }
+	| { kind: "uploads" };
+
+export interface QuickSessionMeta {
+	path: string;
+	fileName: string;
+	name?: string;
+	firstMessage?: string;
+	modified: number;
+	sizeBytes: number;
+}
+
+export interface ExplorerChatEntry {
+	id: string;
+	name: string;
+	mode: "rp" | "agent";
+	modified: number;
+	createdAt: string;
+	sessionCount: number;
+	sessions: QuickSessionMeta[];
+}
+
+export interface FsCardChatsResponse {
+	ok: true;
+	card: string;
+	rpChats: ExplorerChatEntry[];
+	agentChats: ExplorerChatEntry[];
+}
+
+export interface FsTreeResponse {
+	ok: true;
+	scope: FsScope;
+	tree: FsTreeNode[];
+}
+
+export interface FsFileResponse {
+	ok: true;
+	relPath: string;
+	content: string;
+	sizeBytes: number;
+	truncated: boolean;
+}
+
+function buildFsQuery(scope: FsScope, extra?: Record<string, string | undefined>): string {
+	const p = new URLSearchParams();
+	p.set("scope", scope.kind);
+	if (scope.kind === "card" || scope.kind === "chat") p.set("card", scope.card);
+	if (scope.kind === "chat") p.set("chatId", scope.chatId);
+	if (extra) {
+		for (const [k, v] of Object.entries(extra)) {
+			if (v !== undefined && v !== "") p.set(k, v);
+		}
+	}
+	return p.toString();
+}
+
+export function fsRawUrl(scope: FsScope, relPath: string, rev?: number): string {
+	const qs = buildFsQuery(scope, { path: relPath, ...(rev !== undefined ? { v: String(rev) } : {}) });
+	return `/api/fs/raw?${qs}`;
+}
+
+export const fsCardChats = (card: string) =>
+	apiGet<FsCardChatsResponse>(`/api/fs/card-chats?card=${encodeURIComponent(card)}`);
+
+export const fsTree = (scope: FsScope) =>
+	apiGet<FsTreeResponse>(`/api/fs/tree?${buildFsQuery(scope)}`);
+
+export const fsReadFile = (scope: FsScope, relPath: string) =>
+	apiGet<FsFileResponse>(`/api/fs/file?${buildFsQuery(scope, { path: relPath })}`);
+
+export const fsWriteFile = (scope: FsScope, relPath: string, content: string) =>
+	apiPut<{ ok: true; relPath: string; sizeBytes: number }>("/api/fs/file", {
+		scope: scope.kind,
+		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
+		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+		path: relPath,
+		content,
+	});
+
+export const fsMkdir = (scope: FsScope, relPath: string) =>
+	apiPost<{ ok: true; relPath: string }>("/api/fs/mkdir", {
+		scope: scope.kind,
+		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
+		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+		path: relPath,
+	});
+
+export const fsRename = (scope: FsScope, fromPath: string, toPath: string) =>
+	apiPost<{ ok: true; fromPath: string; toPath: string }>("/api/fs/rename", {
+		scope: scope.kind,
+		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
+		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+		fromPath,
+		toPath,
+	});
+
+export const fsUpload = (scope: FsScope, dirRel: string, file: File) =>
+	apiPostFile<{ ok: true; relPath: string; sizeBytes: number }>(
+		`/api/fs/upload?${buildFsQuery(scope, { dir: dirRel, name: file.name })}`,
+		file,
+	);
+
+export const fsDelete = (scope: FsScope, relPath: string) =>
+	apiDelete<{ ok: true; relPath: string }>(`/api/fs/entry?${buildFsQuery(scope, { path: relPath })}`);
+
+export const fsOpenInOs = (scope: FsScope, relPath?: string) =>
+	apiPost<{ ok: true; path: string; revealedFile: boolean }>("/api/fs/open-in-os", {
+		scope: scope.kind,
+		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
+		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+		...(relPath ? { path: relPath } : {}),
+	});
+
+export function formatFsBytes(bytes?: number): string {
+	if (bytes === undefined || !Number.isFinite(bytes)) return "";
+	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+	return `${bytes} B`;
+}
+

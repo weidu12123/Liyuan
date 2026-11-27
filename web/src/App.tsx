@@ -53,7 +53,6 @@ import { getTheme, setTheme } from "./theme.ts";
 import { getWallpaperConfig, type WallpaperConfig } from "./themes.ts";
 import { syncLocaleFromConfig, t, useLocale } from "./i18n/index.ts";
 import {
-	IconApi,
 	IconAttach,
 	IconPlus,
 	IconPin,
@@ -67,6 +66,9 @@ import {
 	IconDock,
 	IconPencil,
 	IconLorebook,
+	IconLibrary,
+	IconMcp,
+	IconModel,
 	IconNewChat,
 	IconPanelLeft,
 	IconPersona,
@@ -78,6 +80,7 @@ import {
 	IconSend,
 	IconSessions,
 	IconSettings,
+	IconSpark,
 	IconSun,
 	IconMoon,
 	IconInfo,
@@ -86,6 +89,9 @@ import {
 	IconUploads,
 	IconWorldline,
 } from "./components/icons.tsx";
+import { FileExplorerSidebar } from "./components/FileExplorerSidebar.tsx";
+import { FileViewerCenter, type FsSelection } from "./components/FileViewerCenter.tsx";
+import type { FsScope } from "./api.ts";
 import { LorebookPanel } from "./components/LorebookPanel.tsx";
 import { LoreDetailCenter } from "./components/LoreDetailCenter.tsx";
 import { BashDenylistCenter } from "./components/BashDenylistCenter.tsx";
@@ -178,6 +184,9 @@ type PanelId =
 	| "worldline"
 	| "connect"
 	| "preset"
+	| "presets"
+	| "skills"
+	| "mcp"
 	| "powers"
 	| "settings"
 	| "about"
@@ -193,17 +202,16 @@ type AgentPanelId = `agent:${string}`;
 const agentId = (name: string): AgentPanelId => `agent:${name}`;
 
 /**
- * 左抽屉轨位（PLAN-FRONTEND-V2 §三）。
- *
- * 判据只有一条：**换一个会话它还在不在**。在＝资产/配置，进抽屉；不在＝这一场戏的
- * 运行时状态，留聊天面或会话树。以后新面板往哪放照这条问，不必一事一议。
+ * 左栏顶部功能区（无文件浏览器的引擎控制面，按定案排序）：
+ * 模型设置 / 提示词 / 预设库 / 技能 / MCP。
+ * 文件浏览器区（角色卡 / 世界书 / 资料 / 用户角色 / 助手）居于中段；
+ * 主题 / 设置 / 关于沉底固定栏。
  */
-const PRIMARY_NAV_SECTIONS: PanelId[] = ["roles", "connect", "preset", "lorebook", "powers"];
-const MORE_NAV_SECTIONS: PanelId[] = ["uploads", "theme"];
-const MOBILE_PRIMARY_TABS: PanelId[] = ["roles", "connect", "preset"];
-const MOBILE_MORE_TABS: PanelId[] = ["lorebook", "powers", "uploads", "theme"];
-const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, ...MORE_NAV_SECTIONS];
-/** 抽屉可开全集＝轨位 + 轨底的设置与关于 */
+const PRIMARY_NAV_SECTIONS: PanelId[] = ["connect", "preset", "presets", "skills", "mcp"];
+const MOBILE_PRIMARY_TABS: PanelId[] = ["connect", "preset", "presets"];
+const MOBILE_MORE_TABS: PanelId[] = ["skills", "mcp", "roles", "lorebook", "uploads", "theme"];
+const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, "roles", "lorebook", "uploads", "theme", "powers"];
+/** 抽屉可开全集＝功能区 + 文件浏览器可打开的面板 + 底栏设置与关于 */
 const DRAWER_PANELS: PanelId[] = [...DRAWER_SECTIONS, "settings", "about"];
 /** 右栏可开面板：状态栏 / 世界线 / 登场名录 / 会话树 / agent 面板（桌面端平立分栏，会话左移） */
 const RIGHT_OPENABLE: PanelId[] = ["sessions", "status", "worldline", "roster"];
@@ -222,8 +230,11 @@ const isFloatPanel = (id: PanelId | AgentPanelId | null): id is PanelId | AgentP
 const PANEL_LABEL: Record<PanelId, string> = {
 	sessions: "会话", // i18n-ignore
 	worldline: "世界线", // i18n-ignore
-	connect: "连接", // i18n-ignore
+	connect: "模型设置", // i18n-ignore
 	preset: "提示词", // i18n-ignore
+	presets: "预设库", // i18n-ignore
+	skills: "技能", // i18n-ignore
+	mcp: "MCP", // i18n-ignore
 	powers: "扩展", // i18n-ignore
 	settings: "设置", // i18n-ignore
 	about: "关于", // i18n-ignore
@@ -240,8 +251,11 @@ const panelLabel = (id: PanelId | string | null | undefined): string => (id && i
 const PANEL_ICON: Record<PanelId, (p: { size?: number }) => React.JSX.Element> = {
 	sessions: IconSessions,
 	worldline: IconWorldline,
-	connect: IconApi,
+	connect: IconModel,
 	preset: IconPreset,
+	presets: IconLibrary,
+	skills: IconSpark,
+	mcp: IconMcp,
 	powers: IconPuzzle,
 	settings: IconSettings,
 	about: IconInfo,
@@ -329,7 +343,7 @@ export default function App() {
 	const updateErrRef = useRef<string | null>(null);
 	// 顶栏「新建」：点击出两项（新建项目 / 新建对话，2026-09-14 用户点名——一般先建项目）
 	const [newMenuOpen, setNewMenuOpen] = useState(false);
-	const [namingProject, setNamingProject] = useState(false);
+	const [namingProject, setNamingProject] = useState<false | { mode: "roleplay" | "agent" }>(false);
 	// 顶栏右上角「用户角色」快速切换气泡
 	const [personaMenuOpen, setPersonaMenuOpen] = useState(false);
 	const [personaStore, setPersonaStore] = useState<PersonasResponse | null>(null);
@@ -384,7 +398,6 @@ export default function App() {
 			return true;
 		}
 	});
-	const [navMoreOpen, setNavMoreOpen] = useState(false);
 	const [leftPanel, setLeftPanel] = useState<PanelId | AgentPanelId | null>(initialPanels.left);
 	const [rightPanel, setRightPanel] = useState<PanelId | AgentPanelId | null>(initialPanels.right);
 	/** 悬浮窗当前显示的面板（与左右栏并列的第三种形态，同时只开一个） */
@@ -397,6 +410,7 @@ export default function App() {
 		const [centerLoreDetail, setCenterLoreDetail] = useState<{ entry: LoreEntryView; scopePath: string } | null>(null);
 		const [centerDenylist, setCenterDenylist] = useState(false);
 		const [centerChatAsset, setCenterChatAsset] = useState<ChatAssetTarget | null>(null);
+		const [fsSelection, setFsSelection] = useState<FsSelection | null>(null);
 		const [chatAssetTick, setChatAssetTick] = useState(0);
 	const [dark, setDark] = useState(() => getTheme() === "dark");
 	useEffect(() => {
@@ -447,10 +461,11 @@ export default function App() {
 	 */
 	const openLeft = useCallback((next: PanelId | AgentPanelId | null) => {
 		setCenterChatAsset(null);
+		setFsSelection(null);
 		setMobileMoreOpen(false);
 		if (next !== "roles") setCardLoreOpen(false);
 		if (next !== "connect") setConnectEditorTarget(null);
-		if (next !== "preset") setPresetEditorTarget(null);
+		if (next !== "preset" && next !== "presets") setPresetEditorTarget(null);
 		if (isFloatPanel(next)) {
 			setFloatPanel(next);
 			return;
@@ -474,6 +489,7 @@ export default function App() {
 			restoreSidebarFromStudio();
 			setLeftPanel(null);
 			setCenterChatAsset(null);
+			setFsSelection(null);
 		}
 		setRightPanel(next);
 	}, [restoreSidebarFromStudio]);
@@ -2224,10 +2240,38 @@ export default function App() {
 			case "preset":
 				return (
 					<PresetPanel
+						section="prompts"
 						toast={pushToast}
 						editorTarget={presetEditorTarget}
 						onChangeEditorTarget={setPresetEditorTarget}
 					/>
+				);
+			case "presets":
+				return (
+					<PresetPanel
+						section="library"
+						toast={pushToast}
+						editorTarget={presetEditorTarget}
+						onChangeEditorTarget={setPresetEditorTarget}
+					/>
+				);
+			case "skills":
+				return <PowersPanel section="skills" toast={pushToast} />;
+			case "mcp":
+				return (
+					<>
+						<PowersPanel section="mcp" toast={pushToast} />
+						<PanelDock
+							variant="dropdown"
+							panels={agentPanels}
+							charName={charName}
+							activeAgent={activeAgentName}
+							rosterActive={rightPanel === "roster"}
+							onOpenRoster={() => toggleRight("roster")}
+							onOpen={(name) => toggleRight(agentId(name))}
+							toast={pushToast}
+						/>
+					</>
 				);
 			case "powers":
 				return (
@@ -2321,14 +2365,30 @@ export default function App() {
 		}
 	};
 
-	const moreExpanded = navMoreOpen || (leftPanel != null && MORE_NAV_SECTIONS.includes(leftPanel as PanelId));
+	const handleQuoteFsRef = useCallback(
+		(scope: FsScope, relPath: string, kind: "file" | "directory") => {
+			if (scope.kind === "uploads" && kind === "file") {
+				const mapped = relPath.startsWith("uploads/")
+					? `.liyuan-uploads/${relPath.slice("uploads/".length)}`
+					: relPath.startsWith("media/")
+						? `.liyuan-media/${relPath.slice("media/".length)}`
+						: `.liyuan-uploads/${relPath}`;
+				const name = relPath.split("/").pop() || relPath;
+				setPending((prev) =>
+					prev.some((x) => x.file === mapped) ? prev : [...prev, { ...toAttachmentView(mapped), size: "" }],
+				);
+				pushToast("info", t("已附到待发送：{name}", { name }));
+				return;
+			}
+			const suffix = kind === "directory" ? `${relPath}/` : relPath;
+			const token = `@${suffix} `;
+			setInput((prev) => (prev && !prev.endsWith(" ") && !prev.endsWith("\n") ? `${prev} ${token}` : `${prev}${token}`));
+			pushToast("info", t("已引用路径到输入框：{path}", { path: suffix }));
+			requestAnimationFrame(() => inputRef.current?.focus());
+		},
+		[pushToast],
+	);
 
-	/**
-	 * 左侧栏（仿 WorkBuddy 上下分栏）：
-	 * - 顶部：品牌 ＋「＋ 新建项目」＋ 功能板块导航（角色/连接/提示词/世界书/扩展/更多）
-	 * - 下半区：常驻会话树（按「扮演模式 / 写作模式」切签）
-	 * - 底栏：设置、关于、白天/黑夜切换
-	 */
 	const leftSidebar = () => (
 		<aside
 			className={`side side-left wb-sidebar ${sidebarOpen ? "" : "side-collapsed"}`}
@@ -2342,6 +2402,7 @@ export default function App() {
 					aria-label={t("打开欢迎页")}
 					onClick={() => {
 						setCenterChatAsset(null);
+						setFsSelection(null);
 						setLeftPanel(null);
 						if (welcome) listRef.current?.scrollTo({ top: 0, behavior: "smooth" });
 						else showWelcome();
@@ -2353,6 +2414,7 @@ export default function App() {
 				</button>
 			</div>
 
+			{/* 第一段：纯功能区（无文件浏览器，模型设置置顶） */}
 			<nav className="wb-nav" aria-label={t("板块")}>
 				{PRIMARY_NAV_SECTIONS.map((sid) => {
 					const Ic = PANEL_ICON[sid];
@@ -2365,102 +2427,153 @@ export default function App() {
 							onClick={() => openLeft(active ? null : sid)}
 							aria-current={active}
 						>
-							<Ic size={16} />
+							<Ic size={15.5} />
 							<span>{panelLabel(sid)}</span>
 						</button>
 					);
 				})}
-
-				<button
-					type="button"
-					className={`wb-nav-item wb-nav-more-btn ${moreExpanded ? "expanded" : ""}`}
-					onClick={() => setNavMoreOpen((v) => !v)}
-					aria-expanded={moreExpanded}
-				>
-					<IconMore size={16} />
-					<span>{t("更多")}</span>
-					<IconChevronDown size={14} className="wb-nav-more-caret" />
-				</button>
-
-				{moreExpanded &&
-					MORE_NAV_SECTIONS.map((sid) => {
-						const Ic = PANEL_ICON[sid];
-						const active = leftPanel === sid;
-						return (
-							<button
-								key={sid}
-								type="button"
-								className={`wb-nav-item wb-nav-item-sub ${active ? "active" : ""}`}
-								onClick={() => openLeft(active ? null : sid)}
-								aria-current={active}
-							>
-								<Ic size={16} />
-								<span>{panelLabel(sid)}</span>
-							</button>
-						);
-					})}
 			</nav>
 
-			<div className="wb-sessions">
-				<SessionsPanel
-					compactSidebar
+			{/* 第二段：混合式真实文件浏览器区（用户角色 / 助手 / 角色卡 / 世界书 / 资料） */}
+			<div className="wb-sessions wb-explorer-host">
+				<FileExplorerSidebar
 					sessions={sessions}
 					chats={chats}
-					stats={stats}
-					atHome={welcome && !leftPanel}
-					activeAsset={centerChatAsset}
-					assetTick={chatAssetTick}
-					onOpenAsset={(asset) => {
-						setCenterChatAsset(asset);
-						if (asset) {
-							setLeftPanel(null);
-						}
-					}}
-					onOpen={(path) => {
-						const isCur = sessions?.some((s) => s.current && s.path === path);
-						if (leftPanel) {
-							setLeftPanel(null);
-							if (mobileRef.current) setSidebarOpen(false);
-							if (!isCur) ws.send({ type: "open", path });
-							dismissWelcome();
-							return;
-						}
+					conversationMode={conversationMode}
+					fsSelection={fsSelection}
+					fsRevision={chatAssetTick + agentTick}
+					btwProfile={btwProfile}
+					busy={busy}
+					onSelectFs={(sel) => {
+						setFsSelection(sel);
+						setLeftPanel(null);
+						setCenterChatAsset(null);
+						setRightPanel(null);
+						setStudioOpen(false);
 						if (mobileRef.current) setSidebarOpen(false);
-						if (isCur) {
-							if (welcome) dismissWelcome();
-							else showWelcome();
-							return;
+					}}
+					onQuoteRef={handleQuoteFsRef}
+					onOpenSession={async (path, cardPath) => {
+						setLeftPanel(null);
+						setFsSelection(null);
+						setCenterChatAsset(null);
+						if (mobileRef.current) setSidebarOpen(false);
+						if (cardPath) {
+							try {
+								await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
+								bumpWatchPanels();
+							} catch (err) {
+								pushToast("error", err instanceof Error ? err.message : String(err));
+								return;
+							}
 						}
 						ws.send({ type: "open", path });
 						dismissWelcome();
 					}}
-					onNew={(name, mode, greeting) => {
+					onNewProject={async (mode, cardPath) => {
 						setLeftPanel(null);
-						if (mobileRef.current) setSidebarOpen(false);
-						ws.send({ type: "new", ...(name ? { name } : {}), ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
-						dismissWelcome();
+						setFsSelection(null);
+						if (cardPath) {
+							try {
+								const curCards = await apiGet<{ current: string }>("/api/cards");
+								if (curCards.current !== cardPath) {
+									await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
+									ws.send({ type: "sessions" });
+									bumpWatchPanels();
+								}
+							} catch (err) {
+								pushToast("error", err instanceof Error ? err.message : String(err));
+								return;
+							}
+						}
+						setNamingProject({ mode: mode === "agent" ? "agent" : "roleplay" });
 					}}
-					onNewInChat={(chatId) => {
+					onNewSessionInChat={async (chatId, cardPath) => {
 						setLeftPanel(null);
+						setFsSelection(null);
 						if (mobileRef.current) setSidebarOpen(false);
+						if (cardPath) {
+							try {
+								const curCards = await apiGet<{ current: string }>("/api/cards");
+								if (curCards.current !== cardPath) {
+									await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
+									bumpWatchPanels();
+								}
+							} catch (err) {
+								pushToast("error", err instanceof Error ? err.message : String(err));
+								return;
+							}
+						}
 						ws.send({ type: "chat_new_session", chatId });
 						dismissWelcome();
 					}}
-					onCompact={() => ws.send({ type: "compact" })}
-					onWorldline={() => {
-						setLeftPanel(null);
-						toggleRight("worldline");
+					onSwitchCard={async (cardPath) => {
+						try {
+							await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
+							setFsSelection(null);
+							setLeftPanel(null);
+							setChatAssetTick((n) => n + 1);
+							bumpWatchPanels();
+							dismissWelcome();
+						} catch (err) {
+							pushToast("error", err instanceof Error ? err.message : String(err));
+						}
 					}}
-					onStore={openStoreModal}
-					onRefresh={() => {
+					onOpenCardProfile={async (cardPath, studio = false) => {
+						try {
+							const curCards = await apiGet<{ current: string }>("/api/cards");
+							if (curCards.current !== cardPath) {
+								await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
+								bumpWatchPanels();
+							}
+						} catch (err) {
+							pushToast("error", err instanceof Error ? err.message : String(err));
+							return;
+						}
+						setRolesTab("card");
+						openLeft("roles");
+						if (studio) {
+							setCardLoreOpen(false);
+							openStudio();
+						}
+					}}
+					onOpenPanel={(panel) => {
+						if (panel === "roles-card") {
+							setRolesTab("card");
+							openLeft("roles");
+						} else if (panel === "roles-persona") {
+							setRolesTab("persona");
+							openLeft("roles");
+						} else if (panel === "roles-btw") {
+							setRolesTab("btw");
+							openLeft("roles");
+						} else {
+							openLeft(panel);
+						}
+					}}
+					onRefreshSessions={() => {
 						ws.send({ type: "sessions" });
+					}}
+					onFsChanged={() => {
+						setChatAssetTick((n) => n + 1);
 					}}
 					toast={pushToast}
 				/>
 			</div>
 
+			{/* 第三段：底部固定栏（主题 / 设置 / 关于 / 昼夜） */}
 			<div className="wb-side-foot">
 				<div className="wb-foot-left">
+					<button
+						type="button"
+						className={`wb-foot-btn ${leftPanel === "theme" ? "active" : ""}`}
+						onClick={() => openLeft(leftPanel === "theme" ? null : "theme")}
+						aria-current={leftPanel === "theme"}
+						title={t("主题")}
+					>
+						<IconPalette size={14.5} />
+						<span>{t("主题")}</span>
+					</button>
 					<button
 						type="button"
 						className={`wb-foot-btn ${leftPanel === "settings" ? "active" : ""}`}
@@ -2468,7 +2581,7 @@ export default function App() {
 						aria-current={leftPanel === "settings"}
 						title={t("设置")}
 					>
-						<IconSettings size={15} />
+						<IconSettings size={14.5} />
 						<span>{t("设置")}</span>
 					</button>
 					<button
@@ -2478,7 +2591,7 @@ export default function App() {
 						aria-current={leftPanel === "about"}
 						title={t("关于")}
 					>
-						<IconInfo size={15} />
+						<IconInfo size={14.5} />
 						<span>{t("关于")}</span>
 					</button>
 				</div>
@@ -2496,7 +2609,7 @@ export default function App() {
 					aria-pressed={dark}
 					title={dark ? t("白天") : t("黑夜")}
 				>
-					{dark ? <IconSun size={16} /> : <IconMoon size={16} />}
+					{dark ? <IconSun size={15.5} /> : <IconMoon size={15.5} />}
 				</button>
 			</div>
 		</aside>
@@ -2812,13 +2925,14 @@ export default function App() {
 		window.addEventListener("pointercancel", up);
 	}, []);
 
-	const middleOpen = Boolean(leftPanel || centerChatAsset);
+	const middleOpen = Boolean(leftPanel || centerChatAsset || fsSelection);
 	const showCardLoreSub = leftPanel === "roles" && rolesTab === "card" && !studioOpen && cardLoreOpen;
 	const showConnectSub = leftPanel === "connect" && connectEditorTarget !== null;
-	const showPresetSub = leftPanel === "preset" && presetEditorTarget !== null;
+	const showPresetSub = (leftPanel === "preset" || leftPanel === "presets") && presetEditorTarget !== null;
 	const middleSubOpen = showCardLoreSub || showConnectSub || showPresetSub;
 	const middleWide = Boolean(
 		centerChatAsset ||
+		fsSelection ||
 		(leftPanel === "roles" && studioOpen) ||
 		centerLoreDetail ||
 		centerDenylist ||
@@ -2864,14 +2978,16 @@ export default function App() {
 			)}
 
 			{/* 顶栏「新建项目」起名弹窗（与左栏同一条 onNew 通道） */}
-			{namingProject && chats && (
+			{namingProject && (
 				<NewProjectBox
-					initial={nextProjectName(chats)}
+					initial={nextProjectName(chats ?? [])}
+					defaultMode={namingProject.mode}
 					busy={busy}
 					onDone={(name, mode, greeting) => {
 						setNamingProject(false);
 						if (name) {
 							ws.send({ type: "new", name, ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
+							setChatAssetTick((n) => n + 1);
 							dismissWelcome();
 						}
 					}}
@@ -2926,7 +3042,7 @@ export default function App() {
 												className="tb-new-item"
 												onClick={() => {
 													setNewMenuOpen(false);
-													setNamingProject(true);
+													setNamingProject({ mode: conversationMode === "agent" ? "agent" : "roleplay" });
 												}}
 											>
 												{t("新建项目")}
@@ -3188,6 +3304,18 @@ export default function App() {
 								onSelectAsset={(relPath) =>
 									setCenterChatAsset((prev) => (prev ? { ...prev, relPath } : null))
 								}
+								toast={pushToast}
+							/>
+						)}
+						{fsSelection && (
+							<FileViewerCenter
+								selection={fsSelection}
+								revisionKey={chatAssetTick + agentTick}
+								busy={busy}
+								onSelect={(next) => setFsSelection(next)}
+								onClose={() => setFsSelection(null)}
+								onChanged={() => setChatAssetTick((n) => n + 1)}
+								onQuoteRef={handleQuoteFsRef}
 								toast={pushToast}
 							/>
 						)}

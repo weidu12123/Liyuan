@@ -25,6 +25,19 @@ export function bumpWatchPanels(): void {
 	for (const l of watchBumpListeners) l(watchBumpEpoch);
 }
 
+/** 订阅外部面板写入事件，让非 usePanelData 组件（如左栏文件浏览器）同步刷新 */
+export function useWatchPanelsTick(): number {
+	const [tick, setTick] = useState(0);
+	useEffect(() => {
+		const onBump = (n: number) => setTick(n);
+		watchBumpListeners.add(onBump);
+		return () => {
+			watchBumpListeners.delete(onBump);
+		};
+	}, []);
+	return tick;
+}
+
 export interface PanelData<T> {
 	data: T | null;
 	error: string | null;

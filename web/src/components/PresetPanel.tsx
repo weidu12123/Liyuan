@@ -192,17 +192,21 @@ export function PresetPanel({
 	toast,
 	editorTarget = null,
 	onChangeEditorTarget,
+	section = "all",
 }: {
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 	editorTarget?: PresetEditTarget | null;
 	onChangeEditorTarget?: (target: PresetEditTarget | null) => void;
+	section?: "all" | "prompts" | "library";
 }) {
 	const files = usePanelData(() => apiGet<PresetsResponse>("/api/presets"), { cacheKey: "/api/presets", watchAgent: true });
 	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true, watchPanels: true });
 	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
 	const { busy, run } = useAction(toast);
 
-	const [tab, setTab] = useState<"global" | "local" | "library">("global");
+	const [tab, setTab] = useState<"global" | "local" | "library">(section === "library" ? "library" : "global");
+	const activeTab: "global" | "local" | "library" =
+		section === "library" ? "library" : section === "prompts" && tab === "library" ? "global" : tab;
 	const [showDiff, setShowDiff] = useState(false);
 	const [openScopes, setOpenScopes] = useState<Record<PromptScope, boolean>>({
 		system: false,
@@ -804,64 +808,68 @@ export function PresetPanel({
 
 	return (
 		<div className="panel-body">
-			<div className="preset-tabs" role="tablist">
-				<button
-					type="button"
-					role="tab"
-					aria-selected={tab === "global"}
-					className={`preset-tab ${tab === "global" ? "active" : ""}`}
-					onClick={() => {
-						if (
-							editorTarget &&
-							(editorTarget.kind === "preset-block" ||
-								editorTarget.kind === "preset-samplers" ||
-								!GLOBAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
-						) {
-							onChangeEditorTarget?.(null);
-						}
-						setTab("global");
-					}}
-				>
-					{t("全局系统提示词")}
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={tab === "local"}
-					className={`preset-tab ${tab === "local" ? "active" : ""}`}
-					onClick={() => {
-						if (
-							editorTarget &&
-							(editorTarget.kind === "preset-block" ||
-								editorTarget.kind === "preset-samplers" ||
-								!LOCAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
-						) {
-							onChangeEditorTarget?.(null);
-						}
-						setTab("local");
-					}}
-				>
-					{t("局部提示词")}
-					{agents.data?.active === "projection" ? <span className="preset-tab-count">{t("投影")}</span> : null}
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={tab === "library"}
-					className={`preset-tab ${tab === "library" ? "active" : ""}`}
-					onClick={() => {
-						if (editorTarget && editorTarget.kind !== "preset-block" && editorTarget.kind !== "preset-samplers") {
-							onChangeEditorTarget?.(null);
-						}
-						setTab("library");
-					}}
-				>
-					{t("预设库")}
-					{activeFile ? <span className="preset-tab-count">{t("已装载")}</span> : null}
-				</button>
-			</div>
+			{section !== "library" && (
+				<div className="preset-tabs" role="tablist">
+					<button
+						type="button"
+						role="tab"
+						aria-selected={activeTab === "global"}
+						className={`preset-tab ${activeTab === "global" ? "active" : ""}`}
+						onClick={() => {
+							if (
+								editorTarget &&
+								(editorTarget.kind === "preset-block" ||
+									editorTarget.kind === "preset-samplers" ||
+									!GLOBAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
+							) {
+								onChangeEditorTarget?.(null);
+							}
+							setTab("global");
+						}}
+					>
+						{t("全局系统提示词")}
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={activeTab === "local"}
+						className={`preset-tab ${activeTab === "local" ? "active" : ""}`}
+						onClick={() => {
+							if (
+								editorTarget &&
+								(editorTarget.kind === "preset-block" ||
+									editorTarget.kind === "preset-samplers" ||
+									!LOCAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
+							) {
+								onChangeEditorTarget?.(null);
+							}
+							setTab("local");
+						}}
+					>
+						{t("局部提示词")}
+						{agents.data?.active === "projection" ? <span className="preset-tab-count">{t("投影")}</span> : null}
+					</button>
+					{section === "all" && (
+						<button
+							type="button"
+							role="tab"
+							aria-selected={activeTab === "library"}
+							className={`preset-tab ${activeTab === "library" ? "active" : ""}`}
+							onClick={() => {
+								if (editorTarget && editorTarget.kind !== "preset-block" && editorTarget.kind !== "preset-samplers") {
+									onChangeEditorTarget?.(null);
+								}
+								setTab("library");
+							}}
+						>
+							{t("预设库")}
+							{activeFile ? <span className="preset-tab-count">{t("已装载")}</span> : null}
+						</button>
+					)}
+				</div>
+			)}
 
-			{tab === "global" && (
+			{activeTab === "global" && (
 				<>
 					<PanelStatus loading={rules.loading} error={rules.error} hasData={!!rules.data} />
 					{rules.data && (
@@ -872,7 +880,7 @@ export function PresetPanel({
 				</>
 			)}
 
-			{tab === "local" && (
+			{activeTab === "local" && (
 				<>
 					<PanelStatus
 						loading={rules.loading || agents.loading}
@@ -887,7 +895,7 @@ export function PresetPanel({
 				</>
 			)}
 
-			{tab === "library" && (
+			{activeTab === "library" && (
 				<>
 					<section className="sp-section">
 						<div className="preset-chan-head">

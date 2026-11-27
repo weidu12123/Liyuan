@@ -125,8 +125,18 @@ export const CARD_MEMORY_HANDBOOK_FILE = "记忆.md";
 export const CARD_MEMORY_RECAPS_DIR = "局";
 /** 记忆/ 内：harness 的记账（哪局复盘到哪、上次合并见过哪些文件）；不是记忆内容 */
 export const CARD_MEMORY_MANIFEST_FILE = ".清单.json";
-/** 卡文件夹内：子项目层 */
+/** 卡文件夹内：旧子项目层目录（向下兼容只读与迁移） */
 export const CHATS_DIR = "对话";
+/** 卡文件夹内：扮演模式子项目根目录 */
+export const CHATS_RP_DIR = "扮演对话";
+/** 卡文件夹内：写作模式（agent）子项目根目录 */
+export const CHATS_AGENT_DIR = "写作对话";
+/** 全部对话子项目根目录名（新双目录优先，旧目录兼容） */
+export const ALL_CHATS_DIRS = [CHATS_RP_DIR, CHATS_AGENT_DIR, CHATS_DIR] as const;
+
+export function isChatsRootDirName(name: string): boolean {
+	return name === CHATS_RP_DIR || name === CHATS_AGENT_DIR || name === CHATS_DIR;
+}
 /** 子项目内：元数据 */
 export const CHAT_META_FILE = "对话.json";
 /** 子项目内：会话目录（＝ pi 的 sessionDir） */
@@ -172,15 +182,25 @@ export function cardsRoot(cwd: string): string {
 export function cardDirOf(cwd: string, folder: string): string {
 	return join(cardsRoot(cwd), folder);
 }
-export function chatsRoot(cardDir: string): string {
-	return join(cardDir, CHATS_DIR);
+export function chatsRoot(cardDir: string, mode?: "rp" | "agent"): string {
+	return join(cardDir, mode === "agent" ? CHATS_AGENT_DIR : CHATS_RP_DIR);
 }
-export function chatDirOf(cardDir: string, chatId: string): string {
-	return join(chatsRoot(cardDir), chatId);
+/** 在三处对话根目录（扮演对话 / 写作对话 / 兼容旧对话）中定位已存在的子项目目录 */
+export function resolveExistingChatDir(cardDir: string, chatId: string): string | null {
+	for (const rootName of ALL_CHATS_DIRS) {
+		const cand = join(cardDir, rootName, chatId);
+		if (existsSync(cand)) return cand;
+	}
+	return null;
+}
+export function chatDirOf(cardDir: string, chatId: string, mode?: "rp" | "agent"): string {
+	const existing = resolveExistingChatDir(cardDir, chatId);
+	if (existing) return existing;
+	return join(chatsRoot(cardDir, mode), chatId);
 }
 /** 子项目的会话目录：显式传给 SessionManager 的 sessionDir（pi 的 create/open/list 都收） */
-export function chatSessionsDirOf(cardDir: string, chatId: string): string {
-	return join(chatDirOf(cardDir, chatId), CHAT_SESSIONS_DIR);
+export function chatSessionsDirOf(cardDir: string, chatId: string, mode?: "rp" | "agent"): string {
+	return join(chatDirOf(cardDir, chatId, mode), CHAT_SESSIONS_DIR);
 }
 /** 卡的跨对话记忆目录（旧） */
 export function cardMemoryDirOf(cardDir: string): string {

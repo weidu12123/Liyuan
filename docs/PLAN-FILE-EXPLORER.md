@@ -79,14 +79,14 @@ cards/<卡>/
 | 接口 | 用途 |
 |---|---|
 | `GET /api/fs/card-chats?card=` | 按扮演/写作分组快扫指定卡的项目与轻量会话头 |
-| `GET /api/fs/tree?scope=card\|chat\|uploads` | 扫描三类安全作用域的真实目录树（过滤引擎托管目录与状态 JSON，标出热注入文档） |
-| `GET /api/fs/file` / `PUT /api/fs/file` | 读取与原子写入文本文件（写当前项目 `正文/*.md` 同步落写作检查点，写 `记忆/*.md` 自动同步 `MEMORY.md`，写提示词 `.md` 触发热刷） |
+| `GET /api/fs/tree?scope=card\|chat\|uploads` | 扫描三类安全作用域的真实目录树（返回 `rootRelPath` 与节点 `diskPath`、`protected`、`hotInject` 标记） |
+| `GET /api/fs/file` / `PUT /api/fs/file` | 读取与原子写入文本文件（支持 `createOnly` 防同名覆盖；写 `正文/*.md`、`世界状态.json`、`面板.json`、`对话.json`、`记忆/*.md` 与提示词 `.md` 同步运行时与索引） |
 | `POST /api/fs/mkdir` | 新建目录（支持多级） |
-| `POST /api/fs/rename` | 同域重命名文件或目录 |
+| `POST /api/fs/rename` | 同域重命名文件或目录（受 `protected` 核心托管项保护，重命名 `记忆/*.md` 自动清理 `MEMORY.md` 死链） |
 | `POST /api/fs/upload` | 原始二进制上传文件到指定目录（支撑拖拽上传） |
-| `DELETE /api/fs/entry` | 安全删除受允许作用域内的文件或目录 |
-| `GET /api/fs/raw` | 按 MIME 直出图片、音频、视频或下载文件 |
-| `POST /api/fs/open-in-os` | 在系统文件管理器中打开目录或定位文件 |
+| `DELETE /api/fs/entry` | 安全删除受允许作用域内的非核心文件或目录（同步清理 `MEMORY.md` 死链与运行时状态） |
+| `GET /api/fs/raw` | 按 MIME 流式直出图片、音频、视频或下载文件（支持 HTTP `Range` `206 Partial Content` 音视频拖动） |
+| `POST /api/fs/open-in-os` | 在系统文件管理器中打开目录或定位文件（兼容 Windows `/select,"..."` 与无桌面容器容错） |
 
 ## 五、前端组件落点
 
@@ -137,5 +137,23 @@ cards/<卡>/
    - **常态展开「面板」文件夹**：在左栏 `项目资产` 正下方新增常态展开的 **`面板`** 文件夹，把高频结构化视图重复提拔出来——固定列 **`世界状态`、`世界线`、`登场名录`**，本局如有自建面板则直接逐条平铺在 `登场名录` 正下方（无「自建面板」分组行，并保留导入/导出/删除能力）；
    - **输入框精简**：移除扮演模式输入框中重复的 `状态栏`、`世界线`、`名录` 按钮，仅保留 `备注`、`@助手`、`上传`。
 
-> 第二步全部板块与「项目资产 / 面板」架构归位已完成落地并随本阶段提交。
+> 第二步全部板块与「项目资产 / 面板」架构归位已完成落地并随本阶段提交（`8296982`）。
+
+## 七、第三步：全链路审计加固、扮演模式只读工具补全与统一附件卡片引用（2026-11-30）
+
+针对前两步快速重构后的全链路代码审计与真实使用反馈，完成以下收口（`ac25352`、`01e7698`）：
+
+1. **统一数据根真实相对路径（`diskPath` / `rootRelPath` / `formatFsDiskPath`）**：
+   - 后端 `src/workspace-fs.ts` 新增 `modelRelPathOfFsTarget(cwd, scope, relPath)`，为每个 `FsTreeNode` 附带相对数据根的真实路径 `diskPath`（如 `cards/<卡>/<扮演对话|写作对话>/<chatId>/...`、`cards/<卡>/...`、`.liyuan-uploads/...`、`.liyuan-media/...`），`GET /api/fs/tree` 同步返回 `rootRelPath`；
+   - 前端左栏文件浏览器、项目资产面板、中心文件查看器的「复制相对路径」与「引用到对话」统一使用真实相对路径，彻底消除此前仅复制/引用裸文件名或作用域内截断路径导致模型找不到文件的问题。
+2. **扮演模式开放只读原生工具集与沙箱点号目录修复**：
+   - `src/stage/engine.ts` 将 `NATIVE_TOOL_ACCESS[n] === "read"` 对应的 4 个只读原生工具（`read`、`ls`、`grep`、`find`）挂载给扮演模式（继续严禁 `write` / `edit` / `bash`，零提示词堆叠），并走既有沙箱门禁与回执过滤；
+   - `src/paths.ts` 与 `src/sandbox.ts` 将 `.liyuan-uploads` 和 `.liyuan-media` 纳入 `SHARED_LIBRARY_DIRS`（只读免弹窗）与 `ROOT_REL_PREFIXES`，并修正 `sandboxTarget` 前缀剥离正则 `normalized.replace(/^(?:\.[\\/]+|[\\/]+)/, "")`，防止点号目录名被误剥首字符后错拼进项目目录。
+3. **右键「引用到对话」统一并入附件胶囊条与气泡卡片**：
+   - `web/src/attachments.ts` 扩展支持 `cards/...` 下的项目文件、角色卡文件、图片与目录（末尾 `/` 标记 `directory: true`，图片与文件统一经 `/api/fs/raw?scope=chat|card&...` 提供预览与直开）；
+   - 在任意文件树对文件、图片或文件夹执行「引用到对话」，统一进入输入框上方的 `pending` 附件胶囊条（图片显示缩略图、文件显示扩展名角标、目录显示 `DIR` 角标），发送后以 `（附件：...）` 尾行持久化，并在聊天气泡中统一渲染为缩略图与文件/目录卡片，与上传图片体验完全一致。
+4. **核心托管文件保护、运行时同步与五大板块缺陷修复**：
+   - 为核心托管项（`会话`、`历史`、`向量记忆`、`对话.json`、`世界状态.json`、`面板.json`、`世界线.json`、`前情提要.md`、`记忆/MEMORY.md`、`AGENTS.md`、`APPEND_SYSTEM.md`、`卡.json`、`补充设定集.json`、主卡文件及当前活跃会话 `.jsonl`）标记 `protected` 并拦截删改；新建文件强制 `createOnly: true` 防止同名 0 字节覆盖；
+   - 补齐 `GET /api/fs/raw` 的 HTTP `Range`（`206 Partial Content`）流式响应、磁盘修改向运行时/`StoryHistory` 的实时同步、非当前卡会话在左栏的重命名/删除、`switchSession: false` 切卡防建空项目、头像全局缓存时间戳 `bumpAvatarBust`、顶栏无损刷新 `bumpWatchPanels`、子目录 F2 重命名保持原目录、写卡工作台顶部「应用」计数与草稿自动回填等全部审计修复。
+
 

@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from "react";
 import { createPortal } from "react-dom";
 import {
+	apiDelete,
 	apiGet,
 	apiGetCacheClear,
 	apiGetCacheClearForPanel,
@@ -38,8 +39,17 @@ import { FloatWindow } from "./components/FloatWindow.tsx";
 import { PreviewRunner, type CardPreviewRequestFrame } from "./components/PreviewRunner.tsx";
 import { WelcomePanel } from "./components/HomePage.tsx";
 import { StatusPanel } from "./components/StatusPanel.tsx";
+import {
+	BtwEditorPane,
+	BtwRolePanel,
+	isSameBtwTarget,
+	PersonaEditorPane,
+	PersonaPanel,
+	type BtwEditTarget,
+	type PersonaEditTarget,
+} from "./components/PersonaPanel.tsx";
 import { UpdateModal, UpdateToast } from "./components/UpdateFlow.tsx";
-import { bumpWatchPanels, PanelRefreshContext } from "./components/kit.tsx";
+import { bumpWatchPanels, ConfirmButton, PanelRefreshContext } from "./components/kit.tsx";
 import {
 	callLiyuanScriptApi,
 	emitCardRuntimeEvent,
@@ -59,11 +69,15 @@ import {
 	IconUndo,
 	IconPalette,
 	IconBell,
+	IconBot,
 	IconCard,
 	IconChevronDown,
 	IconChevronLeft,
+	IconChevronRight,
 	IconClose,
 	IconDock,
+	IconDownload,
+	IconFolder,
 	IconPencil,
 	IconLorebook,
 	IconLibrary,
@@ -86,13 +100,21 @@ import {
 	IconInfo,
 	IconStatus,
 	IconStop,
+	IconTrash,
+	IconUpload,
 	IconUploads,
 	IconWorldline,
 } from "./components/icons.tsx";
 import { FileExplorerSidebar } from "./components/FileExplorerSidebar.tsx";
 import { FileViewerCenter, type FsSelection } from "./components/FileViewerCenter.tsx";
+import { ProjectAssetsPanel } from "./components/ProjectAssetsPanel.tsx";
 import type { FsScope } from "./api.ts";
-import { LorebookPanel } from "./components/LorebookPanel.tsx";
+import {
+	LorebookDetailPane,
+	LorebookPanel,
+	loreNameFromPath,
+	type LoreEditTarget,
+} from "./components/LorebookPanel.tsx";
 import { LoreDetailCenter } from "./components/LoreDetailCenter.tsx";
 import { BashDenylistCenter } from "./components/BashDenylistCenter.tsx";
 import type { LoreEntryView } from "./api.ts";
@@ -119,12 +141,11 @@ import {
 import type { DisplayRule } from "../../src/cardfront.ts";
 import { authorScriptSig } from "../../src/authorScripts.ts";
 import { skinAtDepth } from "../../src/postprocess.ts";
-import { PanelDock } from "./components/PanelDock.tsx";
 import { PanelOrb } from "./components/PanelOrb.tsx";
 import { PowersPanel } from "./components/PowersPanel.tsx";
 import { PresetPanel, PresetEditorPane, type PresetEditTarget } from "./components/PresetPanel.tsx";
-import { RolesPanel, type RolesTab } from "./components/RolesPanel.tsx";
-import { CardLorePicker } from "./components/CardPanel.tsx";
+import { CardPanel, CardHistoryPane, type CardEditTarget } from "./components/CardPanel.tsx";
+import { CardStudio } from "./components/CardStudio.tsx";
 import { RosterPanel } from "./components/RosterPanel.tsx";
 import { ScriptHost } from "./components/ScriptHost.tsx";
 import { SessionsPanel, NewProjectBox, nextProjectName, ChatAssetCenter, type ChatAssetTarget } from "./components/SessionsPanel.tsx";
@@ -187,10 +208,13 @@ type PanelId =
 	| "presets"
 	| "skills"
 	| "mcp"
+	| "project"
 	| "powers"
 	| "settings"
 	| "about"
 	| "roles"
+	| "persona"
+	| "btw"
 	| "lorebook"
 	| "roster"
 	| "uploads"
@@ -202,15 +226,16 @@ type AgentPanelId = `agent:${string}`;
 const agentId = (name: string): AgentPanelId => `agent:${name}`;
 
 /**
- * 左栏顶部功能区（无文件浏览器的引擎控制面，按定案排序）：
- * 模型设置 / 提示词 / 预设库 / 技能 / MCP。
- * 文件浏览器区（角色卡 / 世界书 / 资料 / 用户角色 / 助手）居于中段；
- * 主题 / 设置 / 关于沉底固定栏。
+ * 左栏顶部功能区（无文件浏览器的引擎控制面 + 项目资产直达，按定案排序）：
+ * 模型设置 / 提示词 / 预设库 / 扩展（技能 + MCP）/ 项目资产；
+ * 紧接其下为常态展开的「面板」文件夹（世界状态 / 世界线 / 登场名录 + 本局自建面板）。
+ * 下段为混合式资产库（用户角色 / 助手 / 角色卡 / 世界书 / 资料），主题 / 设置 / 关于沉底。
  */
-const PRIMARY_NAV_SECTIONS: PanelId[] = ["connect", "preset", "presets", "skills", "mcp"];
+const PRIMARY_NAV_SECTIONS: PanelId[] = ["connect", "preset", "presets", "powers", "project"];
 const MOBILE_PRIMARY_TABS: PanelId[] = ["connect", "preset", "presets"];
-const MOBILE_MORE_TABS: PanelId[] = ["skills", "mcp", "roles", "lorebook", "uploads", "theme"];
-const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, "roles", "lorebook", "uploads", "theme", "powers"];
+const MOBILE_MORE_TABS: PanelId[] = ["powers", "project", "roles", "lorebook", "uploads", "theme"];
+const PANEL_KIND_LABEL: Record<string, string> = { markdown: "文档", svg: "图形", html: "网页" }; // i18n-ignore：用时经 t() 翻
+const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, "roles", "persona", "btw", "lorebook", "uploads", "theme", "powers"];
 /** 抽屉可开全集＝功能区 + 文件浏览器可打开的面板 + 底栏设置与关于 */
 const DRAWER_PANELS: PanelId[] = [...DRAWER_SECTIONS, "settings", "about"];
 /** 右栏可开面板：状态栏 / 世界线 / 登场名录 / 会话树 / agent 面板（桌面端平立分栏，会话左移） */
@@ -235,10 +260,13 @@ const PANEL_LABEL: Record<PanelId, string> = {
 	presets: "预设库", // i18n-ignore
 	skills: "技能", // i18n-ignore
 	mcp: "MCP", // i18n-ignore
+	project: "项目资产", // i18n-ignore
 	powers: "扩展", // i18n-ignore
 	settings: "设置", // i18n-ignore
 	about: "关于", // i18n-ignore
-	roles: "角色", // i18n-ignore
+	roles: "角色卡", // i18n-ignore
+	persona: "用户角色", // i18n-ignore
+	btw: "助手", // i18n-ignore
 	lorebook: "世界书", // i18n-ignore
 	roster: "登场名录", // i18n-ignore
 	uploads: "资料", // i18n-ignore
@@ -256,10 +284,13 @@ const PANEL_ICON: Record<PanelId, (p: { size?: number }) => React.JSX.Element> =
 	presets: IconLibrary,
 	skills: IconSpark,
 	mcp: IconMcp,
+	project: IconFolder,
 	powers: IconPuzzle,
 	settings: IconSettings,
 	about: IconInfo,
 	roles: IconCard,
+	persona: IconPersona,
+	btw: IconBot,
 	lorebook: IconLorebook,
 	roster: IconRoster,
 	uploads: IconUploads,
@@ -343,7 +374,7 @@ export default function App() {
 	const updateErrRef = useRef<string | null>(null);
 	// 顶栏「新建」：点击出两项（新建项目 / 新建对话，2026-09-14 用户点名——一般先建项目）
 	const [newMenuOpen, setNewMenuOpen] = useState(false);
-	const [namingProject, setNamingProject] = useState<false | { mode: "roleplay" | "agent" }>(false);
+	const [namingProject, setNamingProject] = useState<false | { mode: "roleplay" | "agent"; cardPath?: string }>(false);
 	// 顶栏右上角「用户角色」快速切换气泡
 	const [personaMenuOpen, setPersonaMenuOpen] = useState(false);
 	const [personaStore, setPersonaStore] = useState<PersonasResponse | null>(null);
@@ -403,14 +434,19 @@ export default function App() {
 	/** 悬浮窗当前显示的面板（与左右栏并列的第三种形态，同时只开一个） */
 	const [floatPanel, setFloatPanel] = useState<PanelId | AgentPanelId | null>(null);
 	const [studioOpen, setStudioOpen] = useState(false);
-	const [cardLoreOpen, setCardLoreOpen] = useState(false);
+	const [studioCardPath, setStudioCardPath] = useState<string | null>(null);
+	const [studioFromList, setStudioFromList] = useState(false);
 	const [connectEditorTarget, setConnectEditorTarget] = useState<ConnectEditTarget | null>(null);
 	const [presetEditorTarget, setPresetEditorTarget] = useState<PresetEditTarget | null>(null);
 	const sidebarBeforeStudioRef = useRef<boolean | null>(null);
-		const [centerLoreDetail, setCenterLoreDetail] = useState<{ entry: LoreEntryView; scopePath: string } | null>(null);
+		const [centerLoreDetail, setCenterLoreDetail] = useState<{ entry: LoreEntryView; scopePath: string; bookName?: string } | null>(null);
 		const [centerDenylist, setCenterDenylist] = useState(false);
 		const [centerChatAsset, setCenterChatAsset] = useState<ChatAssetTarget | null>(null);
 		const [fsSelection, setFsSelection] = useState<FsSelection | null>(null);
+		const [projectViewerSelection, setProjectViewerSelection] = useState<FsSelection | null>(null);
+		const [panelsFolderOpen, setPanelsFolderOpen] = useState(true);
+		const [panelBusy, setPanelBusy] = useState(false);
+		const panelImportRef = useRef<HTMLInputElement>(null);
 		const [chatAssetTick, setChatAssetTick] = useState(0);
 	const [dark, setDark] = useState(() => getTheme() === "dark");
 	useEffect(() => {
@@ -463,9 +499,30 @@ export default function App() {
 		setCenterChatAsset(null);
 		setFsSelection(null);
 		setMobileMoreOpen(false);
-		if (next !== "roles") setCardLoreOpen(false);
+		if (next !== "roles") {
+			setCardEditorTarget(null);
+			setCardDirectMode(false);
+			setStudioCardPath(null);
+			setStudioFromList(false);
+		}
 		if (next !== "connect") setConnectEditorTarget(null);
 		if (next !== "preset" && next !== "presets") setPresetEditorTarget(null);
+		if (next !== "persona") {
+			setPersonaEditorTarget(null);
+			setPersonaDirectMode(false);
+		}
+		if (next !== "btw") {
+			setBtwEditorTarget(null);
+			setBtwDirectMode(false);
+		}
+		if (next !== "lorebook") {
+			setLoreEditorTarget(null);
+			setLoreDirectMode(false);
+			setCenterLoreDetail(null);
+		}
+		if (next !== "project") {
+			setProjectViewerSelection(null);
+		}
 		if (isFloatPanel(next)) {
 			setFloatPanel(next);
 			return;
@@ -490,6 +547,7 @@ export default function App() {
 			setLeftPanel(null);
 			setCenterChatAsset(null);
 			setFsSelection(null);
+			setProjectViewerSelection(null);
 		}
 		setRightPanel(next);
 	}, [restoreSidebarFromStudio]);
@@ -504,20 +562,218 @@ export default function App() {
 		},
 		[openRight],
 	);
-	/** 在角色板块内切入 00–09 写卡工坊视图，同时自动折叠左侧栏让出横向空间 */
-	const openStudio = useCallback(() => {
-		if (!mobileRef.current && sidebarBeforeStudioRef.current === null) {
-			sidebarBeforeStudioRef.current = sidebarOpen;
+	/** 角色卡独立板块（360px 角色卡列表 + 右扩 420px 历史记录栏；左栏具体卡直点开写卡平台，点「历史」跳过列表直开 420px 历史记录；再点关闭） */
+	const [cardEditorTarget, setCardEditorTarget] = useState<CardEditTarget | null>(null);
+	const [cardDirectMode, setCardDirectMode] = useState(false);
+	/** 切入指定角色卡的 00–09 写卡平台视图（不切当前对话，自动折叠左栏让出横向空间） */
+	const openStudio = useCallback(
+		(cardPath?: string, opts?: { fromList?: boolean }) => {
+			const fromList = Boolean(opts?.fromList);
+			if (!fromList && leftPanel === "roles" && studioOpen && studioCardPath === (cardPath ?? null)) {
+				openLeft(null);
+				return;
+			}
+			if (!mobileRef.current && sidebarBeforeStudioRef.current === null) {
+				sidebarBeforeStudioRef.current = sidebarOpen;
+			}
+			setSidebarOpen(false);
+			setRightPanel(null);
+			setCenterChatAsset(null);
+			setFsSelection(null);
+			setProjectViewerSelection(null);
+			setStudioFromList(fromList);
+			if (cardPath) {
+				setStudioCardPath(cardPath);
+			}
+			if (!fromList) {
+				setCardEditorTarget(null);
+				setCardDirectMode(false);
+			}
+			setLeftPanel("roles");
+			setStudioOpen(true);
+		},
+		[sidebarOpen, leftPanel, studioOpen, studioCardPath, openLeft],
+	);
+	const handleBackFromStudio = useCallback(() => {
+		if (studioFromList) {
+			restoreSidebarFromStudio();
+		} else {
+			openLeft(null);
 		}
-		setSidebarOpen(false);
-		setRightPanel(null);
-		setCenterChatAsset(null);
-		setRolesTab("card");
-		setLeftPanel("roles");
-		setStudioOpen(true);
-	}, [sidebarOpen]);
-	/** 角色板块的当前页签：角色卡库 ⇄ 用户角色 */
-	const [rolesTab, setRolesTab] = useState<RolesTab>("card");
+	}, [studioFromList, restoreSidebarFromStudio, openLeft]);
+	const openCardOverview = useCallback(
+		(opts?: { create?: boolean }) => {
+			if (opts?.create) {
+				if (leftPanel === "roles" && !studioOpen && cardDirectMode && cardEditorTarget?.kind === "new") {
+					openLeft(null);
+					return;
+				}
+				setCardDirectMode(true);
+				setCardEditorTarget({ kind: "new" });
+				openLeft("roles");
+				return;
+			}
+			if (leftPanel === "roles" && !studioOpen && !cardDirectMode) {
+				openLeft(null);
+				return;
+			}
+			setCardDirectMode(false);
+			setCardEditorTarget(null);
+			openLeft("roles");
+		},
+		[leftPanel, studioOpen, cardDirectMode, cardEditorTarget, openLeft],
+	);
+	const openCardHistory = useCallback(
+		(path: string) => {
+			if (
+				leftPanel === "roles" &&
+				!studioOpen &&
+				cardDirectMode &&
+				cardEditorTarget?.kind === "history" &&
+				cardEditorTarget.path === path
+			) {
+				openLeft(null);
+				return;
+			}
+			setCardDirectMode(true);
+			setCardEditorTarget({ kind: "history", path });
+			openLeft("roles");
+		},
+		[leftPanel, studioOpen, cardDirectMode, cardEditorTarget, openLeft],
+	);
+	/** 用户角色独立板块（对齐模型设置的展示栏 + 右扩配置副栏；文件浏览器点具体角色时 directMode=true 跳过展示栏；再点同项关闭） */
+	const [personaEditorTarget, setPersonaEditorTarget] = useState<PersonaEditTarget | null>(null);
+	const [personaDirectMode, setPersonaDirectMode] = useState(false);
+	const openPersonaOverview = useCallback(
+		(opts?: { create?: boolean }) => {
+			if (opts?.create) {
+				if (leftPanel === "persona" && personaDirectMode && personaEditorTarget?.kind === "new") {
+					openLeft(null);
+					return;
+				}
+				setPersonaDirectMode(true);
+				setPersonaEditorTarget({ kind: "new" });
+				openLeft("persona");
+				return;
+			}
+			if (leftPanel === "persona" && !personaDirectMode) {
+				openLeft(null);
+				return;
+			}
+			setPersonaDirectMode(false);
+			setPersonaEditorTarget(null);
+			openLeft("persona");
+		},
+		[leftPanel, personaDirectMode, personaEditorTarget, openLeft],
+	);
+	const openPersonaDetail = useCallback(
+		(id: string) => {
+			if (
+				leftPanel === "persona" &&
+				personaDirectMode &&
+				personaEditorTarget?.kind === "detail" &&
+				personaEditorTarget.id === id
+			) {
+				openLeft(null);
+				return;
+			}
+			setPersonaDirectMode(true);
+			setPersonaEditorTarget({ kind: "detail", id });
+			openLeft("persona");
+		},
+		[leftPanel, personaDirectMode, personaEditorTarget, openLeft],
+	);
+	/** 助手独立板块（与用户角色同款：360px 展示栏 + 右扩 420px 配置副栏；文件浏览器直达跳过展示；再点同项关闭） */
+	const [btwEditorTarget, setBtwEditorTarget] = useState<BtwEditTarget | null>(null);
+	const [btwDirectMode, setBtwDirectMode] = useState(false);
+	const openBtwOverview = useCallback(
+		(opts?: { create?: boolean }) => {
+			if (opts?.create) {
+				if (leftPanel === "btw" && btwDirectMode && btwEditorTarget?.kind === "new-template") {
+					openLeft(null);
+					return;
+				}
+				setBtwDirectMode(true);
+				setBtwEditorTarget({ kind: "new-template" });
+				openLeft("btw");
+				return;
+			}
+			if (leftPanel === "btw" && !btwDirectMode) {
+				openLeft(null);
+				return;
+			}
+			setBtwDirectMode(false);
+			setBtwEditorTarget(null);
+			openLeft("btw");
+		},
+		[leftPanel, btwDirectMode, btwEditorTarget, openLeft],
+	);
+	const openBtwDetail = useCallback(
+		(target: BtwEditTarget) => {
+			if (leftPanel === "btw" && btwDirectMode && isSameBtwTarget(btwEditorTarget, target)) {
+				openLeft(null);
+				return;
+			}
+			setBtwDirectMode(true);
+			setBtwEditorTarget(target);
+			openLeft("btw");
+		},
+		[leftPanel, btwDirectMode, btwEditorTarget, openLeft],
+	);
+	/** 世界书独立板块（360px 世界书目录 + 右扩 420px 单书内容/新建；左栏点具体世界书跳过目录直达 420px；再点关闭） */
+	const [loreEditorTarget, setLoreEditorTarget] = useState<LoreEditTarget | null>(null);
+	const [loreDirectMode, setLoreDirectMode] = useState(false);
+	const openLoreOverview = useCallback(
+		(opts?: { create?: boolean }) => {
+			setCenterLoreDetail(null);
+			if (opts?.create) {
+				if (leftPanel === "lorebook" && loreDirectMode && loreEditorTarget?.kind === "new") {
+					openLeft(null);
+					return;
+				}
+				setLoreDirectMode(true);
+				setLoreEditorTarget({ kind: "new" });
+				openLeft("lorebook");
+				return;
+			}
+			if (leftPanel === "lorebook" && !loreDirectMode) {
+				openLeft(null);
+				return;
+			}
+			setLoreDirectMode(false);
+			setLoreEditorTarget(null);
+			openLeft("lorebook");
+		},
+		[leftPanel, loreDirectMode, loreEditorTarget, openLeft],
+	);
+	const openLoreBook = useCallback(
+		(path: string, name?: string) => {
+			setCenterLoreDetail(null);
+			if (
+				leftPanel === "lorebook" &&
+				loreDirectMode &&
+				loreEditorTarget?.kind === "book" &&
+				loreEditorTarget.path === path
+			) {
+				openLeft(null);
+				return;
+			}
+			setLoreDirectMode(true);
+			setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) });
+			openLeft("lorebook");
+		},
+		[leftPanel, loreDirectMode, loreEditorTarget, openLeft],
+	);
+	const refreshPersonaStore = useCallback(() => {
+		apiGetCacheClear("/api/personas");
+		void apiGet<PersonasResponse>("/api/personas")
+			.then((pr) => {
+				setPersonaStore(pr);
+				const active = pr.personas.find((p) => p.id === pr.activeId);
+				setUserAvatarUrl(active?.avatar ? personaAvatarUrl(active.id) : null);
+			})
+			.catch(() => {});
+	}, []);
 	/** 抽屉上次停在哪一格（收起后仍记住，见落盘 effect 与 toggleDrawer） */
 	const lastSectionRef = useRef<PanelId | null>(initialPanels.lastSection);
 	/** /store 存档命名弹窗 */
@@ -1081,7 +1337,7 @@ export default function App() {
 				const card = await apiGet<CardResponse>("/api/card");
 				setCardGreetings(Array.isArray(card.greetings) ? card.greetings.map((g) => g.text) : []);
 				setCardGreetingIndex(typeof card.greetingIndex === "number" ? card.greetingIndex : 0);
-				if (card.path && /\.png$/i.test(card.path)) {
+				if (card.path && (card.hasCover ?? /\.png$/i.test(card.path))) {
 					// 不拼缓存参数：新鲜度由服务端 ETag 保证（换过卡图 mtime 就变）。
 					// 拼 `&t=Date.now()` 会让这张几 MB 的卡图永不命中缓存，且与 CardPanel 的
 					// 同一张图分成两个 URL 各下一遍。
@@ -2258,39 +2514,26 @@ export default function App() {
 			case "skills":
 				return <PowersPanel section="skills" toast={pushToast} />;
 			case "mcp":
+				return <PowersPanel section="mcp" toast={pushToast} />;
+			case "project":
 				return (
-					<>
-						<PowersPanel section="mcp" toast={pushToast} />
-						<PanelDock
-							variant="dropdown"
-							panels={agentPanels}
-							charName={charName}
-							activeAgent={activeAgentName}
-							rosterActive={rightPanel === "roster"}
-							onOpenRoster={() => toggleRight("roster")}
-							onOpen={(name) => toggleRight(agentId(name))}
-							toast={pushToast}
-						/>
-					</>
+					<ProjectAssetsPanel
+						charName={charName}
+						conversationMode={conversationMode}
+						sessions={sessions}
+						chats={chats}
+						activeFile={projectViewerSelection}
+						revisionKey={chatAssetTick + agentTick}
+						busy={busy}
+						onSelectFile={setProjectViewerSelection}
+						onQuoteRef={handleQuoteFsRef}
+						onChanged={() => setChatAssetTick((n) => n + 1)}
+						onOpenCardsOverview={() => openCardOverview()}
+						toast={pushToast}
+					/>
 				);
 			case "powers":
-				return (
-					<>
-						<PowersPanel toast={pushToast} />
-						{/* agent 自建面板的清单与导入导出：原顶栏「面板坞」下拉退场后落这里
-						    （它们是扩展能力跑出来的产物）。开合仍走悬浮球那套。 */}
-						<PanelDock
-							variant="dropdown"
-							panels={agentPanels}
-							charName={charName}
-							activeAgent={activeAgentName}
-							rosterActive={rightPanel === "roster"}
-							onOpenRoster={() => toggleRight("roster")}
-							onOpen={(name) => toggleRight(agentId(name))}
-							toast={pushToast}
-						/>
-					</>
-				);
+				return <PowersPanel toast={pushToast} />;
 			case "settings":
 				return (
 					<SettingsPanel
@@ -2309,41 +2552,125 @@ export default function App() {
 					/>
 				);
 			case "roles":
+				if (studioOpen) {
+					return (
+						<div className="roles-panel">
+							<div className="roles-view">
+								<CardStudio
+									cardPath={studioCardPath}
+									onBack={handleBackFromStudio}
+									onClose={() => openLeft(null)}
+									onApplied={() => {
+										apiGetCacheClear("/api/card");
+										apiGetCacheClear("/api/cards");
+										bumpWatchPanels();
+										setChatAssetTick((n) => n + 1);
+										void refreshCardFront();
+									}}
+								/>
+							</div>
+						</div>
+					);
+				}
+				if (cardDirectMode && cardEditorTarget) {
+					return (
+						<CardHistoryPane
+							target={cardEditorTarget}
+							standalone={true}
+							currentSessionPath={sessions?.find((s) => s.current)?.path ?? null}
+							onClose={() => openLeft(null)}
+							onCreated={(path) => setCardEditorTarget({ kind: "history", path })}
+							onOpenStudio={(path) => openStudio(path, { fromList: true })}
+							onEnterChat={() => {
+								if (mobileRef.current) openLeft(null);
+								dismissWelcome();
+							}}
+							onOpenSession={handleOpenSession}
+							onNewProject={handleNewProject}
+							onNewSessionInChat={handleNewSessionInChat}
+							onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
+							toast={pushToast}
+						/>
+					);
+				}
 				return (
-					<RolesPanel
-						tab={rolesTab}
-						onTab={(t) => {
-							restoreSidebarFromStudio();
-							if (t !== "card") setCardLoreOpen(false);
-							setRolesTab(t);
-						}}
+					<CardPanel
 						toast={pushToast}
-						onBtwProfileChange={setBtwProfile}
-						studioOpen={studioOpen}
-						onOpenStudio={() => {
-							setCardLoreOpen(false);
-							openStudio();
-						}}
-						onBackFromStudio={restoreSidebarFromStudio}
-						onCloseStudioPanel={() => openLeft(null)}
-						onStudioApplied={() => apiGetCacheClear("/api/card")}
-						active={leftPanel === "roles"}
-						onEnterChat={() => {
-							if (mobileRef.current) openLeft(null);
-							dismissWelcome();
-						}}
+						editorTarget={cardEditorTarget}
+						onOpenEditor={setCardEditorTarget}
+						onOpenStudio={(path) => openStudio(path, { fromList: true })}
 						onGoHome={() => {
 							openLeft(null);
 							showWelcome();
 						}}
-						onFrontChange={() => void refreshCardFront()}
-						headerTabs={true}
-						lorePickerOpen={cardLoreOpen}
-						onToggleLorePicker={() => setCardLoreOpen((v) => !v)}
+						onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
+					/>
+				);
+			case "persona":
+				if (personaDirectMode && personaEditorTarget) {
+					return (
+						<PersonaEditorPane
+							target={personaEditorTarget}
+							standalone={true}
+							onClose={() => openLeft(null)}
+							onCreated={(id) => setPersonaEditorTarget({ kind: "detail", id })}
+							onPersonasChanged={refreshPersonaStore}
+							toast={pushToast}
+						/>
+					);
+				}
+				return (
+					<PersonaPanel
+						toast={pushToast}
+						editorTarget={personaEditorTarget}
+						onOpenEditor={setPersonaEditorTarget}
+						onPersonasChanged={refreshPersonaStore}
+					/>
+				);
+			case "btw":
+				if (btwDirectMode && btwEditorTarget) {
+					return (
+						<BtwEditorPane
+							target={btwEditorTarget}
+							standalone={true}
+							onClose={() => openLeft(null)}
+							onSelectTarget={setBtwEditorTarget}
+							onProfileChange={setBtwProfile}
+							toast={pushToast}
+						/>
+					);
+				}
+				return (
+					<BtwRolePanel
+						toast={pushToast}
+						editorTarget={btwEditorTarget}
+						onOpenEditor={setBtwEditorTarget}
+						onProfileChange={setBtwProfile}
 					/>
 				);
 			case "lorebook":
-				return <LorebookPanel toast={pushToast} onOpenDetail={(entry, scopePath) => setCenterLoreDetail({ entry, scopePath })} />;
+				if (loreDirectMode && loreEditorTarget) {
+					return (
+						<LorebookDetailPane
+							target={loreEditorTarget}
+							standalone={true}
+							onClose={() => openLeft(null)}
+							onCreated={(path, name) => setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) })}
+							onOpenEntryDetail={(entry, scopePath, bookName) => setCenterLoreDetail({ entry, scopePath, bookName })}
+							toast={pushToast}
+						/>
+					);
+				}
+				return (
+					<LorebookPanel
+						toast={pushToast}
+						editorTarget={loreEditorTarget}
+						onOpenEditor={(next) => {
+							setCenterLoreDetail(null);
+							setLoreEditorTarget(next);
+						}}
+					/>
+				);
 			case "roster":
 				return <RosterPanel state={worldState} toast={pushToast} />;
 			case "status":
@@ -2403,6 +2730,7 @@ export default function App() {
 					onClick={() => {
 						setCenterChatAsset(null);
 						setFsSelection(null);
+						setProjectViewerSelection(null);
 						setLeftPanel(null);
 						if (welcome) listRef.current?.scrollTo({ top: 0, behavior: "smooth" });
 						else showWelcome();
@@ -2414,8 +2742,34 @@ export default function App() {
 				</button>
 			</div>
 
-			{/* 第一段：纯功能区（无文件浏览器，模型设置置顶） */}
+			{/* 第一段：纯功能区（模型设置 / 提示词 / 预设库 / 扩展 / 项目资产） + 常态展开「面板」文件夹 */}
 			<nav className="wb-nav" aria-label={t("板块")}>
+				<input
+					ref={panelImportRef}
+					type="file"
+					accept=".json,application/json"
+					hidden
+					onChange={(e) => {
+						const f = e.target.files?.[0];
+						e.target.value = "";
+						if (!f) return;
+						void (async () => {
+							try {
+								const body: unknown = JSON.parse(await f.text());
+								const r = await apiPost<{ imported: number; names: string[]; errors: string[] }>("/api/panels/import", body);
+								if (r.errors?.length) {
+									pushToast("warning", t("导入完成但有失败：\n{errors}", { errors: r.errors.join("\n") }));
+								}
+								if (r.names?.[0]) {
+									if (welcome) dismissWelcome();
+									toggleRight(agentId(r.names[0]));
+								}
+							} catch (err) {
+								pushToast("error", t("导入失败：{err}", { err: err instanceof Error ? err.message : String(err) }));
+							}
+						})();
+					}}
+				/>
 				{PRIMARY_NAV_SECTIONS.map((sid) => {
 					const Ic = PANEL_ICON[sid];
 					const active = leftPanel === sid;
@@ -2432,6 +2786,162 @@ export default function App() {
 						</button>
 					);
 				})}
+
+				{/* 常态展开的「面板」文件夹（从项目资产重复提拔的高频视图：世界状态 / 世界线 / 登场名录 + 本局自建面板） */}
+				<div className="wb-panels-folder">
+					<div
+						className="wb-panels-head"
+						role="button"
+						tabIndex={0}
+						aria-expanded={panelsFolderOpen}
+						onClick={() => setPanelsFolderOpen((v) => !v)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setPanelsFolderOpen((v) => !v);
+							}
+						}}
+					>
+						<span className="wb-panels-chev">
+							{panelsFolderOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+						</span>
+						<IconDock size={14} className="wb-panels-ico" />
+						<span className="wb-panels-title">{t("面板")}</span>
+						<span className="wb-panels-acts" onClick={(e) => e.stopPropagation()}>
+							<button
+								type="button"
+								className="wb-panels-mini"
+								title={t("导入面板")}
+								aria-label={t("导入面板")}
+								onClick={() => panelImportRef.current?.click()}
+							>
+								<IconUpload size={11.5} />
+							</button>
+							{agentPanels.length > 0 && (
+								<button
+									type="button"
+									className="wb-panels-mini"
+									title={t("全部导出")}
+									aria-label={t("全部导出")}
+									onClick={() => {
+										const data = {
+											format: "liyuan-panels",
+											version: 1,
+											exported: new Date().toISOString(),
+											card: charName,
+											panels: agentPanels.map(({ name, kind, content }) => ({ name, kind, content })),
+										};
+										const blob = new Blob([JSON.stringify(data, null, "\t")], { type: "application/json" });
+										const a = document.createElement("a");
+										a.href = URL.createObjectURL(blob);
+										a.download = `${charName || "panels"}.liyuan-panels.json`;
+										a.click();
+										URL.revokeObjectURL(a.href);
+									}}
+								>
+									<IconDownload size={11.5} />
+								</button>
+							)}
+						</span>
+					</div>
+					{panelsFolderOpen && (
+						<div className="wb-panels-list">
+							{(
+								[
+									{ id: "status", label: t("世界状态"), Icon: IconStatus },
+									{ id: "worldline", label: t("世界线"), Icon: IconWorldline },
+									{ id: "roster", label: t("登场名录"), Icon: IconRoster },
+								] as Array<{ id: PanelId; label: string; Icon: (p: { size?: number }) => React.JSX.Element }>
+							).map(({ id, label, Icon }) => {
+								const active = rightPanel === id;
+								return (
+									<button
+										key={id}
+										type="button"
+										className={`wb-panel-item ${active ? "active" : ""}`}
+										aria-current={active}
+										onClick={() => {
+											if (welcome) dismissWelcome();
+											toggleRight(id);
+											if (mobileRef.current) setSidebarOpen(false);
+										}}
+									>
+										<Icon size={13.5} />
+										<span className="wb-panel-item-label">{label}</span>
+									</button>
+								);
+							})}
+							{agentPanels.map((p) => {
+								const pid = agentId(p.name);
+								const active = floatPanel === pid || rightPanel === pid;
+								return (
+									<div key={p.name} className={`wb-panel-item-row ${active ? "active" : ""}`}>
+										<button
+											type="button"
+											className={`wb-panel-item ${active ? "active" : ""}`}
+											title={p.name}
+											aria-current={active}
+											onClick={() => {
+												if (welcome) dismissWelcome();
+												toggleRight(pid);
+												if (mobileRef.current) setSidebarOpen(false);
+											}}
+										>
+											<IconDock size={13.5} />
+											<span className="wb-panel-item-label">{p.name}</span>
+											<span className="wb-panel-item-kind">{t(PANEL_KIND_LABEL[p.kind] ?? p.kind)}</span>
+										</button>
+										<span className="wb-panel-item-acts">
+											<button
+												type="button"
+												className="wb-panels-mini"
+												title={t("导出此面板")}
+												aria-label={t("导出此面板")}
+												onClick={() => {
+													const data = {
+														format: "liyuan-panels",
+														version: 1,
+														exported: new Date().toISOString(),
+														card: charName,
+														panels: [{ name: p.name, kind: p.kind, content: p.content }],
+													};
+													const blob = new Blob([JSON.stringify(data, null, "\t")], { type: "application/json" });
+													const a = document.createElement("a");
+													a.href = URL.createObjectURL(blob);
+													a.download = `${p.name}.liyuan-panels.json`;
+													a.click();
+													URL.revokeObjectURL(a.href);
+												}}
+											>
+												<IconDownload size={11} />
+											</button>
+											<ConfirmButton
+												className="wb-panels-mini danger"
+												disabled={panelBusy}
+												title={t("删除此面板")}
+												aria-label={t("删除面板「{name}」", { name: p.name })}
+												confirmText={t("确认")}
+												onConfirm={async () => {
+													if (panelBusy) return;
+													setPanelBusy(true);
+													try {
+														await apiDelete(`/api/panels?name=${encodeURIComponent(p.name)}`);
+													} catch (err) {
+														pushToast("error", err instanceof Error ? err.message : String(err));
+													} finally {
+														setPanelBusy(false);
+													}
+												}}
+											>
+												<IconTrash size={11} />
+											</ConfirmButton>
+										</span>
+									</div>
+								);
+							})}
+						</div>
+					)}
+				</div>
 			</nav>
 
 			{/* 第二段：混合式真实文件浏览器区（用户角色 / 助手 / 角色卡 / 世界书 / 资料） */}
@@ -2443,9 +2953,50 @@ export default function App() {
 					fsSelection={fsSelection}
 					fsRevision={chatAssetTick + agentTick}
 					btwProfile={btwProfile}
+					personaOverviewOpen={leftPanel === "persona" && !personaDirectMode}
+					viewingPersonaId={
+						leftPanel === "persona" && personaEditorTarget?.kind === "detail"
+							? personaEditorTarget.id
+							: null
+					}
+					btwOverviewOpen={leftPanel === "btw" && !btwDirectMode}
+					viewingBtwTarget={leftPanel === "btw" ? btwEditorTarget : null}
+					cardOverviewOpen={leftPanel === "roles" && !studioOpen && !cardDirectMode}
+					viewingCardPath={
+						leftPanel === "roles" && !studioOpen && cardEditorTarget?.kind === "history"
+							? cardEditorTarget.path
+							: null
+					}
+					studioCardPath={leftPanel === "roles" && studioOpen ? studioCardPath : null}
+					loreOverviewOpen={leftPanel === "lorebook" && !loreDirectMode}
+					viewingLorePath={
+						leftPanel === "lorebook" && loreEditorTarget?.kind === "book"
+							? loreEditorTarget.path
+							: null
+					}
 					busy={busy}
+					onOpenPersonaOverview={openPersonaOverview}
+					onOpenPersonaDetail={openPersonaDetail}
+					onPersonasChanged={refreshPersonaStore}
+					onOpenBtwOverview={openBtwOverview}
+					onOpenBtwDetail={openBtwDetail}
+					onOpenCardOverview={openCardOverview}
+					onOpenCardHistory={openCardHistory}
+					onOpenCardStudio={(cardPath) => openStudio(cardPath, { fromList: false })}
+					onOpenLoreOverview={openLoreOverview}
+					onOpenLoreBook={openLoreBook}
 					onSelectFs={(sel) => {
+						if (
+							sel.scope.kind === "uploads" &&
+							sel.relPath === "" &&
+							fsSelection?.scope.kind === "uploads" &&
+							fsSelection.relPath === ""
+						) {
+							setFsSelection(null);
+							return;
+						}
 						setFsSelection(sel);
+						setProjectViewerSelection(null);
 						setLeftPanel(null);
 						setCenterChatAsset(null);
 						setRightPanel(null);
@@ -2453,100 +3004,22 @@ export default function App() {
 						if (mobileRef.current) setSidebarOpen(false);
 					}}
 					onQuoteRef={handleQuoteFsRef}
-					onOpenSession={async (path, cardPath) => {
-						setLeftPanel(null);
-						setFsSelection(null);
-						setCenterChatAsset(null);
-						if (mobileRef.current) setSidebarOpen(false);
-						if (cardPath) {
-							try {
-								await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
-								bumpWatchPanels();
-							} catch (err) {
-								pushToast("error", err instanceof Error ? err.message : String(err));
-								return;
-							}
-						}
-						ws.send({ type: "open", path });
-						dismissWelcome();
-					}}
-					onNewProject={async (mode, cardPath) => {
-						setLeftPanel(null);
-						setFsSelection(null);
-						if (cardPath) {
-							try {
-								const curCards = await apiGet<{ current: string }>("/api/cards");
-								if (curCards.current !== cardPath) {
-									await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
-									ws.send({ type: "sessions" });
-									bumpWatchPanels();
-								}
-							} catch (err) {
-								pushToast("error", err instanceof Error ? err.message : String(err));
-								return;
-							}
-						}
-						setNamingProject({ mode: mode === "agent" ? "agent" : "roleplay" });
-					}}
-					onNewSessionInChat={async (chatId, cardPath) => {
-						setLeftPanel(null);
-						setFsSelection(null);
-						if (mobileRef.current) setSidebarOpen(false);
-						if (cardPath) {
-							try {
-								const curCards = await apiGet<{ current: string }>("/api/cards");
-								if (curCards.current !== cardPath) {
-									await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
-									bumpWatchPanels();
-								}
-							} catch (err) {
-								pushToast("error", err instanceof Error ? err.message : String(err));
-								return;
-							}
-						}
-						ws.send({ type: "chat_new_session", chatId });
-						dismissWelcome();
-					}}
+					onOpenSession={handleOpenSession}
+					onNewProject={handleNewProject}
+					onNewSessionInChat={handleNewSessionInChat}
 					onSwitchCard={async (cardPath) => {
-						try {
-							await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
-							setFsSelection(null);
-							setLeftPanel(null);
-							setChatAssetTick((n) => n + 1);
-							bumpWatchPanels();
-							dismissWelcome();
-						} catch (err) {
-							pushToast("error", err instanceof Error ? err.message : String(err));
-						}
-					}}
-					onOpenCardProfile={async (cardPath, studio = false) => {
-						try {
-							const curCards = await apiGet<{ current: string }>("/api/cards");
-							if (curCards.current !== cardPath) {
-								await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
-								bumpWatchPanels();
-							}
-						} catch (err) {
-							pushToast("error", err instanceof Error ? err.message : String(err));
-							return;
-						}
-						setRolesTab("card");
-						openLeft("roles");
-						if (studio) {
-							setCardLoreOpen(false);
-							openStudio();
-						}
+						await handleSwitchCard(cardPath);
+						setLeftPanel(null);
 					}}
 					onOpenPanel={(panel) => {
 						if (panel === "roles-card") {
-							setRolesTab("card");
-							openLeft("roles");
+							openCardOverview();
 						} else if (panel === "roles-persona") {
-							setRolesTab("persona");
-							openLeft("roles");
+							openPersonaOverview();
 						} else if (panel === "roles-btw") {
-							setRolesTab("btw");
-							openLeft("roles");
+							openBtwOverview();
+						} else if (panel === "lorebook") {
+							openLoreOverview();
 						} else {
 							openLeft(panel);
 						}
@@ -2646,42 +3119,22 @@ export default function App() {
 			>
 				{open && !(headId === "roles" && studioOpen) && (
 					<div className="panel-head workspace-section-head">
-						{headId === "roles" ? (
-							<div className="panel-head-tabs" role="group" aria-label={t("角色视图")}>
-								<button
-									type="button"
-									className={`panel-head-tab ${rolesTab === "card" ? "active" : ""}`}
-									onClick={() => setRolesTab("card")}
-								>
-									{t("角色卡库")}
-								</button>
-								<button
-									type="button"
-									className={`panel-head-tab ${rolesTab === "persona" ? "active" : ""}`}
-									onClick={() => {
-										setCardLoreOpen(false);
-										setRolesTab("persona");
-									}}
-								>
-									{t("用户角色")}
-								</button>
-								<button
-									type="button"
-									className={`panel-head-tab ${rolesTab === "btw" ? "active" : ""}`}
-									onClick={() => {
-										setCardLoreOpen(false);
-										setRolesTab("btw");
-									}}
-								>
-									{t("助手")}
-								</button>
-							</div>
-						) : (
-							<span className="panel-head-title">
-								<HeadIcon size={16} />
-								{agent ? agent.name : panelLabel(headId)}
-							</span>
-						)}
+						<span className="panel-head-title">
+							<HeadIcon size={16} />
+							{agent
+								? agent.name
+								: headId === "roles" && cardDirectMode
+									? cardEditorTarget?.kind === "new"
+										? t("新建角色卡")
+										: t("历史记录")
+									: headId === "lorebook" && loreDirectMode
+										? loreEditorTarget?.kind === "new"
+											? t("新建世界书")
+											: loreEditorTarget?.kind === "book"
+												? loreEditorTarget.name || loreNameFromPath(loreEditorTarget.path)
+												: panelLabel(headId)
+										: panelLabel(headId)}
+						</span>
 						<span className="panel-head-actions">
 							{refreshable && (
 								<button className="icon-btn" onClick={doRefresh} title={t("刷新")} aria-label={t("刷新面板")}>
@@ -2738,14 +3191,6 @@ export default function App() {
 							</div>
 						);
 					})}
-					{open && centerLoreDetail && !mobileRef.current && (
-						<LoreDetailCenter
-							entry={centerLoreDetail.entry}
-							scopePath={centerLoreDetail.scopePath}
-							onClose={() => setCenterLoreDetail(null)}
-							toast={pushToast}
-						/>
-					)}
 					{open && centerDenylist && (
 						<BashDenylistCenter
 							onClose={() => setCenterDenylist(false)}
@@ -2773,6 +3218,72 @@ export default function App() {
 		dismissWelcome();
 	};
 
+	const handleOpenSession = useCallback(
+		async (path: string, cardPath?: string) => {
+			setLeftPanel(null);
+			setFsSelection(null);
+			setCenterChatAsset(null);
+			if (mobileRef.current) setSidebarOpen(false);
+			if (cardPath) {
+				try {
+					await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
+					bumpWatchPanels();
+				} catch (err) {
+					pushToast("error", err instanceof Error ? err.message : String(err));
+					return;
+				}
+			}
+			ws.send({ type: "open", path });
+			dismissWelcome();
+		},
+		[ws, dismissWelcome, pushToast],
+	);
+	const handleNewProject = useCallback(
+		(mode: "rp" | "agent", cardPath?: string) => {
+			setNamingProject({
+				mode: mode === "agent" ? "agent" : "roleplay",
+				...(cardPath ? { cardPath } : {}),
+			});
+		},
+		[],
+	);
+	const handleNewSessionInChat = useCallback(
+		async (chatId: string, cardPath?: string) => {
+			setLeftPanel(null);
+			setFsSelection(null);
+			if (mobileRef.current) setSidebarOpen(false);
+			if (cardPath) {
+				try {
+					const curCards = await apiGet<{ current: string }>("/api/cards");
+					if (curCards.current !== cardPath) {
+						await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
+						bumpWatchPanels();
+					}
+				} catch (err) {
+					pushToast("error", err instanceof Error ? err.message : String(err));
+					return;
+				}
+			}
+			ws.send({ type: "chat_new_session", chatId });
+			dismissWelcome();
+		},
+		[ws, dismissWelcome, pushToast],
+	);
+	const handleSwitchCard = useCallback(
+		async (cardPath: string) => {
+			try {
+				await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
+				setFsSelection(null);
+				setChatAssetTick((n) => n + 1);
+				bumpWatchPanels();
+				dismissWelcome();
+			} catch (err) {
+				pushToast("error", err instanceof Error ? err.message : String(err));
+			}
+		},
+		[dismissWelcome, pushToast],
+	);
+
 	const openPanelFromWelcome = (
 		id: "connect" | "card" | "powers" | "sessions" | "lorebook" | "preset" | "persona",
 	) => {
@@ -2781,9 +3292,16 @@ export default function App() {
 			ws.send({ type: "sessions" });
 			return;
 		}
-		if (id === "card" || id === "persona") {
-			setRolesTab(id);
-			openLeft("roles");
+		if (id === "card") {
+			openCardOverview();
+			return;
+		}
+		if (id === "persona") {
+			openPersonaOverview();
+			return;
+		}
+		if (id === "lorebook") {
+			openLoreOverview();
 			return;
 		}
 		openLeft(id);
@@ -2926,10 +3444,18 @@ export default function App() {
 	}, []);
 
 	const middleOpen = Boolean(leftPanel || centerChatAsset || fsSelection);
-	const showCardLoreSub = leftPanel === "roles" && rolesTab === "card" && !studioOpen && cardLoreOpen;
+	const showCardSub = leftPanel === "roles" && !studioOpen && !cardDirectMode && cardEditorTarget !== null;
+	const showCardDirect = leftPanel === "roles" && !studioOpen && cardDirectMode && cardEditorTarget !== null;
 	const showConnectSub = leftPanel === "connect" && connectEditorTarget !== null;
 	const showPresetSub = (leftPanel === "preset" || leftPanel === "presets") && presetEditorTarget !== null;
-	const middleSubOpen = showCardLoreSub || showConnectSub || showPresetSub;
+	const showPersonaSub = leftPanel === "persona" && !personaDirectMode && personaEditorTarget !== null;
+	const showPersonaDirect = leftPanel === "persona" && personaDirectMode && personaEditorTarget !== null;
+	const showBtwSub = leftPanel === "btw" && !btwDirectMode && btwEditorTarget !== null;
+	const showBtwDirect = leftPanel === "btw" && btwDirectMode && btwEditorTarget !== null;
+	const showLoreSub = leftPanel === "lorebook" && !loreDirectMode && loreEditorTarget !== null;
+	const showLoreDirect = leftPanel === "lorebook" && loreDirectMode && loreEditorTarget !== null;
+	const showProjectSub = leftPanel === "project" && projectViewerSelection !== null;
+	const middleSubOpen = showCardSub || showConnectSub || showPresetSub || showPersonaSub || showBtwSub || showLoreSub || showProjectSub;
 	const middleWide = Boolean(
 		centerChatAsset ||
 		fsSelection ||
@@ -2977,19 +3503,35 @@ export default function App() {
 				<UpdateModal update={updateInfo} onClose={() => setUpdateModalOpen(false)} onToast={pushToast} />
 			)}
 
-			{/* 顶栏「新建项目」起名弹窗（与左栏同一条 onNew 通道） */}
+			{/* 顶栏「新建项目」起名弹窗（与左栏/历史记录同一条 onNew 通道；确认后才切目标卡，取消不污染当前卡） */}
 			{namingProject && (
 				<NewProjectBox
 					initial={nextProjectName(chats ?? [])}
 					defaultMode={namingProject.mode}
 					busy={busy}
 					onDone={(name, mode, greeting) => {
+						const targetCard = namingProject.cardPath;
 						setNamingProject(false);
-						if (name) {
+						if (!name) return;
+						void (async () => {
+							if (targetCard) {
+								try {
+									const curCards = await apiGet<{ current: string }>("/api/cards");
+									if (curCards.current !== targetCard) {
+										await apiPost("/api/card/switch", { card: targetCard, switchSession: false });
+										bumpWatchPanels();
+									}
+								} catch (err) {
+									pushToast("error", err instanceof Error ? err.message : String(err));
+									return;
+								}
+							}
+							setLeftPanel(null);
+							setFsSelection(null);
 							ws.send({ type: "new", name, ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
 							setChatAssetTick((n) => n + 1);
 							dismissWelcome();
-						}
+						})();
 					}}
 				/>
 			)}
@@ -3251,8 +3793,7 @@ export default function App() {
 											className="tb-persona-pop-manage"
 											onClick={() => {
 												setPersonaMenuOpen(false);
-												setRolesTab("persona");
-												openLeft("roles");
+												openPersonaOverview();
 											}}
 										>
 											{t("管理用户角色…")}
@@ -3270,15 +3811,28 @@ export default function App() {
 					style={{ "--story-frac": storyFrac } as React.CSSProperties}
 				>
 					<div
-						className={`workspace-middle-slot ${middleOpen ? "workspace-middle-slot-open" : "workspace-middle-slot-hidden"} ${middleWide ? "workspace-middle-slot-wide" : "workspace-middle-slot-compact"} ${middleSubOpen ? "workspace-middle-slot-subopen" : ""} ${showConnectSub || showPresetSub ? "workspace-middle-slot-subwide" : ""}`}
+						className={`workspace-middle-slot ${middleOpen ? "workspace-middle-slot-open" : "workspace-middle-slot-hidden"} ${middleWide ? "workspace-middle-slot-wide" : "workspace-middle-slot-compact"} ${showCardDirect || showPersonaDirect || showBtwDirect || showLoreDirect ? "workspace-middle-slot-detail" : ""} ${middleSubOpen ? "workspace-middle-slot-subopen" : ""} ${showCardSub || showConnectSub || showPresetSub || showPersonaSub || showBtwSub || showLoreSub ? "workspace-middle-slot-subwide" : ""} ${showProjectSub ? "workspace-middle-slot-subproj" : ""}`}
 						hidden={!middleOpen}
 						aria-hidden={!middleOpen}
 					>
 						{workspaceSectionView()}
-						{showCardLoreSub && (
-							<CardLorePicker
+						{showCardSub && cardEditorTarget && (
+							<CardHistoryPane
+								target={cardEditorTarget}
+								currentSessionPath={currentSession?.path ?? null}
+								onClose={() => setCardEditorTarget(null)}
+								onCreated={(path) => setCardEditorTarget({ kind: "history", path })}
+								onOpenStudio={(path) => openStudio(path, { fromList: true })}
+								onSwitchCard={handleSwitchCard}
+								onEnterChat={() => {
+									if (mobileRef.current) openLeft(null);
+									dismissWelcome();
+								}}
+								onOpenSession={handleOpenSession}
+								onNewProject={handleNewProject}
+								onNewSessionInChat={handleNewSessionInChat}
+								onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
 								toast={pushToast}
-								onClose={() => setCardLoreOpen(false)}
 							/>
 						)}
 						{showConnectSub && connectEditorTarget && (
@@ -3293,6 +3847,61 @@ export default function App() {
 								target={presetEditorTarget}
 								onChangeTarget={setPresetEditorTarget}
 								onClose={() => setPresetEditorTarget(null)}
+								toast={pushToast}
+							/>
+						)}
+						{showPersonaSub && personaEditorTarget && (
+							<PersonaEditorPane
+								target={personaEditorTarget}
+								onClose={() => setPersonaEditorTarget(null)}
+								onCreated={(id) => setPersonaEditorTarget({ kind: "detail", id })}
+								onPersonasChanged={refreshPersonaStore}
+								toast={pushToast}
+							/>
+						)}
+						{showBtwSub && btwEditorTarget && (
+							<BtwEditorPane
+								target={btwEditorTarget}
+								onClose={() => setBtwEditorTarget(null)}
+								onSelectTarget={setBtwEditorTarget}
+								onProfileChange={setBtwProfile}
+								toast={pushToast}
+							/>
+						)}
+						{showLoreSub && loreEditorTarget && (
+							<LorebookDetailPane
+								target={loreEditorTarget}
+								onClose={() => {
+									setCenterLoreDetail(null);
+									setLoreEditorTarget(null);
+								}}
+								onCreated={(path, name) => setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) })}
+								onOpenEntryDetail={(entry, scopePath, bookName) => setCenterLoreDetail({ entry, scopePath, bookName })}
+								toast={pushToast}
+							/>
+						)}
+						{showProjectSub && projectViewerSelection && (
+							<aside className="rc-lore-picker conn-editor-sub proj-viewer-sub" aria-label={projectViewerSelection.relPath || projectViewerSelection.scopeLabel}>
+								<FileViewerCenter
+									embedded
+									selection={projectViewerSelection}
+									revisionKey={chatAssetTick + agentTick}
+									busy={busy}
+									onSelect={(next) => setProjectViewerSelection(next)}
+									onClose={() => setProjectViewerSelection(null)}
+									onChanged={() => setChatAssetTick((n) => n + 1)}
+									onDeletedFile={() => setProjectViewerSelection(null)}
+									onQuoteRef={handleQuoteFsRef}
+									toast={pushToast}
+								/>
+							</aside>
+						)}
+						{leftPanel === "lorebook" && centerLoreDetail && !mobileRef.current && (
+							<LoreDetailCenter
+								entry={centerLoreDetail.entry}
+								scopePath={centerLoreDetail.scopePath}
+								bookName={centerLoreDetail.bookName}
+								onClose={() => setCenterLoreDetail(null)}
 								toast={pushToast}
 							/>
 						)}
@@ -4200,45 +4809,6 @@ export default function App() {
 										</>
 									) : (
 										<>
-											<button
-												type="button"
-												className={`dock-btn ${rightPanel === "status" ? "active" : ""}`}
-												title={t("状态栏")}
-												aria-label={t("状态栏")}
-												onClick={() => {
-													toggleRight("status");
-													setComposerTools(false);
-												}}
-											>
-												<IconStatus size={18} />
-												<span className="composer-tool-label">{t("状态栏")}</span>
-											</button>
-											<button
-												type="button"
-												className={`dock-btn ${rightPanel === "worldline" ? "active" : ""}`}
-												title={t("世界线")}
-												aria-label={t("世界线")}
-												onClick={() => {
-													toggleRight("worldline");
-													setComposerTools(false);
-												}}
-											>
-												<IconWorldline size={18} />
-												<span className="composer-tool-label">{t("世界线")}</span>
-											</button>
-											<button
-												type="button"
-												className={`dock-btn ${rightPanel === "roster" ? "active" : ""}`}
-												title={t("登场名录")}
-												aria-label={t("登场名录")}
-												onClick={() => {
-													toggleRight("roster");
-													setComposerTools(false);
-												}}
-											>
-												<IconRoster size={18} />
-												<span className="composer-tool-label">{t("名录")}</span>
-											</button>
 											<button
 												type="button"
 												className="dock-btn"

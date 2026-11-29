@@ -151,6 +151,7 @@ export function apiGetCacheClearForPanel(panelId: string): void {
 		card: ["/api/card", "/api/cards", "/api/cardfront", "/api/lorebooks"],
 		lorebook: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents"],
 		persona: ["/api/personas", "/api/config"],
+		btw: ["/api/config", "/api/agent-config"],
 		preset: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
 		presets: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
 		connect: ["/api/models", "/api/agent-config", "/api/agent-profiles"],
@@ -160,6 +161,7 @@ export function apiGetCacheClearForPanel(panelId: string): void {
 		settings: ["/api/config"],
 		// 媒体列表挂在 GET /api/uploads 的 media 字段，无独立 /api/media
 		uploads: ["/api/uploads", "/api/fs"],
+		project: ["/api/fs", "/api/cards"],
 		worldline: ["/api/worldline"],
 	};
 	const prefixes = map[panelId];
@@ -310,6 +312,8 @@ export interface AgentConfigResponse {
 
 // ---------- 其它面板类型（保持兼容） ----------
 
+export type AssetSortMode = "recent-used" | "recent-modified" | "name";
+
 export interface RpConfigView {
 	card: string;
 	/** 多本同时挂载 */
@@ -321,6 +325,7 @@ export interface RpConfigView {
 	userPersona: string;
 	language: string;
 	uiLanguage?: "zh" | "en";
+	assetSort?: AssetSortMode;
 	scanDepth: number;
 	maxLoreInjections: number;
 	greeting: boolean;
@@ -344,6 +349,8 @@ export interface RpConfigView {
 
 export interface CardResponse {
 	path: string;
+	isCurrent?: boolean;
+	hasCover?: boolean;
 	displayName: string | null;
 	greetingIndex: number;
 	name: string;
@@ -472,6 +479,7 @@ export interface CardLibItem {
 	/** 有封面可显示：PNG 卡恒真；JSON 卡看侧挂封面（同名 .png）在不在 */
 	hasCover?: boolean;
 	mtimeMs: number;
+	lastUsedAt?: number;
 	fav: boolean;
 }
 
@@ -501,6 +509,7 @@ export interface PersonaInfo {
 	persona: string;
 	/** 相对路径；有值时用 /api/personas/avatar?id= 取图 */
 	avatar?: string;
+	lastUsedAt?: number;
 }
 
 /** 头像 URL（带 cache-bust，保存后立刻刷新） */
@@ -517,6 +526,8 @@ export interface PersonasResponse {
 export interface PresetFileInfo {
 	file: string;
 	name: string;
+	mtimeMs?: number;
+	lastUsedAt?: number;
 	/** 机制自选（2026-09-14）：declare＝快速处理（默认，分类照搬）；process＝深度处理（模型重组） */
 	mode?: "declare" | "process";
 }
@@ -597,6 +608,8 @@ export interface LorebookFileInfo {
 	path: string;
 	name: string;
 	entryCount: number;
+	mtimeMs?: number;
+	lastUsedAt?: number;
 }
 
 export interface LorebooksResponse {

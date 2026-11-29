@@ -13,6 +13,13 @@ import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, rea
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
+import {
+	ensureAssetUsage,
+	loadUsageOrder,
+	normalizeAssetSort,
+	recordAssetUsage,
+	removeAssetUsage,
+} from "../src/usage-order.ts";
 
 import {
 	deleteChannelFromProfiles,
@@ -299,7 +306,7 @@ export interface RestHost {
 	/** 页面回报截图；未决请求不存在时返回 false */
 	settleScreenshot(report: ScreenshotReport): boolean;
 	/** 与写卡工具同一条预览通道（REST 侧供面板与验证用） */
-	runCardPreview(args: Record<string, unknown>): Promise<unknown>;
+	runCardPreview(args: Record<string, unknown>, cardAbs?: string): Promise<unknown>;
 	/** config.card 已写盘后调用：切到该卡最近会话，无则新建；switchSession=false 时仅刷新左栏会话树不切活跃对话 */
 	switchToCard(opts?: { switchSession?: boolean }): Promise<"switched" | "created">;
 	/** 经会话通道执行斜杠命令（/import 等，扩展的 notify 会以 wire notify 推送） */
@@ -544,6 +551,7 @@ const CONFIG_EDITABLE = new Set([
 	"btwPersona",
 	"btwPersonaTemplates",
 	"btwModel",
+	"assetSort",
 ]);
 
 export function applyConfigPatch(config: RpConfig, patch: Record<string, unknown>): RpConfig {
@@ -748,6 +756,24 @@ export function collectActiveLoreForExport(cwd: string, config: RpConfig): CardE
 		return loreEntriesForExport(source.entries, true);
 	})) as CardExportEntry[];
 	return applyDisabledLore(mergeExportLore(embedded, active), config.disabledLore) as CardExportEntry[];
+}
+
+/** 导出任意指定卡的活跃世界书：当前卡沿用会话挂载，非当前卡仅合并该卡内嵌书与卡级已锁定世界书 */
+function collectCardLoreForExport(cwd: string, cardAbs: string, config: RpConfig, isCurrent: boolean): CardExportEntry[] {
+	if (isCurrent) return collectActiveLoreForExport(cwd, config);
+	const { raw } = readCardRawJson(cardAbs);
+	const data = (raw.data && typeof raw.data === "object" ? raw.data : raw) as Record<string, unknown>;
+	const book = data.character_book as { entries?: unknown } | undefined;
+	const embedded = loreEntriesForExport(book?.entries);
+	const space = resolveCardSpace(cwd, cardAbs);
+	const cardLore = space ? loadCardConfig(space.dir).lorebooks : undefined;
+	if (!Array.isArray(cardLore) || cardLore.length === 0) return embedded;
+	const paths = cardLore.map((p) => resolvePath(cwd, p));
+	const mounted = mergeEntries(...paths.filter((p) => existsSync(p)).map((p) => {
+		const source = readJsonFile(p) as { entries?: unknown };
+		return loreEntriesForExport(source.entries, true);
+	})) as CardExportEntry[];
+	return mergeExportLore(embedded, mounted);
 }
 
 const previewText = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -1116,8 +1142,8 @@ function loadEffectivePreset(cwd: string): { path: string | null; doc: PresetDoc
 	return { path: disk.path, doc: disk.doc, fromOverride: false };
 }
 
-function listPresetFiles(cwd: string): Array<{ file: string; name: string }> {
-	const out: Array<{ file: string; name: string }> = [];
+function listPresetFiles(cwd: string): Array<{ file: string; name: string; mtimeMs: number }> {
+	const out: Array<{ file: string; name: string; mtimeMs: number }> = [];
 	// 名字取文件名，但仍要解析一次确认是能读的 JSON——列表里不放坏文件
 	const readable = (abs: string): boolean => {
 		try {
@@ -1127,16 +1153,24 @@ function listPresetFiles(cwd: string): Array<{ file: string; name: string }> {
 			return false;
 		}
 	};
+	const mtimeOf = (abs: string): number => {
+		try {
+			return statSync(abs).mtimeMs;
+		} catch {
+			return 0;
+		}
+	};
 	const legacy = join(cwd, "liyuan-preset.json");
 	if (existsSync(legacy) && readable(legacy)) {
-		out.push({ file: "liyuan-preset.json", name: presetNameFromFile("liyuan-preset.json") });
+		out.push({ file: "liyuan-preset.json", name: presetNameFromFile("liyuan-preset.json"), mtimeMs: mtimeOf(legacy) });
 	}
 	const dir = join(cwd, PRESETS_DIR);
 	if (existsSync(dir)) {
 		for (const f of readdirSync(dir)) {
 			if (!f.endsWith(".json")) continue;
-			if (!readable(join(dir, f))) continue;
-			out.push({ file: `${PRESETS_DIR}/${f}`, name: presetNameFromFile(f) });
+			const abs = join(dir, f);
+			if (!readable(abs)) continue;
+			out.push({ file: `${PRESETS_DIR}/${f}`, name: presetNameFromFile(f), mtimeMs: mtimeOf(abs) });
 		}
 	}
 	return out;
@@ -1754,8 +1788,8 @@ function lorebookDirSpecs(cwd: string, config: RpConfig): Array<{ abs: string; r
 
 const lorebookMetaCache = new Map<string, { mtimeMs: number; count: number | null; displayName: string }>();
 
-function listLorebookFiles(cwd: string, config: RpConfig): Array<{ path: string; name: string; entryCount: number; declared: number | null }> {
-	const out: Array<{ path: string; name: string; entryCount: number; declared: number | null }> = [];
+function listLorebookFiles(cwd: string, config: RpConfig): Array<{ path: string; name: string; entryCount: number; declared: number | null; mtimeMs: number }> {
+	const out: Array<{ path: string; name: string; entryCount: number; declared: number | null; mtimeMs: number }> = [];
 	for (const spec of lorebookDirSpecs(cwd, config)) {
 		if (!existsSync(spec.abs)) continue;
 		for (const f of readdirSync(spec.abs)) {
@@ -1796,6 +1830,7 @@ function listLorebookFiles(cwd: string, config: RpConfig): Array<{ path: string;
 				entryCount: count,
 				/** 刀4：协议判定数据状态——null=无判定文件（不过滤），数字=已判定停用的条目数 */
 				declared: declaration ? declaration.entries.length : null,
+				mtimeMs,
 			});
 		}
 	}
@@ -2104,6 +2139,8 @@ async function selectCard(
 	config.card = finalPath;
 	applySavedCardLorebooks(cwd, finalPath, config);
 	writeJsonWithBackup(configPath(cwd), config);
+	if (finalPath !== cardPath) removeAssetUsage(cwd, "cards", cardPath);
+	recordAssetUsage(cwd, "cards", finalPath);
 	const persona = personaForCard(loadPersonas(cwd), finalPath);
 	if (persona) projectPersonaToConfig(cwd, persona);
 	const result = await host.switchToCard(opts);
@@ -2120,6 +2157,21 @@ async function selectCard(
 /** 当前卡的绝对路径（开场白等卡文件写侧共用） */
 export function currentCardPath(cwd: string, config: RpConfig): string {
 	return resolvePath(cwd, config.card);
+}
+
+/** 解析接口请求的目标角色卡：缺省或与当前卡相同走当前卡，其他卡须通过卡库白名单校验 */
+function resolveTargetCard(
+	cwd: string,
+	config: RpConfig,
+	requested?: string | null,
+): { abs: string; rel: string; isCurrent: boolean } {
+	const trimmed = typeof requested === "string" ? requested.trim() : "";
+	const curAbs = currentCardPath(cwd, config);
+	if (!trimmed || sameCardPath(trimmed, config.card, cwd)) {
+		return { abs: curAbs, rel: config.card, isCurrent: true };
+	}
+	const abs = assertLibraryCard(cwd, config, trimmed);
+	return { abs, rel: trimmed, isCurrent: false };
 }
 
 // ---------- 路由 ----------
@@ -2193,7 +2245,7 @@ export function importEmbeddedLoreForCards(
  * 自动将其同步写出至 `assets/lorebooks/<卡名>.json` 并确保挂载到当前配置，
  * 避免模型通过 `card_project` 写入卡内世界书后在梨园【世界书】面板与 `lorebook_list` 中不可见。
  */
-export function syncCardAuthoringLore(cwd: string, cardAbsPath: string): string | null {
+export function syncCardAuthoringLore(cwd: string, cardAbsPath: string, mountToConfig = true): string | null {
 	let card: ReturnType<typeof loadCardFile>;
 	try {
 		card = loadCardFile(cardAbsPath);
@@ -2209,14 +2261,16 @@ export function syncCardAuthoringLore(cwd: string, cardAbsPath: string): string 
 	writeFileSync(dest, `${JSON.stringify(stJson, null, "\t")}\n`, "utf8");
 	lorebookMetaCache.delete(dest);
 	const rel = `${LOREBOOKS_DIR}/${file}`;
-	const config = loadConfig(cwd);
-	const existing = mountedLorebookPaths(config);
-	if (!existing.includes(rel)) {
-		const merged = [...existing, rel];
-		writeJsonWithBackup(configPath(cwd), setMountedLorebooks(config, merged));
-		const space = resolveCardSpace(cwd, config.card);
-		if (space && Array.isArray(loadCardConfig(space.dir).lorebooks)) {
-			saveCardConfig(space.dir, { lorebooks: merged });
+	if (mountToConfig) {
+		const config = loadConfig(cwd);
+		const existing = mountedLorebookPaths(config);
+		if (!existing.includes(rel)) {
+			const merged = [...existing, rel];
+			writeJsonWithBackup(configPath(cwd), setMountedLorebooks(config, merged));
+			const space = resolveCardSpace(cwd, config.card);
+			if (space && Array.isArray(loadCardConfig(space.dir).lorebooks)) {
+				saveCardConfig(space.dir, { lorebooks: merged });
+			}
 		}
 	}
 	return rel;
@@ -3432,9 +3486,14 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			case "GET /api/cards": {
 				const config = loadConfig(host.cwd);
 				const favs = new Set(loadFavs(host.cwd));
+				const usage = ensureAssetUsage(host.cwd, "cards", config.card);
 				sendJson(res, 200, {
 					current: config.card,
-					cards: listCardLibrary(host.cwd, config).map((c) => ({ ...c, fav: favs.has(c.path) })),
+					cards: listCardLibrary(host.cwd, config).map((c) => ({
+						...c,
+						fav: favs.has(c.path),
+						lastUsedAt: usage.cards[c.path] ?? 0,
+					})),
 				});
 				return true;
 			}
@@ -3504,6 +3563,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					...(body.scenario?.trim() ? { scenario: body.scenario.trim() } : {}),
 				});
 				if (!made) throw new Error(t("同名角色卡已存在：{name}", { name: cardName }));
+				recordAssetUsage(host.cwd, "cards", made.path);
 				host.notify("info", t("角色卡「{name}」已新建——在卡库里打开它就能开演", { name: made.name }));
 				sendJson(res, 200, { ok: true, name: made.name, path: made.path });
 				return true;
@@ -3706,8 +3766,14 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					savePersonas(host.cwd, store);
 				}
 				const active = personaForCard(store, config.card);
+				const usage = active?.id
+					? ensureAssetUsage(host.cwd, "personas", active.id)
+					: loadUsageOrder(host.cwd);
 				sendJson(res, 200, {
-					personas: store.personas,
+					personas: store.personas.map((p) => ({
+						...p,
+						lastUsedAt: usage.personas[p.id] ?? 0,
+					})),
 					current: store.current,
 					lockedForCard: store.byCard[config.card] ?? null,
 					activeId: active?.id ?? null,
@@ -3721,6 +3787,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const r = createPersona(store, { name: body.name, persona: body.persona });
 				// 第一个 persona 自动成为全局默认
 				savePersonas(host.cwd, r.store.current === null ? { ...r.store, current: r.id } : r.store);
+				recordAssetUsage(host.cwd, "personas", r.id);
 				sendJson(res, 200, { ok: true, id: r.id });
 				return true;
 			}
@@ -3748,6 +3815,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (!findPersona(store, id)) throw new Error(t("身份不存在"));
 				if (store.personas.length <= 1) throw new Error(t("至少保留一个身份"));
 				savePersonas(host.cwd, deletePersona(host.cwd, store, id));
+				removeAssetUsage(host.cwd, "personas", id);
 				sendJson(res, 200, { ok: true });
 				return true;
 			}
@@ -3762,6 +3830,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (body.lockToCard === true) byCard[config.card] = p.id;
 				else if (body.lockToCard === false) delete byCard[config.card];
 				savePersonas(host.cwd, { ...store, current: body.lockToCard ? store.current : p.id, byCard });
+				recordAssetUsage(host.cwd, "personas", p.id);
 				projectPersonaToConfig(host.cwd, p);
 				await host.softRefreshConfig();
 				host.notify("info", t("已切换身份：{name}", { name: p.name }));
@@ -3863,10 +3932,16 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			// ---- 多预设管理（PLAN-PANELS-V2 §2.6） ----
 			case "GET /api/presets": {
 				const config = loadConfig(host.cwd);
+				const usage = config.preset
+					? ensureAssetUsage(host.cwd, "presets", config.preset)
+					: loadUsageOrder(host.cwd);
 				sendJson(res, 200, {
 					active: config.preset ?? null,
 					relayPolicy: config.relayPolicy ?? {},
-					presets: listPresetFiles(host.cwd),
+					presets: listPresetFiles(host.cwd).map((p) => ({
+						...p,
+						lastUsedAt: usage.presets[p.file] ?? 0,
+					})),
 				});
 				return true;
 			}
@@ -3875,6 +3950,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const body = JSON.parse(await readBody(req)) as { file?: string | null; redeclare?: boolean };
 				// 切换（含“丢弃未保存草稿”）归 selectPresetFile
 				if (!selectPresetFile(host.cwd, body.file ?? null)) throw new Error(t("预设文件不存在"));
+				if (body.file) recordAssetUsage(host.cwd, "presets", body.file);
 				if (body.file && body.redeclare) {
 					const name = presetNameFromFile(body.file);
 					const declAbs = declarationPath(host.cwd, name);
@@ -4183,10 +4259,16 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const active = mountedLorebookPaths(config);
 				const space = resolveCardSpace(host.cwd, config.card);
 				const cardCfg = space ? loadCardConfig(space.dir) : {};
+				const usage = active.length > 0
+					? ensureAssetUsage(host.cwd, "lorebooks", active)
+					: loadUsageOrder(host.cwd);
 				sendJson(res, 200, {
 					/** 多本同时挂载 */
 					active,
-					books: listLorebookFiles(host.cwd, config),
+					books: listLorebookFiles(host.cwd, config).map((b) => ({
+						...b,
+						lastUsedAt: usage.lorebooks[b.path] ?? 0,
+					})),
 					/** 当前角色卡是否已保存专属世界书选择（`cards/<卡>/卡.json` 的 `lorebooks`） */
 					lockedForCard: Array.isArray(cardCfg.lorebooks),
 				});
@@ -4240,8 +4322,13 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					throw new Error(t("缺少 path 或 paths"));
 				}
 				if (pathsChanged) {
+					const prevMounted = new Set(mountedLorebookPaths(config));
+					const newlyMounted = nextPaths.filter((p) => !prevMounted.has(p));
 					const next = setMountedLorebooks(config, nextPaths);
 					writeJsonWithBackup(configPath(host.cwd), next);
+					if (newlyMounted.length > 0) {
+						recordAssetUsage(host.cwd, "lorebooks", newlyMounted);
+					}
 				}
 				const space = resolveCardSpace(host.cwd, config.card);
 				let lockedForCard = false;
@@ -4331,6 +4418,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (!created) throw new Error(t("同名世界书已存在：{name}", { name }));
 				const didMount = created.mounted.includes(created.path);
 				if (didMount) syncLockedCardLorebooksIfAny(host.cwd, loadConfig(host.cwd).card, created.mounted);
+				recordAssetUsage(host.cwd, "lorebooks", created.path);
 				await host.softRefreshConfig(); // 挂载变化影响注入，须重装
 				host.notify("info", t("世界书「{name}」已新建{mounted}", { name, mounted: didMount ? t("并挂载") : t("（未挂载）") }));
 				sendJson(res, 200, { ok: true, path: created.path, mounted: created.mounted, didMount });
@@ -4417,16 +4505,14 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			}
 
 			case "GET /api/card/authoring": {
-				const path = currentCardPath(host.cwd, loadConfig(host.cwd));
-				const requested = query.get("card");
-				if (requested && resolvePath(host.cwd, requested) !== path) throw new Error(t("当前角色卡已切换"));
-				sendJson(res, 200, inspectCardProject(host.cwd, path));
+				const target = resolveTargetCard(host.cwd, loadConfig(host.cwd), query.get("card"));
+				sendJson(res, 200, inspectCardProject(host.cwd, target.abs));
 				return true;
 			}
 			// 待换封面的图像（工坊预览用）；没有待换封面时 404
 			case "GET /api/card/authoring/cover": {
-				const path = currentCardPath(host.cwd, loadConfig(host.cwd));
-				const cover = readCardCover(host.cwd, path);
+				const target = resolveTargetCard(host.cwd, loadConfig(host.cwd), query.get("card"));
+				const cover = readCardCover(host.cwd, target.abs);
 				if (!cover) { sendJson(res, 404, { error: t("没有待换封面") }); return true; }
 				res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
 				res.end(cover);
@@ -4453,17 +4539,19 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			case "POST /api/card/authoring/preview": {
 				const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
 				const config = loadConfig(host.cwd);
-				const path = currentCardPath(host.cwd, config);
-				if (typeof body.card !== "string" || resolvePath(host.cwd, body.card) !== path) throw new Error(t("当前角色卡已切换，请重新打开创作稿"));
+				const requested = typeof body.card === "string" ? body.card : undefined;
+				const target = resolveTargetCard(host.cwd, config, requested);
 				if (route === "POST /api/card/authoring/preview") {
-					sendJson(res, 200, previewCardProject(host.cwd, path, config.userName));
+					sendJson(res, 200, previewCardProject(host.cwd, target.abs, config.userName));
 				} else {
 					const applying = body.action === "apply" || body.action === "undo";
-					if (applying && refuseWhileStreaming()) return true;
-					const result = body.action === "preview" ? await host.runCardPreview(body) : cardProjectOperation(host.cwd, path, body);
+					if (applying && target.isCurrent && refuseWhileStreaming()) return true;
+					const result = body.action === "preview"
+						? await host.runCardPreview(body, target.abs)
+						: cardProjectOperation(host.cwd, target.abs, body);
 					if (applying) {
-						syncCardAuthoringLore(host.cwd, path);
-						await host.softRefreshConfig();
+						syncCardAuthoringLore(host.cwd, target.abs, target.isCurrent);
+						if (target.isCurrent) await host.softRefreshConfig();
 					}
 					sendJson(res, 200, result);
 				}
@@ -4471,18 +4559,20 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			}
 			// ---- 角色卡字段编辑（JSON + PNG tEXt 回写） ----
 			case "PUT /api/card": {
-				if (refuseWhileStreaming()) return true;
-				const patch = JSON.parse(await readBody(req)) as CardFieldPatch;
+				const rawBody = JSON.parse(await readBody(req)) as CardFieldPatch & { card?: string };
+				const { card: requestedCard, ...patch } = rawBody;
 				const config = loadConfig(host.cwd);
-				updateCardFields(resolvePath(host.cwd, config.card), patch);
-				await host.softRefreshConfig(); // 卡字段进 system prompt，必须重装
+				const target = resolveTargetCard(host.cwd, config, requestedCard ?? query.get("card"));
+				if (target.isCurrent && refuseWhileStreaming()) return true;
+				updateCardFields(target.abs, patch);
+				if (target.isCurrent) await host.softRefreshConfig(); // 当前卡字段进 system prompt，必须重装
 				sendJson(res, 200, { ok: true });
 				return true;
 			}
 			/**
-			 * 导出当前角色卡（含可选世界书合并）。
-			 * query: format=json|png，lore=active|embedded|none
-			 * - active（默认）：挂载世界书 + 本卡补充设定 + 原内嵌书（指纹去重），即「改过之后」的创作态
+			 * 导出指定或当前角色卡（含可选世界书合并）。
+			 * query: card?，format=json|png，lore=active|embedded|none
+			 * - active（默认）：当前卡合并挂载世界书 + 原内嵌书；非当前卡仅合并该卡内嵌书与卡级已锁定世界书
 			 * - embedded：仅卡内原 character_book
 			 * - none：不带世界书
 			 */
@@ -4492,10 +4582,12 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const loreRaw = (query.get("lore") ?? "active").toLowerCase();
 				const loreMode: CardExportLoreMode =
 					loreRaw === "none" || loreRaw === "embedded" ? loreRaw : "active";
-				const abs = resolvePath(host.cwd, config.card);
+				const target = resolveTargetCard(host.cwd, config, query.get("card"));
 				const bookEntries =
-					loreMode === "active" ? collectActiveLoreForExport(host.cwd, config) : undefined;
-				const exp = exportCardFile(abs, { format, loreMode, bookEntries });
+					loreMode === "active"
+						? collectCardLoreForExport(host.cwd, target.abs, config, target.isCurrent)
+						: undefined;
+				const exp = exportCardFile(target.abs, { format, loreMode, bookEntries });
 				res.writeHead(200, {
 					"content-type": exp.mime,
 					"content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(exp.filename)}`,
@@ -4508,79 +4600,88 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			}
 			/** 开场白 CRUD：index 0=first_mes，1..=alternate_greetings */
 			case "PUT /api/card/greetings": {
-				if (refuseWhileStreaming()) return true;
 				const body = JSON.parse(await readBody(req)) as {
+					card?: string;
 					index?: number;
 					text?: string;
 					greetings?: string[];
 				};
 				const config = loadConfig(host.cwd);
-				const abs = resolvePath(host.cwd, config.card);
+				const target = resolveTargetCard(host.cwd, config, body.card ?? query.get("card"));
+				if (target.isCurrent && refuseWhileStreaming()) return true;
 				if (Array.isArray(body.greetings)) {
 					setCardGreetings(
-						abs,
+						target.abs,
 						body.greetings.map((t) => String(t ?? "")),
 					);
 				} else if (typeof body.index === "number" && typeof body.text === "string") {
-					updateCardGreeting(abs, body.index, body.text);
+					updateCardGreeting(target.abs, body.index, body.text);
 				} else {
 					throw new Error(t("需要 greetings[] 或 index+text"));
 				}
-				// 若当前选中序号越界，钳回
-				const card = loadCardFile(abs);
-				const max = card.alternateGreetings.length;
-				const gi = config.greetingIndex ?? 0;
-				if (gi > max) {
-					writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: 0 });
+				if (target.isCurrent) {
+					// 若当前选中序号越界，钳回
+					const card = loadCardFile(target.abs);
+					const max = card.alternateGreetings.length;
+					const gi = config.greetingIndex ?? 0;
+					if (gi > max) {
+						writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: 0 });
+					}
+					await host.softRefreshConfig();
 				}
-				await host.softRefreshConfig();
 				sendJson(res, 200, { ok: true });
 				return true;
 			}
 			case "POST /api/card/greetings": {
-				if (refuseWhileStreaming()) return true;
-				const body = JSON.parse(await readBody(req)) as { text?: string };
+				const body = JSON.parse(await readBody(req)) as { card?: string; text?: string };
 				const config = loadConfig(host.cwd);
-				const abs = resolvePath(host.cwd, config.card);
-				const index = addCardGreeting(abs, body.text ?? "");
-				await host.softRefreshConfig();
+				const target = resolveTargetCard(host.cwd, config, body.card ?? query.get("card"));
+				if (target.isCurrent && refuseWhileStreaming()) return true;
+				const index = addCardGreeting(target.abs, body.text ?? "");
+				if (target.isCurrent) await host.softRefreshConfig();
 				sendJson(res, 200, { ok: true, index });
 				return true;
 			}
 			case "DELETE /api/card/greetings": {
-				if (refuseWhileStreaming()) return true;
 				const index = Number.parseInt(query.get("index") ?? "", 10);
 				if (!Number.isFinite(index)) throw new Error(t("缺少 index"));
 				const config = loadConfig(host.cwd);
-				const abs = resolvePath(host.cwd, config.card);
-				deleteCardGreeting(abs, index);
-				const card = loadCardFile(abs);
-				const max = card.alternateGreetings.length;
-				let gi = config.greetingIndex ?? 0;
-				if (gi > max) gi = 0;
-				else if (gi === index) gi = Math.max(0, index - 1);
-				else if (gi > index) gi = gi - 1;
-				writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: gi });
-				await host.softRefreshConfig();
+				const target = resolveTargetCard(host.cwd, config, query.get("card"));
+				if (target.isCurrent && refuseWhileStreaming()) return true;
+				deleteCardGreeting(target.abs, index);
+				let gi = 0;
+				if (target.isCurrent) {
+					const card = loadCardFile(target.abs);
+					const max = card.alternateGreetings.length;
+					gi = config.greetingIndex ?? 0;
+					if (gi > max) gi = 0;
+					else if (gi === index) gi = Math.max(0, index - 1);
+					else if (gi > index) gi = gi - 1;
+					writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: gi });
+					await host.softRefreshConfig();
+				}
 				sendJson(res, 200, { ok: true, greetingIndex: gi });
 				return true;
 			}
-			/** 开场白上移/下移：{ index, delta: -1|1 } */
+			/** 开场白上移/下移：{ card?, index, delta: -1|1 } */
 			case "POST /api/card/greetings/move": {
-				if (refuseWhileStreaming()) return true;
-				const body = JSON.parse(await readBody(req)) as { index?: number; delta?: number };
+				const body = JSON.parse(await readBody(req)) as { card?: string; index?: number; delta?: number };
 				const index = typeof body.index === "number" ? body.index : Number.NaN;
 				const delta = body.delta === -1 || body.delta === 1 ? body.delta : Number.NaN;
 				if (!Number.isFinite(index) || !Number.isFinite(delta)) throw new Error(t("需要 index 与 delta（-1 上移 / 1 下移）"));
 				const config = loadConfig(host.cwd);
-				const abs = resolvePath(host.cwd, config.card);
-				const to = moveCardGreeting(abs, index, delta);
-				const gi0 = config.greetingIndex ?? 0;
-				const gi = remapGreetingIndexAfterMove(gi0, index, to);
-				if (gi !== gi0) {
-					writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: gi });
+				const target = resolveTargetCard(host.cwd, config, body.card ?? query.get("card"));
+				if (target.isCurrent && refuseWhileStreaming()) return true;
+				const to = moveCardGreeting(target.abs, index, delta);
+				let gi = 0;
+				if (target.isCurrent) {
+					const gi0 = config.greetingIndex ?? 0;
+					gi = remapGreetingIndexAfterMove(gi0, index, to);
+					if (gi !== gi0) {
+						writeJsonWithBackup(configPath(host.cwd), { ...config, greetingIndex: gi });
+					}
+					await host.softRefreshConfig();
 				}
-				await host.softRefreshConfig();
 				sendJson(res, 200, { ok: true, index: to, greetingIndex: gi });
 				return true;
 			}
@@ -4982,30 +5083,52 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 
 			// ---- 配置（用户角色 / 设置） ----
 			case "GET /api/config": {
-				sendJson(res, 200, { config: loadConfig(host.cwd) });
+				sendJson(res, 200, { config: loadConfig(host.cwd), btwUsage: loadUsageOrder(host.cwd).btw });
 				return true;
 			}
 			case "PUT /api/config": {
-				if (refuseWhileStreaming()) return true;
-				const patch = JSON.parse(await readBody(req)) as Record<string, unknown>;
-				const next = applyConfigPatch(loadConfig(host.cwd), patch);
+				const rawPatch = JSON.parse(await readBody(req)) as Record<string, unknown>;
+				const btwTemplateId = typeof rawPatch.btwTemplateId === "string" ? rawPatch.btwTemplateId.trim() : "";
+				const patch: Record<string, unknown> = { ...rawPatch };
+				delete patch.btwTemplateId;
+				if ("assetSort" in patch) {
+					patch.assetSort = normalizeAssetSort(patch.assetSort);
+				}
+				const uiOnlyKeys = new Set(["assetSort", "uiLanguage"]);
+				const patchKeys = Object.keys(patch);
+				const uiOnly = patchKeys.length > 0 && patchKeys.every((k) => uiOnlyKeys.has(k));
+				if (!uiOnly && refuseWhileStreaming()) return true;
+				const prev = loadConfig(host.cwd);
+				const next = applyConfigPatch(prev, patch);
 				writeJsonWithBackup(configPath(host.cwd), next);
 				setUiLocale(next.uiLanguage);
-				await host.softRefreshConfig();
-				sendJson(res, 200, { config: next });
+				if (btwTemplateId) {
+					recordAssetUsage(host.cwd, "btw", btwTemplateId);
+				} else if (typeof patch.btwPersona === "string" && patch.btwPersona.trim()) {
+					const trimmed = patch.btwPersona.trim();
+					const matched = Array.isArray(next.btwPersonaTemplates)
+						? next.btwPersonaTemplates.find((tpl) => tpl.content.trim() === trimmed)
+						: undefined;
+					if (matched?.id) recordAssetUsage(host.cwd, "btw", matched.id);
+				}
+				if (!uiOnly) {
+					await host.softRefreshConfig();
+				}
+				sendJson(res, 200, { config: next, btwUsage: loadUsageOrder(host.cwd).btw });
 				return true;
 			}
 
 			// ---- 角色卡 ----
 			case "GET /api/card": {
 				const config = loadConfig(host.cwd);
-				const reqPath = (query.get("path") ?? "").trim() || config.card;
-				const isCurrentCard = sameCardPath(reqPath, config.card, host.cwd);
-				const card = loadCardFile(resolvePath(host.cwd, reqPath));
+				const target = resolveTargetCard(host.cwd, config, query.get("path"));
+				const card = loadCardFile(target.abs);
 				sendJson(res, 200, {
-					path: reqPath,
-					displayName: isCurrentCard ? (config.displayName ?? null) : null,
-					greetingIndex: isCurrentCard ? (config.greetingIndex ?? 0) : 0,
+					path: target.rel,
+					isCurrent: target.isCurrent,
+					hasCover: /\.png$/i.test(target.abs) || existsSync(coverSidecarOf(target.abs)),
+					displayName: target.isCurrent ? (config.displayName ?? null) : null,
+					greetingIndex: target.isCurrent ? (config.greetingIndex ?? 0) : 0,
 					name: card.name,
 					description: card.description,
 					personality: card.personality,

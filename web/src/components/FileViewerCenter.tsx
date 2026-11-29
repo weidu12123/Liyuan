@@ -95,18 +95,23 @@ export function FileViewerCenter({
 	selection,
 	revisionKey,
 	busy = false,
+	embedded = false,
 	onSelect,
 	onClose,
 	onChanged,
+	onDeletedFile,
 	onQuoteRef,
 	toast,
 }: {
 	selection: FsSelection;
 	revisionKey: number;
 	busy?: boolean;
+	/** 嵌入式副栏模式：挂载在项目资产浏览器右侧，不再使用全幅绝对定位蒙层 */
+	embedded?: boolean;
 	onSelect: (next: FsSelection) => void;
 	onClose: () => void;
 	onChanged: () => void;
+	onDeletedFile?: () => void;
 	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
@@ -167,9 +172,18 @@ export function FileViewerCenter({
 
 	const isDir = selection.kind === "directory" || !selection.relPath || selectedNode?.kind === "directory";
 	const category = selectedNode?.category ?? (selection.relPath.toLowerCase().endsWith(".md") ? "markdown" : "text");
+	const handleAfterDelete = () => {
+		triggerRefresh();
+		if (onDeletedFile) onDeletedFile();
+		else onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
+	};
 
 	return (
-		<div className="lore-center-overlay fs-viewer-center" role="region" aria-label={selection.relPath || selection.scopeLabel}>
+		<div
+			className={embedded ? "fs-viewer-center fs-viewer-embedded" : "lore-center-overlay fs-viewer-center"}
+			role="region"
+			aria-label={selection.relPath || selection.scopeLabel}
+		>
 			<div className="lore-center-card fs-viewer-card">
 				{/* 顶部统一面包屑栏 */}
 				<div className="fs-crumb-bar">
@@ -251,10 +265,7 @@ export function FileViewerCenter({
 						revisionKey={revisionKey + localRev}
 						onSelect={(relPath) => onSelect({ ...selection, relPath, kind: "file" })}
 						onQuoteRef={onQuoteRef}
-						onDeleted={() => {
-							triggerRefresh();
-							onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
-						}}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				) : category === "video" && selectedNode ? (
@@ -264,10 +275,7 @@ export function FileViewerCenter({
 						node={selectedNode}
 						revisionKey={revisionKey + localRev}
 						onQuoteRef={onQuoteRef}
-						onDeleted={() => {
-							triggerRefresh();
-							onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
-						}}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				) : category === "audio" && selectedNode ? (
@@ -277,10 +285,7 @@ export function FileViewerCenter({
 						node={selectedNode}
 						revisionKey={revisionKey + localRev}
 						onQuoteRef={onQuoteRef}
-						onDeleted={() => {
-							triggerRefresh();
-							onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
-						}}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				) : category === "other" && selectedNode ? (
@@ -289,10 +294,7 @@ export function FileViewerCenter({
 						node={selectedNode}
 						onQuoteRef={onQuoteRef}
 						onOpenInOs={() => void openInOs(selectedNode.relPath)}
-						onDeleted={() => {
-							triggerRefresh();
-							onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
-						}}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				) : (
@@ -305,10 +307,7 @@ export function FileViewerCenter({
 						onNavigateRel={(targetRel) => onSelect({ ...selection, relPath: targetRel, kind: "file" })}
 						onQuoteRef={onQuoteRef}
 						onSaved={triggerRefresh}
-						onDeleted={() => {
-							triggerRefresh();
-							onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
-						}}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				)}

@@ -36,6 +36,7 @@ import {
 import { renderMarkdown } from "./ArtifactPanel.tsx";
 import { IconClose, IconPreset } from "./icons.tsx";
 import { bumpWatchPanels, ConfirmButton, PanelStatus, SliderField, Toggle, useAction, usePanelData } from "./kit.tsx";
+import { sortAssetItems, useAssetSort } from "../assetSort.ts";
 import { t } from "../i18n/index.ts";
 import {
 	appendEntry,
@@ -200,6 +201,7 @@ export function PresetPanel({
 	section?: "all" | "prompts" | "library";
 }) {
 	const files = usePanelData(() => apiGet<PresetsResponse>("/api/presets"), { cacheKey: "/api/presets", watchAgent: true });
+	const [assetSort] = useAssetSort();
 	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true, watchPanels: true });
 	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
 	const { busy, run } = useAction(toast);
@@ -1016,7 +1018,12 @@ export function PresetPanel({
 						</div>
 						<PanelStatus loading={files.loading} error={files.error} hasData={!!files.data} />
 						<div className="global-prompt-list">
-							{files.data?.presets.map((p) => {
+							{sortAssetItems(files.data?.presets ?? [], assetSort, {
+								isActive: (p) => activeFile === p.file,
+								lastUsedAt: (p) => p.lastUsedAt ?? 0,
+								mtimeMs: (p) => p.mtimeMs ?? 0,
+								name: (p) => p.name,
+							}).map((p) => {
 								const isActive = activeFile === p.file;
 								const detail = blockDetails[p.file];
 								const isExpanded = openFile === p.file;

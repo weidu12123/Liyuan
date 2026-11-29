@@ -39,7 +39,7 @@ import {
 } from "../api.ts";
 import type { ConversationMode, WireChatInfo, WireSessionInfo } from "../wire.ts";
 import type { FsSelection } from "./FileViewerCenter.tsx";
-import { BTW_PERSONA_TEMPLATES } from "./PersonaPanel.tsx";
+import { BTW_PERSONA_TEMPLATES, isSameBtwTarget, type BtwEditTarget } from "./PersonaPanel.tsx";
 import {
 	IconBot,
 	IconCard,
@@ -68,6 +68,7 @@ import {
 	IconUploads,
 } from "./icons.tsx";
 import { bumpWatchPanels, useWatchPanelsTick } from "./kit.tsx";
+import { sortAssetItems, useAssetSort, type AssetSortMode } from "../assetSort.ts";
 import { t } from "../i18n/index.ts";
 
 function cardFolderFromPath(p: string): string | null {
@@ -174,6 +175,15 @@ export interface FileExplorerSidebarProps {
 	fsSelection: FsSelection | null;
 	fsRevision: number;
 	btwProfile: { name: string; avatar?: string; bust: number } | null;
+	personaOverviewOpen?: boolean;
+	viewingPersonaId?: string | null;
+	btwOverviewOpen?: boolean;
+	viewingBtwTarget?: BtwEditTarget | null;
+	cardOverviewOpen?: boolean;
+	viewingCardPath?: string | null;
+	studioCardPath?: string | null;
+	loreOverviewOpen?: boolean;
+	viewingLorePath?: string | null;
 	busy: boolean;
 	onSelectFs: (sel: FsSelection) => void;
 	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
@@ -181,7 +191,16 @@ export interface FileExplorerSidebarProps {
 	onNewProject: (mode: "rp" | "agent", cardPath?: string) => Promise<void> | void;
 	onNewSessionInChat: (chatId: string, cardPath?: string) => Promise<void> | void;
 	onSwitchCard: (cardPath: string) => Promise<void> | void;
-	onOpenCardProfile: (cardPath: string, studio?: boolean) => Promise<void> | void;
+	onOpenCardOverview: (opts?: { create?: boolean }) => void;
+	onOpenCardHistory: (cardPath: string) => void;
+	onOpenCardStudio: (cardPath: string) => void;
+	onOpenPersonaOverview: (opts?: { create?: boolean }) => void;
+	onOpenPersonaDetail: (personaId: string) => void;
+	onPersonasChanged?: () => void;
+	onOpenBtwOverview: (opts?: { create?: boolean }) => void;
+	onOpenBtwDetail: (target: BtwEditTarget) => void;
+	onOpenLoreOverview: (opts?: { create?: boolean }) => void;
+	onOpenLoreBook: (bookPath: string, bookName?: string) => void;
 	onOpenPanel: (panel: "roles-card" | "roles-persona" | "roles-btw" | "lorebook" | "uploads") => void;
 	onRefreshSessions: () => void;
 	onFsChanged: () => void;
@@ -195,6 +214,15 @@ export function FileExplorerSidebar({
 	fsSelection,
 	fsRevision,
 	btwProfile,
+	personaOverviewOpen = false,
+	viewingPersonaId = null,
+	btwOverviewOpen = false,
+	viewingBtwTarget = null,
+	cardOverviewOpen = false,
+	viewingCardPath = null,
+	studioCardPath = null,
+	loreOverviewOpen = false,
+	viewingLorePath = null,
 	busy,
 	onSelectFs,
 	onQuoteRef,
@@ -202,7 +230,16 @@ export function FileExplorerSidebar({
 	onNewProject,
 	onNewSessionInChat,
 	onSwitchCard,
-	onOpenCardProfile,
+	onOpenCardOverview,
+	onOpenCardHistory,
+	onOpenCardStudio,
+	onOpenPersonaOverview,
+	onOpenPersonaDetail,
+	onPersonasChanged,
+	onOpenBtwOverview,
+	onOpenBtwDetail,
+	onOpenLoreOverview,
+	onOpenLoreBook,
 	onOpenPanel,
 	onRefreshSessions,
 	onFsChanged,
@@ -232,6 +269,8 @@ export function FileExplorerSidebar({
 	const [loreData, setLoreData] = useState<LorebooksResponse | null>(null);
 	const [personasData, setPersonasData] = useState<PersonasResponse | null>(null);
 	const [btwConfig, setBtwConfig] = useState<RpConfigView | null>(null);
+	const [btwUsage, setBtwUsage] = useState<Record<string, number>>({});
+	const [assetSort, setAssetSort] = useAssetSort();
 	const [cardChatsMap, setCardChatsMap] = useState<Record<string, { rpChats: ExplorerChatEntry[]; agentChats: ExplorerChatEntry[] }>>({});
 	const [fsTrees, setFsTrees] = useState<Record<string, FsTreeNode[]>>({});
 	const panelTick = useWatchPanelsTick();
@@ -294,8 +333,9 @@ export function FileExplorerSidebar({
 	const loadBtwConfig = useCallback(async () => {
 		try {
 			apiGetCacheClear("/api/config");
-			const r = await apiGet<{ config: RpConfigView }>("/api/config");
+			const r = await apiGet<{ config: RpConfigView; btwUsage?: Record<string, number> }>("/api/config");
 			setBtwConfig(r.config);
+			setBtwUsage(r.btwUsage ?? {});
 		} catch {
 			/* ignore */
 		}
@@ -859,15 +899,16 @@ export function FileExplorerSidebar({
 		);
 	};
 
-	// 1. 用户角色：当前生效置顶，默认展示前 6 项
+	// 1. 用户角色：当前生效置顶，其余按全局排序方式（默认最近使用），默认展示前 6 项
 	const sortedPersonas = useMemo(() => {
 		const list = personasData?.personas ?? [];
 		const activeId = personasData?.activeId ?? null;
-		if (!activeId) return list;
-		const activeItems = list.filter((p) => p.id === activeId);
-		const rest = list.filter((p) => p.id !== activeId);
-		return [...activeItems, ...rest];
-	}, [personasData]);
+		return sortAssetItems(list, assetSort, {
+			isActive: (p) => p.id === activeId,
+			lastUsedAt: (p) => p.lastUsedAt ?? 0,
+			name: (p) => p.name,
+		});
+	}, [personasData, assetSort]);
 
 	const visiblePersonas = useMemo(
 		() => (sectionExpandedAll.personas ? sortedPersonas : sortedPersonas.slice(0, ROOT_VISIBLE_LIMIT)),
@@ -875,7 +916,7 @@ export function FileExplorerSidebar({
 	);
 	const hiddenPersonaCount = Math.max(0, sortedPersonas.length - visiblePersonas.length);
 
-	// 2. 助手：当前生效置顶（含自定义设定），默认展示前 6 项
+	// 2. 助手：当前生效置顶（含自定义设定），其余按全局排序方式，默认展示前 6 项
 	const btwTemplates = useMemo(() => {
 		if (!btwConfig) return [];
 		if (Array.isArray(btwConfig.btwPersonaTemplates)) {
@@ -910,6 +951,11 @@ export function FileExplorerSidebar({
 			content: tpl.content,
 			active: !btwCustomActive && tpl.content.trim() === btwEffectivePersona,
 		}));
+		const orderedTpls = sortAssetItems(tplRows, assetSort, {
+			isActive: (r) => r.active,
+			lastUsedAt: (r) => btwUsage[r.id] ?? 0,
+			name: (r) => r.name,
+		});
 		if (btwCustomActive) {
 			return [
 				{
@@ -919,13 +965,11 @@ export function FileExplorerSidebar({
 					content: btwEffectivePersona,
 					active: true,
 				},
-				...tplRows,
+				...orderedTpls,
 			];
 		}
-		const activeRows = tplRows.filter((r) => r.active);
-		const restRows = tplRows.filter((r) => !r.active);
-		return [...activeRows, ...restRows];
-	}, [btwConfig, btwTemplates, btwCustomActive, btwEffectivePersona]);
+		return orderedTpls;
+	}, [btwConfig, btwTemplates, btwCustomActive, btwEffectivePersona, assetSort, btwUsage]);
 
 	const visibleBtwEntries = useMemo(
 		() => (sectionExpandedAll.btw ? sortedBtwEntries : sortedBtwEntries.slice(0, ROOT_VISIBLE_LIMIT)),
@@ -933,19 +977,19 @@ export function FileExplorerSidebar({
 	);
 	const hiddenBtwCount = Math.max(0, sortedBtwEntries.length - visibleBtwEntries.length);
 
-	// 3. 角色卡：当前激活卡置第 1 位，其次收藏，再按名字；未搜索时默认展示前 6 项
+	// 3. 角色卡：当前激活卡置顶、收藏次之、其余按全局排序方式（默认最近使用）；未搜索时默认展示前 6 项
 	const sortedCards = useMemo(() => {
 		const list = cardsData?.cards ?? [];
 		const q = cardSearch.trim().toLowerCase();
 		const filtered = q ? list.filter((c) => c.name.toLowerCase().includes(q)) : list;
-		return [...filtered].sort((a, b) => {
-			const aCur = a.path === currentCardPath ? 1 : 0;
-			const bCur = b.path === currentCardPath ? 1 : 0;
-			if (aCur !== bCur) return bCur - aCur;
-			if (a.fav !== b.fav) return a.fav ? -1 : 1;
-			return a.name.localeCompare(b.name, "zh-CN");
+		return sortAssetItems(filtered, assetSort, {
+			isActive: (c) => c.path === currentCardPath,
+			isFav: (c) => c.fav,
+			lastUsedAt: (c) => c.lastUsedAt ?? 0,
+			mtimeMs: (c) => c.mtimeMs,
+			name: (c) => c.name,
 		});
-	}, [cardsData, currentCardPath, cardSearch]);
+	}, [cardsData, currentCardPath, cardSearch, assetSort]);
 
 	const hasCardSearch = cardSearch.trim().length > 0;
 	const visibleCards = useMemo(
@@ -954,7 +998,7 @@ export function FileExplorerSidebar({
 	);
 	const hiddenCardCount = Math.max(0, sortedCards.length - visibleCards.length);
 
-	// 4. 世界书：当前卡已挂载置顶，默认展示前 6 项
+	// 4. 世界书：当前卡已挂载置顶，其余按全局排序方式（默认最近使用），默认展示前 6 项
 	const activeLoreSet = useMemo(
 		() => new Set(normalizeActiveLorebooks(loreData?.active ?? null)),
 		[loreData],
@@ -962,10 +1006,13 @@ export function FileExplorerSidebar({
 
 	const sortedLorebooks = useMemo(() => {
 		const list = loreData?.books ?? [];
-		const mounted = list.filter((b) => activeLoreSet.has(b.path));
-		const unmounted = list.filter((b) => !activeLoreSet.has(b.path));
-		return [...mounted, ...unmounted];
-	}, [loreData, activeLoreSet]);
+		return sortAssetItems(list, assetSort, {
+			isActive: (b) => activeLoreSet.has(b.path),
+			lastUsedAt: (b) => b.lastUsedAt ?? 0,
+			mtimeMs: (b) => b.mtimeMs ?? 0,
+			name: (b) => b.name,
+		});
+	}, [loreData, activeLoreSet, assetSort]);
 
 	const visibleLorebooks = useMemo(
 		() => (sectionExpandedAll.lorebook ? sortedLorebooks : sortedLorebooks.slice(0, ROOT_VISIBLE_LIMIT)),
@@ -1326,14 +1373,50 @@ export function FileExplorerSidebar({
 				}}
 			/>
 
+			{/* 排序方式切换条（位于 MCP 与 用户角色 之间，统一作用于左栏与各资产列表） */}
+			<div className="fe-sort-bar" role="group" aria-label={t("列表排序方式")}>
+				<span className="fe-sort-label">{t("排序")}</span>
+				<div className="fe-sort-pills">
+					{(
+						[
+							{ id: "recent-used", label: t("使用顺序"), tip: t("按最近使用顺序排列") },
+							{ id: "recent-modified", label: t("修改时间"), tip: t("按最近修改时间排列") },
+							{ id: "name", label: t("名称"), tip: t("按名称顺序排列") },
+						] as Array<{ id: AssetSortMode; label: string; tip: string }>
+					).map((opt) => (
+						<button
+							key={opt.id}
+							type="button"
+							className={`fe-sort-pill ${assetSort === opt.id ? "active" : ""}`}
+							title={opt.tip}
+							aria-pressed={assetSort === opt.id}
+							onClick={() => {
+								if (assetSort === opt.id) return;
+								void setAssetSort(opt.id).catch((err) =>
+									toast("error", err instanceof Error ? err.message : String(err)),
+								);
+							}}
+						>
+							{opt.label}
+						</button>
+					))}
+				</div>
+			</div>
+
 			<div className="fe-section-scroll">
-				{/* 1. 用户角色 */}
+				{/* 1. 用户角色（默认点整行展开文件树；点右侧「详情」开汇总侧栏；展开后点角色直接快速切换，点「详情」开 420px 配置） */}
 				<div className="fe-root-block">
 					<div
-						className="fe-root-head"
+						className={`fe-root-head ${personaOverviewOpen ? "viewing" : ""}`}
 						onClick={() => setRootsOpen((p) => ({ ...p, personas: !p.personas }))}
 						role="button"
 						tabIndex={0}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setRootsOpen((p) => ({ ...p, personas: !p.personas }));
+							}
+						}}
 					>
 						<span className="fe-chev">
 							{rootsOpen.personas ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
@@ -1344,14 +1427,25 @@ export function FileExplorerSidebar({
 						<span className="fe-root-acts">
 							<button
 								type="button"
-								className="fe-mini-btn"
-								title={t("管理用户角色")}
+								className={`fe-detail-btn ${personaOverviewOpen ? "active" : ""}`}
+								title={t("打开用户角色汇总")}
 								onClick={(e) => {
 									e.stopPropagation();
-									onOpenPanel("roles-persona");
+									onOpenPersonaOverview();
 								}}
 							>
-								<IconEdit size={11.5} />
+								{t("详情")}
+							</button>
+							<button
+								type="button"
+								className="fe-mini-btn"
+								title={t("新建身份")}
+								onClick={(e) => {
+									e.stopPropagation();
+									onOpenPersonaOverview({ create: true });
+								}}
+							>
+								<IconPlus size={11.5} />
 							</button>
 						</span>
 					</div>
@@ -1366,23 +1460,33 @@ export function FileExplorerSidebar({
 									{visiblePersonas.map((p) => {
 										const active = p.id === personasData.activeId;
 										const locked = p.id === personasData.lockedForCard;
+										const viewing = viewingPersonaId === p.id;
+										const quickSelectPersona = () => {
+											if (busy || active) return;
+											void apiPost("/api/personas/select", { id: p.id })
+												.then(() => {
+													void loadPersonas();
+													bumpWatchPanels();
+													onPersonasChanged?.();
+													toast("info", t("已切换用户角色：{name}", { name: p.name }));
+												})
+												.catch((err) => toast("error", err instanceof Error ? err.message : String(err)));
+										};
 										return (
 											<div
 												key={p.id}
-												className={`fe-row fe-file-row ${active ? "active" : ""}`}
+												className={`fe-row fe-file-row fe-persona-row ${active ? "active" : ""} ${viewing ? "viewing" : ""}`}
 												style={{ paddingLeft: 22 }}
-												onClick={() => {
-													void apiPost("/api/personas/select", { id: p.id })
-														.then(() => {
-															void loadPersonas();
-															bumpWatchPanels();
-															toast("info", t("已切换用户角色：{name}", { name: p.name }));
-														})
-														.catch((err) => toast("error", err instanceof Error ? err.message : String(err)));
+												onClick={quickSelectPersona}
+												onKeyDown={(e) => {
+													if (e.key === "Enter" || e.key === " ") {
+														e.preventDefault();
+														quickSelectPersona();
+													}
 												}}
 												role="button"
 												tabIndex={0}
-												title={p.persona || p.name}
+												title={active ? p.persona || p.name : t("点击切换用户角色：{name}", { name: p.name })}
 											>
 												{p.avatar ? (
 													<img className="fe-card-thumb" src={personaAvatarUrl(p.id)} alt="" loading="lazy" />
@@ -1391,6 +1495,17 @@ export function FileExplorerSidebar({
 												)}
 												<span className="fe-label">{p.name}</span>
 												{locked && <span className="fe-mini-tag">{t("锁定")}</span>}
+												<button
+													type="button"
+													className={`fe-pick-btn ${viewing ? "active" : ""}`}
+													title={t("查看详情与编辑")}
+													onClick={(e) => {
+														e.stopPropagation();
+														onOpenPersonaDetail(p.id);
+													}}
+												>
+													{t("详情")}
+												</button>
 											</div>
 										);
 									})}
@@ -1401,13 +1516,19 @@ export function FileExplorerSidebar({
 					)}
 				</div>
 
-				{/* 2. 助手 (/btw，与用户角色同款可折叠切换列表) */}
+				{/* 2. 助手 (/btw：默认点整行展开文件树；点右侧「详情」开汇总侧栏；展开后点模板直接快速切换，点「详情」开 420px 配置) */}
 				<div className="fe-root-block">
 					<div
-						className="fe-root-head"
+						className={`fe-root-head ${btwOverviewOpen ? "viewing" : ""}`}
 						onClick={() => setRootsOpen((p) => ({ ...p, btw: !p.btw }))}
 						role="button"
 						tabIndex={0}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setRootsOpen((p) => ({ ...p, btw: !p.btw }));
+							}
+						}}
 					>
 						<span className="fe-chev">
 							{rootsOpen.btw ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
@@ -1418,14 +1539,25 @@ export function FileExplorerSidebar({
 						<span className="fe-root-acts">
 							<button
 								type="button"
-								className="fe-mini-btn"
-								title={t("管理助手")}
+								className={`fe-detail-btn ${btwOverviewOpen ? "active" : ""}`}
+								title={t("打开助手汇总")}
 								onClick={(e) => {
 									e.stopPropagation();
-									onOpenPanel("roles-btw");
+									onOpenBtwOverview();
 								}}
 							>
-								<IconEdit size={11.5} />
+								{t("详情")}
+							</button>
+							<button
+								type="button"
+								className="fe-mini-btn"
+								title={t("＋ 新增模板")}
+								onClick={(e) => {
+									e.stopPropagation();
+									onOpenBtwOverview({ create: true });
+								}}
+							>
+								<IconPlus size={11.5} />
 							</button>
 						</span>
 					</div>
@@ -1440,12 +1572,20 @@ export function FileExplorerSidebar({
 									{visibleBtwEntries.map((entry) => {
 										const hasBtwAvatar = Boolean(btwProfile?.avatar || btwConfig.btwAvatar);
 										if (entry.kind === "custom") {
+											const target: BtwEditTarget = { kind: "custom" };
+											const viewing = isSameBtwTarget(viewingBtwTarget, target);
 											return (
 												<div
 													key={entry.id}
-													className="fe-row fe-file-row active"
+													className={`fe-row fe-file-row fe-btw-row active ${viewing ? "viewing" : ""}`}
 													style={{ paddingLeft: 22 }}
-													onClick={() => onOpenPanel("roles-btw")}
+													onClick={() => onOpenBtwDetail(target)}
+													onKeyDown={(e) => {
+														if (e.key === "Enter" || e.key === " ") {
+															e.preventDefault();
+															onOpenBtwDetail(target);
+														}
+													}}
 													role="button"
 													tabIndex={0}
 													title={entry.content}
@@ -1462,26 +1602,47 @@ export function FileExplorerSidebar({
 													)}
 													<span className="fe-label">{entry.name}</span>
 													<span className="fe-mini-tag">{t("当前")}</span>
+													<button
+														type="button"
+														className={`fe-pick-btn ${viewing ? "active" : ""}`}
+														title={t("查看详情与编辑")}
+														onClick={(e) => {
+															e.stopPropagation();
+															onOpenBtwDetail(target);
+														}}
+													>
+														{t("详情")}
+													</button>
 												</div>
 											);
 										}
+										const target: BtwEditTarget = { kind: "template", id: entry.id };
+										const viewing = isSameBtwTarget(viewingBtwTarget, target);
+										const quickSelectBtw = () => {
+											if (busy || entry.active) return;
+											void apiPut("/api/config", { btwPersona: entry.content, btwTemplateId: entry.id })
+												.then(() => {
+													void loadBtwConfig();
+													bumpWatchPanels();
+													toast("info", t("已切换助手性格：{name}", { name: entry.name }));
+												})
+												.catch((err) => toast("error", err instanceof Error ? err.message : String(err)));
+										};
 										return (
 											<div
 												key={entry.id}
-												className={`fe-row fe-file-row ${entry.active ? "active" : ""}`}
+												className={`fe-row fe-file-row fe-btw-row ${entry.active ? "active" : ""} ${viewing ? "viewing" : ""}`}
 												style={{ paddingLeft: 22 }}
-												onClick={() => {
-													void apiPut("/api/config", { btwPersona: entry.content })
-														.then(() => {
-															void loadBtwConfig();
-															bumpWatchPanels();
-															toast("info", t("已切换助手性格：{name}", { name: entry.name }));
-														})
-														.catch((err) => toast("error", err instanceof Error ? err.message : String(err)));
+												onClick={quickSelectBtw}
+												onKeyDown={(e) => {
+													if (e.key === "Enter" || e.key === " ") {
+														e.preventDefault();
+														quickSelectBtw();
+													}
 												}}
 												role="button"
 												tabIndex={0}
-												title={entry.content || entry.name}
+												title={entry.active ? entry.content || entry.name : t("点击切换助手性格：{name}", { name: entry.name })}
 											>
 												{entry.active && hasBtwAvatar ? (
 													<img
@@ -1494,6 +1655,17 @@ export function FileExplorerSidebar({
 													<span className="fe-card-seal">{(entry.name || "？").slice(0, 1)}</span>
 												)}
 												<span className="fe-label">{entry.name}</span>
+												<button
+													type="button"
+													className={`fe-pick-btn ${viewing ? "active" : ""}`}
+													title={t("查看详情与编辑")}
+													onClick={(e) => {
+														e.stopPropagation();
+														onOpenBtwDetail(target);
+													}}
+												>
+													{t("详情")}
+												</button>
 											</div>
 										);
 									})}
@@ -1504,13 +1676,19 @@ export function FileExplorerSidebar({
 					)}
 				</div>
 
-				{/* 3. 角色卡（三层真实文件浏览器：当前对话卡置顶，默认展示前 6 张，其余折叠） */}
+				{/* 3. 角色卡（默认点整行展开文件树；点右侧「详情」开 360px 角色卡汇总；点具体卡展树，点「选择」切卡，点「详情」开 420px 介绍） */}
 				<div className="fe-root-block">
 					<div
-						className="fe-root-head"
+						className={`fe-root-head ${cardOverviewOpen ? "viewing" : ""}`}
 						onClick={() => setRootsOpen((p) => ({ ...p, cards: !p.cards }))}
 						role="button"
 						tabIndex={0}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setRootsOpen((p) => ({ ...p, cards: !p.cards }));
+							}
+						}}
 					>
 						<span className="fe-chev">
 							{rootsOpen.cards ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
@@ -1544,11 +1722,22 @@ export function FileExplorerSidebar({
 							</button>
 							<button
 								type="button"
-								className="fe-mini-btn"
-								title={t("角色卡库与新建导入")}
+								className={`fe-detail-btn ${cardOverviewOpen ? "active" : ""}`}
+								title={t("打开角色卡汇总")}
 								onClick={(e) => {
 									e.stopPropagation();
-									onOpenPanel("roles-card");
+									onOpenCardOverview();
+								}}
+							>
+								{t("详情")}
+							</button>
+							<button
+								type="button"
+								className="fe-mini-btn"
+								title={t("新建或导入角色卡")}
+								onClick={(e) => {
+									e.stopPropagation();
+									onOpenCardOverview({ create: true });
 								}}
 							>
 								<IconPlus size={11.5} />
@@ -1573,19 +1762,46 @@ export function FileExplorerSidebar({
 							{visibleCards.map((card) => {
 								const folder = cardFolderFromPath(card.path);
 								const isCur = card.path === currentCardPath;
+								const viewingHistory = viewingCardPath === card.path;
+								const viewingStudio = studioCardPath === card.path;
 								if (!folder) {
-									// 兼容不在 cards/ 里的暂存卡：单行直切
+									// 暂存卡无卡目录树：点行右侧「详情」进写卡平台，点整行查看历史/新建会话
 									return (
 										<div
 											key={card.path}
-											className={`fe-row fe-card-row ${isCur ? "cur active" : ""}`}
+											className={`fe-row fe-card-row ${isCur ? "cur active" : ""} ${viewingHistory || viewingStudio ? "viewing" : ""}`}
 											style={{ paddingLeft: 14 }}
-											onClick={() => void onSwitchCard(card.path)}
+											onClick={() => onOpenCardHistory(card.path)}
+											onKeyDown={(e) => {
+												if (e.key === "Enter" || e.key === " ") {
+													e.preventDefault();
+													onOpenCardHistory(card.path);
+												}
+											}}
 											role="button"
 											tabIndex={0}
+											title={card.name}
 										>
 											<IconCard size={13} />
 											<span className="fe-label">{card.name}</span>
+											<span className="fe-card-inline-acts" onClick={(e) => e.stopPropagation()}>
+												<button
+													type="button"
+													className={`fe-pick-btn ${viewingHistory ? "active" : ""}`}
+													title={t("查看历史记录与新建会话")}
+													onClick={() => onOpenCardHistory(card.path)}
+												>
+													{t("历史")}
+												</button>
+												<button
+													type="button"
+													className={`fe-pick-btn ${viewingStudio ? "active" : ""}`}
+													title={t("打开写卡平台")}
+													onClick={() => onOpenCardStudio(card.path)}
+												>
+													{t("详情")}
+												</button>
+											</span>
 										</div>
 									);
 								}
@@ -1596,17 +1812,25 @@ export function FileExplorerSidebar({
 								const cardScope: FsScope = { kind: "card", card: folder };
 								const cardFiles = fsTrees[scopeKeyOf(cardScope)] ?? [];
 
+								const toggleCardTree = () => {
+									const nextOpen = !open;
+									toggleKey(cardKey);
+									if (nextOpen) {
+										void loadCardChats(folder);
+										void loadScopeTree(cardScope);
+									}
+								};
+
 								return (
 									<div key={cardKey}>
 										<div
-											className={`fe-row fe-card-row ${isCur ? "cur active" : ""}`}
+											className={`fe-row fe-card-row ${isCur ? "cur active" : ""} ${viewingHistory || viewingStudio ? "viewing" : ""}`}
 											style={{ paddingLeft: 10 }}
-											onClick={() => {
-												const nextOpen = !open;
-												toggleKey(cardKey);
-												if (nextOpen) {
-													void loadCardChats(folder);
-													void loadScopeTree(cardScope);
+											onClick={toggleCardTree}
+											onKeyDown={(e) => {
+												if (e.key === "Enter" || e.key === " ") {
+													e.preventDefault();
+													toggleCardTree();
 												}
 											}}
 											onContextMenu={(e) => {
@@ -1629,35 +1853,26 @@ export function FileExplorerSidebar({
 													loading="lazy"
 												/>
 											) : (
-												<span className="fe-card-seal">{card.name.slice(0, 1)}</span>
+												<span className="fe-card-seal">{((card.name || "").replace(/^[《「『【（(\[“"'·\s]+/, "") || card.name || "？").slice(0, 1)}</span>
 											)}
 											<span className="fe-label">{card.name}</span>
 											{card.fav && <IconStar size={10.5} filled className="fe-fav-star" />}
-											<span className="fe-row-acts">
-												{!isCur && (
-													<button
-														type="button"
-														className="fe-mini-btn"
-														disabled={busy}
-														title={t("切换到此角色卡")}
-														onClick={(e) => {
-															e.stopPropagation();
-															void onSwitchCard(card.path);
-														}}
-													>
-														<IconEye size={11} />
-													</button>
-												)}
+											<span className="fe-card-inline-acts" onClick={(e) => e.stopPropagation()}>
 												<button
 													type="button"
-													className="fe-mini-btn"
-													title={t("打开角色档案")}
-													onClick={(e) => {
-														e.stopPropagation();
-														void onOpenCardProfile(card.path, false);
-													}}
+													className={`fe-pick-btn ${viewingHistory ? "active" : ""}`}
+													title={t("查看历史记录与新建会话")}
+													onClick={() => onOpenCardHistory(card.path)}
 												>
-													<IconEdit size={11} />
+													{t("历史")}
+												</button>
+												<button
+													type="button"
+													className={`fe-pick-btn ${viewingStudio ? "active" : ""}`}
+													title={t("打开写卡平台")}
+													onClick={() => onOpenCardStudio(card.path)}
+												>
+													{t("详情")}
 												</button>
 											</span>
 										</div>
@@ -1668,17 +1883,7 @@ export function FileExplorerSidebar({
 												{renderChatProjectsGroup(card, folder, "rp", chatsForCard?.rpChats ?? [], 22)}
 												{/* 卡级第 2 项：写作对话 */}
 												{renderChatProjectsGroup(card, folder, "agent", chatsForCard?.agentChats ?? [], 22)}
-												{/* 卡级第 3 项起：角色档案入口 + 卡目录真实文件树 */}
-												<div
-													className="fe-row fe-action-row"
-													style={{ paddingLeft: 36 }}
-													onClick={() => void onOpenCardProfile(card.path, false)}
-													role="button"
-													tabIndex={0}
-												>
-													<IconCard size={12.5} />
-													<span className="fe-label">{t("角色档案与工坊")}</span>
-												</div>
+												{/* 卡级第 3 项起：卡目录真实文件树 */}
 												{creating?.anchorKey === cardKey && renderInlineCreateBar(36)}
 												{renderFsNodes(cardScope, card.name, cardFiles, 0, 22)}
 											</div>
@@ -1692,11 +1897,17 @@ export function FileExplorerSidebar({
 					)}
 				</div>
 
-				{/* 4. 世界书 */}
+				{/* 4. 世界书（默认点整行展开目录树；点右侧「详情」开 360px 世界书目录；点具体世界书直接打开该书 420px 内容） */}
 				<div className="fe-root-block">
 					<div
-						className="fe-root-head"
+						className={`fe-root-head ${loreOverviewOpen ? "viewing" : ""}`}
 						onClick={() => setRootsOpen((p) => ({ ...p, lorebook: !p.lorebook }))}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setRootsOpen((p) => ({ ...p, lorebook: !p.lorebook }));
+							}
+						}}
 						role="button"
 						tabIndex={0}
 					>
@@ -1709,14 +1920,25 @@ export function FileExplorerSidebar({
 						<span className="fe-root-acts">
 							<button
 								type="button"
-								className="fe-mini-btn"
-								title={t("打开世界书管理")}
+								className={`fe-detail-btn ${loreOverviewOpen ? "active" : ""}`}
+								title={t("打开世界书目录")}
 								onClick={(e) => {
 									e.stopPropagation();
-									onOpenPanel("lorebook");
+									onOpenLoreOverview();
 								}}
 							>
-								<IconEdit size={11.5} />
+								{t("详情")}
+							</button>
+							<button
+								type="button"
+								className="fe-mini-btn"
+								title={t("新建世界书")}
+								onClick={(e) => {
+									e.stopPropagation();
+									onOpenLoreOverview({ create: true });
+								}}
+							>
+								<IconPlus size={11.5} />
 							</button>
 						</span>
 					</div>
@@ -1730,12 +1952,34 @@ export function FileExplorerSidebar({
 								<>
 									{visibleLorebooks.map((book) => {
 										const mounted = activeLoreSet.has(book.path);
+										const viewing = viewingLorePath === book.path;
+										const quickToggleMount = () => {
+											if (busy) return;
+											void apiPost("/api/lorebooks/select", { path: book.path })
+												.then(() => {
+													void loadLorebooks();
+													bumpWatchPanels();
+													toast(
+														"info",
+														mounted
+															? t("已卸下：{name}", { name: book.name })
+															: t("已挂载：{name}", { name: book.name }),
+													);
+												})
+												.catch((err) => toast("error", err instanceof Error ? err.message : String(err)));
+										};
 										return (
 											<div
 												key={book.path}
-												className={`fe-row fe-file-row ${mounted ? "mounted active" : ""}`}
-												style={{ paddingLeft: 24 }}
-												onClick={() => onOpenPanel("lorebook")}
+												className={`fe-row fe-file-row fe-lore-row ${mounted ? "mounted active" : ""} ${viewing ? "viewing" : ""}`}
+												style={{ paddingLeft: 22 }}
+												onClick={() => onOpenLoreBook(book.path, book.name)}
+												onKeyDown={(e) => {
+													if (e.key === "Enter" || e.key === " ") {
+														e.preventDefault();
+														onOpenLoreBook(book.path, book.name);
+													}
+												}}
 												role="button"
 												tabIndex={0}
 												title={`${book.name} (${book.entryCount})`}
@@ -1743,6 +1987,18 @@ export function FileExplorerSidebar({
 												<span className={`fe-mount-dot ${mounted ? "on" : ""}`} title={mounted ? t("当前卡已挂载") : t("未挂载")} />
 												<span className="fe-label">{book.name}</span>
 												<span className="fe-count">{book.entryCount}</span>
+												<button
+													type="button"
+													className={`fe-pick-btn ${mounted ? "active" : ""}`}
+													disabled={busy}
+													title={mounted ? t("卸下（不进会话）") : t("挂载（进会话）")}
+													onClick={(e) => {
+														e.stopPropagation();
+														quickToggleMount();
+													}}
+												>
+													{mounted ? t("已挂") : t("挂载")}
+												</button>
 											</div>
 										);
 									})}
@@ -1756,8 +2012,14 @@ export function FileExplorerSidebar({
 				{/* 5. 资料（真实文件浏览器） */}
 				<div className="fe-root-block">
 					<div
-						className="fe-root-head"
+						className={`fe-root-head ${fsSelection?.scope.kind === "uploads" && fsSelection.relPath === "" ? "viewing" : ""}`}
 						onClick={() => setRootsOpen((p) => ({ ...p, uploads: !p.uploads }))}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								setRootsOpen((p) => ({ ...p, uploads: !p.uploads }));
+							}
+						}}
 						role="button"
 						tabIndex={0}
 					>
@@ -1769,25 +2031,26 @@ export function FileExplorerSidebar({
 						<span className="fe-root-acts">
 							<button
 								type="button"
-								className="fe-mini-btn"
-								title={t("上传资料")}
-								onClick={(e) => {
-									e.stopPropagation();
-									triggerUploadTo({ kind: "uploads" }, "uploads");
-								}}
-							>
-								<IconUpload size={11.5} />
-							</button>
-							<button
-								type="button"
-								className="fe-mini-btn"
+								className={`fe-detail-btn ${fsSelection?.scope.kind === "uploads" && fsSelection.relPath === "" ? "active" : ""}`}
 								title={t("打开资料画廊")}
 								onClick={(e) => {
 									e.stopPropagation();
 									onSelectFs({ scope: { kind: "uploads" }, scopeLabel: t("资料"), relPath: "", kind: "directory" });
 								}}
 							>
-								<IconEye size={11.5} />
+								{t("详情")}
+							</button>
+							<button
+								type="button"
+								className="fe-mini-btn"
+								title={t("新建文件")}
+								onClick={(e) => {
+									e.stopPropagation();
+									setRootsOpen((p) => ({ ...p, uploads: true }));
+									openCreateIn({ kind: "uploads" }, t("资料"), "uploads", "file", "fs:uploads:uploads");
+								}}
+							>
+								<IconPlus size={11.5} />
 							</button>
 						</span>
 					</div>
@@ -2098,10 +2361,10 @@ export function FileExplorerSidebar({
 								onClick={() => {
 									const p = contextMenu.card.path;
 									setContextMenu(null);
-									void onOpenCardProfile(p, false);
+									onOpenCardStudio(p);
 								}}
 							>
-								<IconCard size={13} /> <span>{t("打开角色档案")}</span>
+								<IconEdit size={13} /> <span>{t("打开写卡平台")}</span>
 							</button>
 							<button
 								type="button"
@@ -2109,10 +2372,10 @@ export function FileExplorerSidebar({
 								onClick={() => {
 									const p = contextMenu.card.path;
 									setContextMenu(null);
-									void onOpenCardProfile(p, true);
+									onOpenCardHistory(p);
 								}}
 							>
-								<IconEdit size={13} /> <span>{t("打开角色卡工坊")}</span>
+								<IconSessions size={13} /> <span>{t("查看历史记录")}</span>
 							</button>
 							<div className="fe-ctx-sep" />
 							<button

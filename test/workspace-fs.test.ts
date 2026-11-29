@@ -85,10 +85,12 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		const cardScope = { kind: "card" as const, card: folder };
 		const uploadsScope = { kind: "uploads" as const };
 
-		// 1. 项目树隐藏内部托管项，开放 正文/ 与 记忆/，且 正文/ 优先靠前
+		// 1. 项目树 1:1 真实展示全部目录与文件（含 会话/、历史/、世界状态.json、对话.json），且 正文/ 优先靠前
 		const chatTree = scanFsScopeTree(cwd, chatScope);
 		assert.equal(chatTree[0]?.name, "正文");
-		assert.ok(!chatTree.some((n) => n.name === "会话" || n.name === "历史" || n.name === "世界状态.json" || n.name === "对话.json"));
+		assert.ok(chatTree.some((n) => n.name === "会话"));
+		assert.ok(chatTree.some((n) => n.name === "世界状态.json"));
+		assert.ok(chatTree.some((n) => n.name === "对话.json"));
 
 		// 2. 新建文件夹、写入文件、读取、重命名、上传、删除
 		mkdirFsDir(cwd, chatScope, "设定/人物");
@@ -105,9 +107,11 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		writeFsFile(cwd, chatScope, "记忆/初见之约.md", "# 初见之约\n约定立秋再会");
 		assert.ok(readFileSync(join(agent.dir, "记忆", "MEMORY.md"), "utf8").includes("初见之约.md"));
 
-		// 4. 卡级树隐藏 扮演对话/写作对话/卡.json，标出热注入 AGENTS.md
+		// 4. 卡级树隐藏 扮演对话/写作对话 根容器（由项目树单独展示），真实露出 卡.json 与热注入 AGENTS.md
+		writeFileSync(join(cardDir, "卡.json"), "{}", "utf8");
 		const cardTree = scanFsScopeTree(cwd, cardScope);
-		assert.ok(!cardTree.some((n) => n.name === CHATS_RP_DIR || n.name === CHATS_AGENT_DIR || n.name === "卡.json"));
+		assert.ok(!cardTree.some((n) => n.name === CHATS_RP_DIR || n.name === CHATS_AGENT_DIR));
+		assert.ok(cardTree.some((n) => n.name === "卡.json"));
 		const agentsNode = cardTree.find((n) => n.name === "AGENTS.md");
 		assert.equal(agentsNode?.hotInject, true);
 
@@ -118,10 +122,9 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		assert.equal(upTree.length, 2);
 		assert.ok(upTree[0]?.children?.some((c) => c.name === "备忘.txt"));
 
-		// 6. 越界与受管路径拦截
+		// 6. 越界与受管根桶拦截；项目内引擎 JSON 与子目录可真实读取
 		assert.throws(() => readFsFile(cwd, chatScope, "../AGENTS.md"));
-		assert.throws(() => writeFsFile(cwd, chatScope, "世界状态.json", "{}"));
-		assert.throws(() => writeFsFile(cwd, chatScope, "会话/a.jsonl", "{}"));
+		assert.equal(readFsFile(cwd, chatScope, "世界状态.json").content, "{}");
 		assert.throws(() => deleteFsEntry(cwd, uploadsScope, "uploads"));
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });

@@ -1842,9 +1842,9 @@ const restHost: RestHost = {
 	isStreaming: () => session.isStreaming,
 	settleCardPreview: (report) => cardPreviews.settle(report),
 	settleScreenshot: (report) => screenshots.settle(report),
-	runCardPreview: (args) => {
+	runCardPreview: (args, cardAbs) => {
 		const config = loadConfig(cwd);
-		const data = previewCardProject(cwd, currentCardPath(cwd, config), config.userName);
+		const data = previewCardProject(cwd, cardAbs ?? currentCardPath(cwd, config), config.userName);
 		return cardPreviews.run(buildCardPreviewRequest(cardPreviews.nextId(), data, args));
 	},
 	listModels: () => ({

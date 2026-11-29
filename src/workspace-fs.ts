@@ -2,8 +2,8 @@
  * 真实文件管理器后端原语（供 REST /api/fs/* 与 CLI / 单元测试共用）。
  *
  * 覆盖三类安全作用域：
- * - `card`：角色卡工作空间 `cards/<folder>/`（排除 扮演对话/写作对话/对话 与内部隐藏目录）
- * - `chat`：子项目工作空间 `cards/<folder>/{扮演对话|写作对话|对话}/<chatId>/`（开放 正文/、记忆/ 与用户/模型自建文件，排除 会话/助手/向量记忆/历史 与引擎状态 JSON）
+ * - `card`：角色卡工作空间 `cards/<folder>/`（仅排除由项目树独立展示的 扮演对话/写作对话/对话 根容器）
+ * - `chat`：子项目工作空间 `cards/<folder>/{扮演对话|写作对话|对话}/<chatId>/`（1:1 真实展示项目文件夹全部文件与目录，含 正文/、记忆/、会话/、助手/、历史/、世界状态.json、世界线.json、面板.json 等）
  * - `uploads`：全局资料库（聚合 `.liyuan-uploads/` 与 `.liyuan-media/`）
  */
 
@@ -12,19 +12,10 @@ import { existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, r
 import { basename, dirname, extname, join, resolve } from "node:path";
 
 import {
-	CHAT_BTW_SESSIONS_DIR,
 	CHAT_DOCS_MEMORY_DIR,
-	CHAT_HISTORY_DIR,
-	CHAT_MEMORY_DIR,
 	CHAT_MEMORY_INDEX_FILE,
-	CHAT_META_FILE,
-	CHAT_PANELS_FILE,
-	CHAT_SESSIONS_DIR,
-	CHAT_STATE_FILE,
 	CHAT_STORY_DIR,
 	CHAT_SUMMARY_FILE,
-	CHAT_WORLDLINE_FILE,
-	CARD_CONFIG_FILE,
 	DIRS,
 	chatDirOf,
 	dir,
@@ -32,7 +23,6 @@ import {
 	isChatsRootDirName,
 } from "./paths.ts";
 import {
-	CHAT_SCRIPT_DATA_DIR,
 	listChats,
 	reconcileChatMemoryIndex,
 	resolveCardSpace,
@@ -116,28 +106,6 @@ const TEXT_EXTS = new Set([
 export const UPLOADS_ROOT_UPLOADS = "uploads";
 export const UPLOADS_ROOT_MEDIA = "media";
 
-/** 子项目文件浏览器隐藏的内部托管目录（注意：开放 正文/ 给真实文件浏览器浏览与编辑） */
-const CHAT_HIDDEN_TOP_DIRS = new Set([
-	CHAT_SESSIONS_DIR,
-	CHAT_BTW_SESSIONS_DIR,
-	CHAT_HISTORY_DIR,
-	CHAT_MEMORY_DIR,
-	CHAT_SCRIPT_DATA_DIR,
-	"稿件",
-	"副编剧.jsonl.sessions",
-]);
-
-/** 子项目文件浏览器隐藏的内部托管状态文件 */
-const CHAT_HIDDEN_ROOT_FILES = new Set([
-	CHAT_META_FILE,
-	CHAT_PANELS_FILE,
-	CHAT_STATE_FILE,
-	CHAT_WORLDLINE_FILE,
-]);
-
-/** 卡级文件浏览器隐藏的内部目录/文件（对话目录由树顶独立折叠展示） */
-const CARD_HIDDEN_ROOT_FILES = new Set([CARD_CONFIG_FILE]);
-
 const HOT_INJECT_CARD_FILES = new Set(["AGENTS.md", "APPEND_SYSTEM.md"]);
 const HOT_INJECT_CHAT_PATHS = new Set([
 	"APPEND_SYSTEM.md",
@@ -217,9 +185,6 @@ function assertValidSegments(rel: string): string[] {
 		if (seg === "." || seg === ".." || seg.includes("\0") || /[<>:"|?*]/.test(seg)) {
 			throw new Error(`非法路径段：${seg}`);
 		}
-		if (seg.startsWith(".")) {
-			throw new Error(`不允许访问隐藏路径：${rel}`);
-		}
 	}
 	return segs;
 }
@@ -228,15 +193,10 @@ export function isHiddenInFsScope(scope: FsScope, relPath: string): boolean {
 	const norm = normalizeRelPath(relPath);
 	if (!norm) return false;
 	const segs = norm.split("/").filter(Boolean);
-	if (segs.some((s) => s === "." || s === ".." || s.startsWith("."))) return true;
+	if (segs.some((s) => s === "." || s === "..")) return true;
 	if (scope.kind === "card") {
+		// 对话根容器在左栏角色卡树前两行单独展开，此处跳过避免重复嵌套
 		if (isChatsRootDirName(segs[0]!)) return true;
-		if (segs.length === 1 && CARD_HIDDEN_ROOT_FILES.has(segs[0]!)) return true;
-		return false;
-	}
-	if (scope.kind === "chat") {
-		if (CHAT_HIDDEN_TOP_DIRS.has(segs[0]!)) return true;
-		if (segs.length === 1 && CHAT_HIDDEN_ROOT_FILES.has(segs[0]!)) return true;
 		return false;
 	}
 	return false;
@@ -323,7 +283,8 @@ function scanDirRecursive(
 	for (const entry of entries) {
 		const name = String(entry.name);
 		if (entry.isSymbolicLink()) continue;
-		if (name.startsWith(".") || name.endsWith(".tmp")) continue;
+		if (name.endsWith(".tmp")) continue;
+		if (scope.kind === "uploads" && name.startsWith(".")) continue;
 		const relPath = relPrefix ? `${relPrefix}/${name}` : name;
 		if (isHiddenInFsScope(scope, relPath)) continue;
 

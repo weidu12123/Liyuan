@@ -101,7 +101,17 @@ interface RawCardData {
 
 type LoreEntry = NonNullable<NonNullable<RawCardData["character_book"]>["entries"]>[number];
 
-export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void; onBack?: () => void; onApplied: () => void }) {
+export function CardStudio({
+	cardPath: targetCardPath = null,
+	onClose,
+	onBack,
+	onApplied,
+}: {
+	cardPath?: string | null;
+	onClose: () => void;
+	onBack?: () => void;
+	onApplied: () => void;
+}) {
 	const [cardInfo, setCardInfo] = useState<CardResponse | null>(null);
 	const [status, setStatus] = useState<CardProjectStatus | null>(null);
 	const [outline, setOutline] = useState<CardOutline | null>(null);
@@ -160,8 +170,14 @@ export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void
 		};
 	}, []);
 
-	const cardPath = cardInfo?.path ?? "";
-	const coverUrl = customCoverUrl || (status?.changes.cover ? `/api/card/authoring/cover?v=${status.version}` : cardPath ? `/api/cards/image?path=${encodeURIComponent(cardPath)}` : null);
+	const cardPath = cardInfo?.path ?? targetCardPath ?? "";
+	const coverUrl =
+		customCoverUrl ||
+		(status?.changes.cover
+			? `/api/card/authoring/cover?card=${encodeURIComponent(cardPath)}&v=${status.version}`
+			: cardInfo?.hasCover && cardPath
+				? `/api/cards/image?path=${encodeURIComponent(cardPath)}`
+				: null);
 	useEffect(() => { setCoverBroken(false); }, [coverUrl]);
 
 	const operation = <T,>(args: Record<string, unknown>) =>
@@ -198,9 +214,19 @@ export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void
 
 	useEffect(() => {
 		let cancelled = false;
+		setCardInfo(null);
+		setStatus(null);
+		setOutline(null);
+		setRawCard(null);
+		setDrafts({});
+		setBuild(null);
+		setError("");
+		setNotice("");
+		setCustomCoverUrl(null);
 		(async () => {
 			try {
-				const info = await apiGet<CardResponse>("/api/card");
+				const infoUrl = targetCardPath ? `/api/card?path=${encodeURIComponent(targetCardPath)}` : "/api/card";
+				const info = await apiGet<CardResponse>(infoUrl, { bypassCache: true });
 				if (!cancelled) setCardInfo(info);
 				let curStatus = await apiGet<CardProjectStatus>(
 					`/api/card/authoring?card=${encodeURIComponent(info.path)}`,
@@ -240,7 +266,7 @@ export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void
 		return () => {
 			cancelled = true;
 		};
-	}, []);
+	}, [targetCardPath]);
 
 	// 查找某个字段路径对应的 resource
 	const findResource = (pathKey: string): CardResource | undefined => {
@@ -1596,7 +1622,7 @@ export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void
 							</button>
 						)}
 						<a
-							href={`/api/card/export?format=png&lore=active`}
+							href={`/api/card/export?format=png&lore=active${cardPath ? `&card=${encodeURIComponent(cardPath)}` : ""}`}
 							download
 							className="cs-btn-ghost"
 							style={{ textDecoration: "none" }}
@@ -1604,7 +1630,7 @@ export function CardStudio({ onClose, onBack, onApplied }: { onClose: () => void
 							{t("导出带封面 PNG")}
 						</a>
 						<a
-							href={`/api/card/export?format=json&lore=active`}
+							href={`/api/card/export?format=json&lore=active${cardPath ? `&card=${encodeURIComponent(cardPath)}` : ""}`}
 							download
 							className="cs-btn-ghost"
 							style={{ textDecoration: "none" }}

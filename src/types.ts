@@ -140,6 +140,9 @@ export interface RelayPolicyConfig {
 	customIncludeHeaders?: Record<string, string>;
 }
 
+/** 资产列表排序方式（角色卡、世界书、用户角色、助手、预设共用） */
+export type AssetSortMode = "recent-used" | "recent-modified" | "name";
+
 export interface RpConfig {
 	/** 角色卡路径（.png 或 .json），相对项目根 */
 	card: string;
@@ -162,6 +165,8 @@ export interface RpConfig {
 	language: string;
 	/** 界面语言（外壳文案；一个实例一种，服务端送到界面的话也按它出）。缺省按浏览器语言显示、不落盘 */
 	uiLanguage?: "zh" | "en";
+	/** 列表排序方式：recent-used=最近使用（默认）、recent-modified=最近修改、name=按名称 */
+	assetSort?: AssetSortMode;
 	/** 关键词扫描回溯的消息条数 */
 	scanDepth: number;
 	/** 每轮关键词自动注入的条目上限 */

@@ -99,8 +99,16 @@ export function LoreDetailCenter({
 		if (!entry.enabled) return;
 		const nextConstant = !entry.constant;
 		run(async () => {
-			await apiPut("/api/lorebook/entry", { fingerprint: entry.fingerprint, constant: nextConstant });
-			setEntry((prev) => ({ ...prev, constant: nextConstant }));
+			const res = await apiPut<{ fingerprint?: string }>("/api/lorebook/entry", {
+				fingerprint: entry.fingerprint,
+				path: scopePath,
+				constant: nextConstant,
+			});
+			setEntry((prev) => ({
+				...prev,
+				fingerprint: res.fingerprint ?? prev.fingerprint,
+				constant: nextConstant,
+			}));
 			setDraftConstant(nextConstant);
 			bumpWatchPanels();
 		}, nextConstant ? t("已改为蓝灯（常驻）") : t("已改为绿灯（关键词触发）"));
@@ -125,6 +133,7 @@ export function LoreDetailCenter({
 		const secondaryKeys = parseKeyLine(draftSec);
 		const patchBody: LoreEntryPatchBody = {
 			fingerprint: entry.fingerprint,
+			path: scopePath,
 			comment: draftComment.trim(),
 			order: Number.isFinite(orderNum) ? orderNum : entry.order,
 			constant: draftConstant,
@@ -135,10 +144,11 @@ export function LoreDetailCenter({
 		};
 
 		run(async () => {
-			await apiPut("/api/lorebook/entry", patchBody);
+			const res = await apiPut<{ fingerprint?: string }>("/api/lorebook/entry", patchBody);
 			setFullContent(draftContent);
 			setEntry((prev) => ({
 				...prev,
+				fingerprint: res.fingerprint ?? prev.fingerprint,
 				comment: draftComment.trim(),
 				order: patchBody.order ?? prev.order,
 				constant: draftConstant,

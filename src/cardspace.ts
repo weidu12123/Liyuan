@@ -28,6 +28,7 @@ import { buildZipBuffer, extractZipFile } from "./ziplite.ts";
 import {
 	ALL_CHATS_DIRS,
 	CARD_CONFIG_FILE,
+	CARD_OVERLAY_FILE,
 	CARDS_ROOT,
 	CHAT_BTW_SESSIONS_DIR,
 	CHAT_DOCS_MEMORY_DIR,
@@ -99,7 +100,7 @@ export interface ChatInfo {
 
 // ---------- 卡文件夹 ----------
 
-/** 卡文件夹里的卡本体：排除 `卡.json` 这类固定成员，取字典序第一个 .png/.json */
+/** 卡文件夹里的卡本体：排除 `卡.json` 与 `补充设定集.json`，优先匹配与目录同名的 .png/.json，避免用户上传其他文件劫持卡本体 */
 export function cardFileIn(dirAbs: string): string | null {
 	let names: string[];
 	try {
@@ -107,8 +108,9 @@ export function cardFileIn(dirAbs: string): string | null {
 	} catch {
 		return null;
 	}
+	const folderStem = basename(dirAbs).toLowerCase();
 	const hit = names
-		.filter((n) => n !== CARD_CONFIG_FILE && CARD_EXTS.some((e) => n.toLowerCase().endsWith(e)))
+		.filter((n) => n !== CARD_CONFIG_FILE && n !== CARD_OVERLAY_FILE && CARD_EXTS.some((e) => n.toLowerCase().endsWith(e)))
 		.filter((n) => {
 			try {
 				return statSync(join(dirAbs, n)).isFile();
@@ -116,7 +118,12 @@ export function cardFileIn(dirAbs: string): string | null {
 				return false;
 			}
 		})
-		.sort();
+		.sort((a, b) => {
+			const aMatch = a.replace(/\.(png|json)$/i, "").toLowerCase() === folderStem ? 0 : 1;
+			const bMatch = b.replace(/\.(png|json)$/i, "").toLowerCase() === folderStem ? 0 : 1;
+			if (aMatch !== bMatch) return aMatch - bMatch;
+			return a.localeCompare(b);
+		});
 	return hit.length > 0 ? join(dirAbs, hit[0]) : null;
 }
 
@@ -223,13 +230,19 @@ export function writeChatMeta(cardDir: string, chatId: string, meta: ChatMeta): 
 	writeFileSync(join(dirAbs, CHAT_META_FILE), `${JSON.stringify(meta, null, "\t")}\n`, "utf8");
 }
 
-/** 改子项目显示名：只动 name，createdAt 原样保留；子项目不存在时报错 */
+/** 改子项目显示名：只动 name，createdAt 原样保留；兼容仅有目录尚无 对话.json 的老项目 */
 export function renameChat(cardDir: string, chatId: string, name: string): void {
+	const existingDir = resolveExistingChatDir(cardDir, chatId);
+	if (!existingDir) throw new Error(t("子项目不存在：{id}", { id: chatId }));
 	const old = readChatMeta(cardDir, chatId);
-	if (!old) throw new Error(t("子项目不存在：{id}", { id: chatId }));
 	const clean = name.replace(/[\r\n]+/g, " ").trim();
 	if (!clean) throw new Error(t("名字不能为空"));
-	writeChatMeta(cardDir, chatId, { ...old, name: clean });
+	const inferredMode: "agent" | undefined = basename(dirname(existingDir)) === CHATS_AGENT_DIR ? "agent" : undefined;
+	const base: ChatMeta = old ?? {
+		createdAt: new Date().toISOString(),
+		...(inferredMode ? { mode: inferredMode } : {}),
+	};
+	writeChatMeta(cardDir, chatId, { ...base, name: clean });
 }
 
 /** 删除整个子项目（`对话/<id>/` 整棵，含全部会话与世界状态）；不存在时报错 */
@@ -660,7 +673,7 @@ export function mergeCardConfig(global: RpConfig, card: CardConfig): RpConfig {
 		const v = (card as Record<string, unknown>)[k];
 		if (v !== undefined) out[k] = v;
 	}
-	return out as RpConfig;
+	return out as unknown as RpConfig;
 }
 
 // ---------- 项目级 .md 资产（前情提要 / MEMORY.md 索引 / 资产列表） ----------
@@ -692,10 +705,11 @@ export function writeChatSummary(chatDir: string | null | undefined, summary: st
 }
 
 /**
- * 自动对齐 `<子项目>/记忆/MEMORY.md`：若模型通过原生 `write`/`edit` 在 `记忆/` 下新增了 `.md` 文档，
- * 自动将其补录进 `MEMORY.md` 索引，确保无论走 `memory_add` 还是原生文件工具，记忆索引始终完整。
+ * 自动对齐 `<子项目>/记忆/MEMORY.md`：
+ * - 补录 `记忆/` 下新增但未出现在索引中的 `.md` 文档；
+ * - 当 `pruneMissing` 为 true（例如删除或重命名 `记忆/*.md` 后）时，同时清理已不存在文件的失效链接行。
  */
-export function reconcileChatMemoryIndex(chatDir: string | null | undefined): void {
+export function reconcileChatMemoryIndex(chatDir: string | null | undefined, opts?: { pruneMissing?: boolean }): void {
 	if (!chatDir) return;
 	const memDir = chatMemoryDocsDirOf(chatDir);
 	if (!existsSync(memDir)) return;
@@ -703,11 +717,25 @@ export function reconcileChatMemoryIndex(chatDir: string | null | undefined): vo
 		const mdFiles = readdirSync(memDir).filter(
 			(f) => f.toLowerCase().endsWith(".md") && f.toLowerCase() !== CHAT_MEMORY_INDEX_FILE.toLowerCase(),
 		);
-		if (mdFiles.length === 0) return;
+		const existingSet = new Set(mdFiles.map((f) => f.toLowerCase()));
 		const idxPath = chatMemoryIndexPath(chatDir);
 		const existing = existsSync(idxPath) ? readFileSync(idxPath, "utf8") : "";
-		const lines = existing ? existing.split(/\r?\n/) : ["# 项目记忆索引", ""]; // i18n-ignore：记忆索引文件内容
+		if (!existing && mdFiles.length === 0) return;
+		let lines = existing ? existing.split(/\r?\n/) : ["# 项目记忆索引", ""]; // i18n-ignore：记忆索引文件内容
 		let changed = false;
+		if (opts?.pruneMissing && existing) {
+			const nextLines = lines.filter((line) => {
+				const m = /^\s*[-*]\s+\[[^\]]*\]\(([^)]+\.md)\)/i.exec(line);
+				if (!m) return true;
+				const linked = m[1]!.trim();
+				if (linked.includes("/") || linked.includes("\\")) return true;
+				return existingSet.has(linked.toLowerCase());
+			});
+			if (nextLines.length !== lines.length) {
+				lines = nextLines;
+				changed = true;
+			}
+		}
 		for (const fileName of mdFiles) {
 			const linkToken = `(${fileName})`;
 			if (lines.some((l) => l.includes(linkToken))) continue;

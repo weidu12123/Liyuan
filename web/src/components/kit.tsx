@@ -38,6 +38,27 @@ export function useWatchPanelsTick(): number {
 	return tick;
 }
 
+/** 头像缓存版本号：仅在用户上传/移除角色或助手头像时递增，触发左栏列表与侧边栏同步刷新图片 */
+let avatarBustEpoch = 0;
+const avatarBustListeners = new Set<(n: number) => void>();
+
+export function bumpAvatarBust(): void {
+	avatarBustEpoch = Date.now();
+	for (const l of avatarBustListeners) l(avatarBustEpoch);
+}
+
+export function useAvatarBust(): number | undefined {
+	const [bust, setBust] = useState<number>(avatarBustEpoch);
+	useEffect(() => {
+		const onBump = (n: number) => setBust(n);
+		avatarBustListeners.add(onBump);
+		return () => {
+			avatarBustListeners.delete(onBump);
+		};
+	}, []);
+	return bust || undefined;
+}
+
 export interface PanelData<T> {
 	data: T | null;
 	error: string | null;

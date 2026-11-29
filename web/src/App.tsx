@@ -15,6 +15,7 @@ import {
 	apiGetCacheClearForPanel,
 	apiGetCacheClearForToolNames,
 	apiPost,
+	formatFsDiskPath,
 	personaAvatarUrl,
 	prefetchPanelApis,
 	uploadFile,
@@ -506,7 +507,7 @@ export default function App() {
 			setStudioFromList(false);
 		}
 		if (next !== "connect") setConnectEditorTarget(null);
-		if (next !== "preset" && next !== "presets") setPresetEditorTarget(null);
+		if (next !== leftPanel) setPresetEditorTarget(null);
 		if (next !== "persona") {
 			setPersonaEditorTarget(null);
 			setPersonaDirectMode(false);
@@ -535,7 +536,7 @@ export default function App() {
 			}
 		}
 		setLeftPanel(next);
-	}, [restoreSidebarFromStudio]);
+	}, [leftPanel, restoreSidebarFromStudio]);
 	/** 开右栏：收起中间展开面板，避免四栏挤压；悬浮形态面板改道 FloatWindow */
 	const openRight = useCallback((next: PanelId | AgentPanelId | null) => {
 		if (isFloatPanel(next)) {
@@ -766,11 +767,12 @@ export default function App() {
 	);
 	const refreshPersonaStore = useCallback(() => {
 		apiGetCacheClear("/api/personas");
+		const bust = Date.now();
 		void apiGet<PersonasResponse>("/api/personas")
 			.then((pr) => {
 				setPersonaStore(pr);
 				const active = pr.personas.find((p) => p.id === pr.activeId);
-				setUserAvatarUrl(active?.avatar ? personaAvatarUrl(active.id) : null);
+				setUserAvatarUrl(active?.avatar ? personaAvatarUrl(active.id, bust) : null);
 			})
 			.catch(() => {});
 	}, []);
@@ -806,10 +808,8 @@ export default function App() {
 		setStoreOpen(true);
 	}, []);
 
-	// 面板刷新（横切基建）：agentTick 每轮 agent 结束递增（watchAgent 面板自动重拉）；
-	// manualTick 手动刷新按侧递增（key 重挂载=显式重置，含表单草稿）
+	// 面板刷新（横切基建）：agentTick 每轮 agent 结束递增（watchAgent 面板自动重拉）
 	const [agentTick, setAgentTick] = useState(0);
-	const [manualTick, setManualTick] = useState({ left: 0, right: 0 });
 	/**
 	 * 面板保活：ST 式「打开过就缓存」。关闭侧栏只隐藏 DOM，不卸载，
 	 * 再开时不重复「读取中…」；每侧最多保留 5 个最近打开的面板。
@@ -2581,6 +2581,7 @@ export default function App() {
 							onClose={() => openLeft(null)}
 							onCreated={(path) => setCardEditorTarget({ kind: "history", path })}
 							onOpenStudio={(path) => openStudio(path, { fromList: true })}
+							onSwitchCard={handleSwitchCard}
 							onEnterChat={() => {
 								if (mobileRef.current) openLeft(null);
 								dismissWelcome();
@@ -2693,13 +2694,9 @@ export default function App() {
 	};
 
 	const handleQuoteFsRef = useCallback(
-		(scope: FsScope, relPath: string, kind: "file" | "directory") => {
+		(scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => {
 			if (scope.kind === "uploads" && kind === "file") {
-				const mapped = relPath.startsWith("uploads/")
-					? `.liyuan-uploads/${relPath.slice("uploads/".length)}`
-					: relPath.startsWith("media/")
-						? `.liyuan-media/${relPath.slice("media/".length)}`
-						: `.liyuan-uploads/${relPath}`;
+				const mapped = formatFsDiskPath(scope, relPath, undefined, diskPath);
 				const name = relPath.split("/").pop() || relPath;
 				setPending((prev) =>
 					prev.some((x) => x.file === mapped) ? prev : [...prev, { ...toAttachmentView(mapped), size: "" }],
@@ -2707,7 +2704,8 @@ export default function App() {
 				pushToast("info", t("已附到待发送：{name}", { name }));
 				return;
 			}
-			const suffix = kind === "directory" ? `${relPath}/` : relPath;
+			const resolved = formatFsDiskPath(scope, relPath, undefined, diskPath);
+			const suffix = kind === "directory" && !resolved.endsWith("/") ? `${resolved}/` : resolved;
 			const token = `@${suffix} `;
 			setInput((prev) => (prev && !prev.endsWith(" ") && !prev.endsWith("\n") ? `${prev} ${token}` : `${prev}${token}`));
 			pushToast("info", t("已引用路径到输入框：{path}", { path: suffix }));
@@ -2762,7 +2760,7 @@ export default function App() {
 								}
 								if (r.names?.[0]) {
 									if (welcome) dismissWelcome();
-									toggleRight(agentId(r.names[0]));
+									openRight(agentId(r.names[0]));
 								}
 							} catch (err) {
 								pushToast("error", t("导入失败：{err}", { err: err instanceof Error ? err.message : String(err) }));
@@ -2986,6 +2984,10 @@ export default function App() {
 					onOpenLoreOverview={openLoreOverview}
 					onOpenLoreBook={openLoreBook}
 					onSelectFs={(sel) => {
+						if (!sel) {
+							setFsSelection(null);
+							return;
+						}
 						if (
 							sel.scope.kind === "uploads" &&
 							sel.relPath === "" &&
@@ -3010,19 +3012,6 @@ export default function App() {
 					onSwitchCard={async (cardPath) => {
 						await handleSwitchCard(cardPath);
 						setLeftPanel(null);
-					}}
-					onOpenPanel={(panel) => {
-						if (panel === "roles-card") {
-							openCardOverview();
-						} else if (panel === "roles-persona") {
-							openPersonaOverview();
-						} else if (panel === "roles-btw") {
-							openBtwOverview();
-						} else if (panel === "lorebook") {
-							openLoreOverview();
-						} else {
-							openLeft(panel);
-						}
 					}}
 					onRefreshSessions={() => {
 						ws.send({ type: "sessions" });
@@ -3108,7 +3097,8 @@ export default function App() {
 		const refreshable = !agent;
 		const doRefresh = () => {
 			if (id && !id.startsWith("agent:")) apiGetCacheClearForPanel(id);
-			setManualTick((t) => ({ ...t, left: t.left + 1 }));
+			bumpWatchPanels();
+			setChatAssetTick((n) => n + 1);
 		};
 
 		return (
@@ -3162,7 +3152,6 @@ export default function App() {
 						const ag = isAgent ? agentPanels.find((p) => agentId(p.name) === pid) : undefined;
 						if (isAgent && !ag) return null;
 						const visible = open && pid === id;
-						const bodyKey = visible && id ? `${pid}-${manualTick.left}` : pid;
 						return (
 							<div
 								key={pid}
@@ -3186,7 +3175,7 @@ export default function App() {
 										}}
 									/>
 								) : (
-									<Fragment key={bodyKey}>{renderPanel(pid as PanelId)}</Fragment>
+									<Fragment>{renderPanel(pid as PanelId)}</Fragment>
 								)}
 							</div>
 						);
@@ -3221,6 +3210,7 @@ export default function App() {
 	const handleOpenSession = useCallback(
 		async (path: string, cardPath?: string) => {
 			setLeftPanel(null);
+			setProjectViewerSelection(null);
 			setFsSelection(null);
 			setCenterChatAsset(null);
 			if (mobileRef.current) setSidebarOpen(false);
@@ -3250,6 +3240,7 @@ export default function App() {
 	const handleNewSessionInChat = useCallback(
 		async (chatId: string, cardPath?: string) => {
 			setLeftPanel(null);
+			setProjectViewerSelection(null);
 			setFsSelection(null);
 			if (mobileRef.current) setSidebarOpen(false);
 			if (cardPath) {
@@ -3257,7 +3248,6 @@ export default function App() {
 					const curCards = await apiGet<{ current: string }>("/api/cards");
 					if (curCards.current !== cardPath) {
 						await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
-						bumpWatchPanels();
 					}
 				} catch (err) {
 					pushToast("error", err instanceof Error ? err.message : String(err));
@@ -3265,6 +3255,7 @@ export default function App() {
 				}
 			}
 			ws.send({ type: "chat_new_session", chatId });
+			bumpWatchPanels();
 			dismissWelcome();
 		},
 		[ws, dismissWelcome, pushToast],
@@ -3508,6 +3499,7 @@ export default function App() {
 				<NewProjectBox
 					initial={nextProjectName(chats ?? [])}
 					defaultMode={namingProject.mode}
+					cardPath={namingProject.cardPath}
 					busy={busy}
 					onDone={(name, mode, greeting) => {
 						const targetCard = namingProject.cardPath;
@@ -3519,7 +3511,6 @@ export default function App() {
 									const curCards = await apiGet<{ current: string }>("/api/cards");
 									if (curCards.current !== targetCard) {
 										await apiPost("/api/card/switch", { card: targetCard, switchSession: false });
-										bumpWatchPanels();
 									}
 								} catch (err) {
 									pushToast("error", err instanceof Error ? err.message : String(err));
@@ -3527,9 +3518,11 @@ export default function App() {
 								}
 							}
 							setLeftPanel(null);
+							setProjectViewerSelection(null);
 							setFsSelection(null);
 							ws.send({ type: "new", name, ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
 							setChatAssetTick((n) => n + 1);
+							bumpWatchPanels();
 							dismissWelcome();
 						})();
 					}}

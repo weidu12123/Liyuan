@@ -24,7 +24,7 @@ import { readUserRules } from "../user-rules.ts";
 import { describeChange, listStoryFiles, STORY_CHECKPOINT_TYPE, StoryHistory, storyDirectory, type ChangeSet } from "./story-history.ts";
 import { agentHistory, buildDiscussionSummaryPrompt, discussionTokens, DISCUSSION_SUMMARY_TYPE, livePromptTokens, MANUAL_MIN_DISCUSSION_TOKENS, planDiscussionCompaction, promptTokensOfMessages } from "./discussion.ts";
 import { readFileSync } from "node:fs";
-import { createSandboxGate, filterSandboxToolContent, sandboxGrantsFromBranch, sandboxScope, SANDBOX_GRANT_TYPE } from "../sandbox.ts";
+import { createSandboxGate, filterSandboxToolContent, NATIVE_TOOL_ACCESS, sandboxGrantsFromBranch, sandboxScope, SANDBOX_GRANT_TYPE } from "../sandbox.ts";
 import { fileChangeOf } from "../activity-format.ts";
 import type { CardDeps } from "../tools/card.ts";
 import {
@@ -1208,7 +1208,8 @@ export class StageEngine {
 				...mediaTools, ...mcpTools,
 				...authoringTools(config.language, cardDeps),
 			] : [];
-			rpNames = rpTools.map((t) => t.name);
+			const rpReadNative = nativeNames.filter((n) => n === "read" || n === "ls");
+			rpNames = [...new Set([...rpTools.map((t) => t.name), ...rpReadNative])];
 			agentNames = [...new Set([...agentTools.map((t) => t.name), ...nativeNames])];
 			tools = [...new Map([...agentTools, ...rpTools].map((t) => [t.name, t])).values()];
 			agentPrompt = agentSystemPrompt({ cwd, cardPath: config.card, chatDir, storyDir: storyDir!, userRules, chatMemoryIndex, cardAgents: materials.cardAgents, macro: { charName: card.name, userName: config.userName } });
@@ -1763,7 +1764,12 @@ export class StageEngine {
 						? (getUiLocale() === "en" ? "This tool is not available in the current session mode." : "此工具在当前会话模式不可用。")
 						: agentTurn
 							? undefined
-							: workspaceToolBlock(ws, name, tools.find((t) => t.name === name)?.mode);
+							: workspaceToolBlock(
+									ws,
+									name,
+									tools.find((t) => t.name === name)?.mode ??
+										(NATIVE_TOOL_ACCESS[name as keyof typeof NATIVE_TOOL_ACCESS] === "read" ? "read" : undefined),
+								);
 				if (!blockReason && nativeNames.includes(name)) {
 					if (
 						(name === "ls" || name === "find" || name === "grep") &&

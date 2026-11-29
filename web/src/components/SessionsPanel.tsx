@@ -21,6 +21,7 @@ import {
 	apiPost,
 	apiPostFile,
 	apiPut,
+	fsCardChats,
 	type CardResponse,
 	type SessionSearchHit,
 } from "../api.ts";
@@ -439,15 +440,18 @@ function RenameBox({ initial, onDone }: { initial: string; onDone: (name: string
 export function NewProjectBox({
 	initial,
 	defaultMode = "roleplay",
+	cardPath,
 	busy,
 	onDone,
 }: {
 	initial: string;
 	defaultMode?: "roleplay" | "agent";
+	cardPath?: string;
 	busy: boolean;
 	onDone: (name: string | null, mode?: "agent", greeting?: number) => void;
 }) {
 	const [value, setValue] = useState(initial);
+	const editedRef = useRef(false);
 	const [mode, setMode] = useState<"roleplay" | "agent">(defaultMode);
 	const [greetings, setGreetings] = useState<CardResponse["greetings"] | null>(null);
 	const [greeting, setGreeting] = useState(-1);
@@ -456,10 +460,39 @@ export function NewProjectBox({
 		ref.current?.select();
 		ref.current?.focus();
 	}, []);
+	// 指向特定角色卡（含非当前卡）时，按该卡自己的项目列表计算默认名，避免套用当前旧卡序号
+	useEffect(() => {
+		if (!cardPath) return;
+		const clean = cardPath.replace(/\\/g, "/").replace(/^\.\//, "");
+		if (!clean.startsWith("cards/")) return;
+		const folder = clean.slice("cards/".length).split("/")[0];
+		if (!folder) return;
+		let live = true;
+		void fsCardChats(folder)
+			.then((r) => {
+				if (!live || editedRef.current) return;
+				const all = [...r.rpChats, ...r.agentChats].map((c) => ({
+					id: c.id,
+					name: c.name,
+					createdAt: c.createdAt,
+					sessionCount: c.sessionCount,
+					modified: c.modified,
+				}));
+				setValue(nextProjectName(all));
+				requestAnimationFrame(() => ref.current?.select());
+			})
+			.catch(() => {
+				/* 沿用传入初始名 */
+			});
+		return () => {
+			live = false;
+		};
+	}, [cardPath]);
 	useEffect(() => {
 		if (mode !== "agent" || greetings) return;
 		let live = true;
-		void apiGet<CardResponse>("/api/card")
+		const url = cardPath ? `/api/card?path=${encodeURIComponent(cardPath)}` : "/api/card";
+		void apiGet<CardResponse>(url)
 			.then((r) => {
 				if (live) setGreetings((r.greetings ?? []).filter((g) => (g.text ?? "").trim()));
 			})
@@ -469,7 +502,7 @@ export function NewProjectBox({
 		return () => {
 			live = false;
 		};
-	}, [mode, greetings]);
+	}, [mode, greetings, cardPath]);
 	const done = (name: string | null) =>
 		onDone(name, mode === "agent" ? "agent" : undefined, mode === "agent" && greeting >= 0 ? greeting : undefined);
 	return (
@@ -485,7 +518,10 @@ export function NewProjectBox({
 					ref={ref}
 					className="panel-search spv2-modal-input"
 					value={value}
-					onChange={(e) => setValue(e.target.value)}
+					onChange={(e) => {
+						editedRef.current = true;
+						setValue(e.target.value);
+					}}
 					onKeyDown={(e) => {
 						if (e.key === "Enter") done(value.trim() || null);
 						if (e.key === "Escape") onDone(null);

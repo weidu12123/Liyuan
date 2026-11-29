@@ -165,7 +165,7 @@ import { DISCUSSION_SUMMARY_TYPE } from "../src/stage/discussion.ts";
 import { chatDirOf, chatSessionsDirOf, insidePath, sameCardPath } from "../src/paths.ts";
 import { readSessionCardInfo } from "../src/session-scan.ts";
 import { getUiLocale, t } from "../src/i18n/index.ts";
-import { cardFileIn, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isInternalChatWorkspacePath, listChatMarkdownAssets, loadCardConfig, mergeCardConfig, migrateLegacyCardChats, resolveCardSpace } from "../src/cardspace.ts";
+import { cardFileIn, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isInternalChatWorkspacePath, listChatMarkdownAssets, listCardSpaces, loadCardConfig, mergeCardConfig, migrateLegacyCardChats, resolveCardSpace } from "../src/cardspace.ts";
 import { chatSessionsOf, chatsOfCard, ensureStorySessionDir, newChatSessionDir, storySessionTarget } from "../src/story-guide.ts";
 import { alreadyMigrated, applyCardMigration, migrateLegacyCardMemoryToChatAssets, planCardMigration, planOrphanSessions, promoteStagedCard } from "../src/migrate-cards.ts";
 import {
@@ -2012,6 +2012,10 @@ const restHost: RestHost = {
 		void syncPresetNow();
 		// 清卡缓存：换卡后列表必须按新 cardPath 重读 rp-card
 		cardCache.clear();
+		if (opts?.switchSession === false) {
+			broadcast(await listSessions());
+			return "switched";
+		}
 		const frame = await listSessions();
 		const list = (frame as { type: "sessions"; list: Array<{ path: string; current: boolean; card?: string }> }).list;
 		// 只在本卡会话里挑「最近非当前」；没有则新建（不把其它卡的 current 误当目标）
@@ -2148,6 +2152,41 @@ const restHost: RestHost = {
 		}
 		resyncAll();
 		return { checkpointId: cp?.id };
+	},
+	isCurrentChatAgent: () => agentChatDir() !== null,
+	currentSessionFile: () => session.sessionFile,
+	syncDiskStateToRuntime() {
+		const state = loadState(stateFileOf());
+		syncStoryStateFromDisk();
+		try {
+			const branch = session.sessionManager.getBranch() as BranchEntryLike[];
+			const latestOnBranch = stateFromBranch(branch);
+			if (JSON.stringify(latestOnBranch) !== JSON.stringify(state)) {
+				session.sessionManager.appendCustomEntry("rp-state", state);
+				session.sessionManager.flush();
+			}
+		} catch {
+			// 树不可写时磁盘已更新
+		}
+		broadcast({ type: "state", state });
+	},
+	reloadPanelsFromDisk() {
+		syncStoryPanelsFromDisk();
+		broadcast({ type: "panels", panels: currentPanels() });
+	},
+	async refreshSessionsBroadcast() {
+		broadcast(await listSessions());
+	},
+	syncStoryDirChange(message: string) {
+		const chatDir = agentChatDir();
+		if (!chatDir) return;
+		const cp = new StoryHistory(chatDir).commit({ author: "user", message });
+		if (cp) {
+			const { files: _files, ...lite } = cp;
+			session.sessionManager.appendCustomEntry(STORY_CHECKPOINT_TYPE, lite);
+			session.sessionManager.flush();
+		}
+		resyncAll();
 	},
 	// ---- 世界线视图 / 软删除 / 线名 ----
 	worldlineView() {
@@ -4623,13 +4662,28 @@ const readSessionPreview = (path: string, mtimeMs: number): string => {
 	return text;
 };
 
-/** 校验路径确属本项目会话清单（所有会话文件操作的门），返回清单项 */
+/** 校验路径确属本项目（或卡库内其他合法卡）会话清单（所有会话文件操作的门），返回清单项 */
 const assertListedSession = async (path: string) => {
-	const chatEntries = chatSessionsOf(cwd, cardPath);
-	const all = chatEntries
-		? (await Promise.all([...new Set(chatEntries.map((e) => dirname(e.path)))].map((p) => SessionManager.listAll(p)))).flat()
+	const dirSet = new Set<string>();
+	const curEntries = chatSessionsOf(cwd, cardPath);
+	if (curEntries) {
+		for (const e of curEntries) dirSet.add(dirname(e.path));
+	}
+	for (const space of listCardSpaces(cwd)) {
+		const entries = chatSessionsOf(cwd, `cards/${space.folder}`);
+		if (entries) {
+			for (const e of entries) dirSet.add(dirname(e.path));
+		}
+	}
+	const all = dirSet.size > 0
+		? (await Promise.all([...dirSet].map((p) => SessionManager.listAll(p)))).flat()
 		: await SessionManager.list(cwd);
-	const found = all.find((s) => isSameSessionPath(s.path, path));
+	let found = all.find((s) => isSameSessionPath(s.path, path));
+	if (!found && dirSet.size > 0) {
+		// 兼容不在 cards/ 中的旧布局会话
+		const legacy = await SessionManager.list(cwd);
+		found = legacy.find((s) => isSameSessionPath(s.path, path));
+	}
 	if (!found) throw new Error(t("不是本项目的会话文件"));
 	return found;
 };

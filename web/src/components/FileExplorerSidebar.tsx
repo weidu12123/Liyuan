@@ -17,6 +17,7 @@ import {
 	apiPost,
 	apiPut,
 	formatFsBytes,
+	formatFsDiskPath,
 	fsCardChats,
 	fsDelete,
 	fsMkdir,
@@ -67,7 +68,7 @@ import {
 	IconUpload,
 	IconUploads,
 } from "./icons.tsx";
-import { bumpWatchPanels, useWatchPanelsTick } from "./kit.tsx";
+import { bumpWatchPanels, useAvatarBust, useWatchPanelsTick } from "./kit.tsx";
 import { sortAssetItems, useAssetSort, type AssetSortMode } from "../assetSort.ts";
 import { t } from "../i18n/index.ts";
 
@@ -185,8 +186,8 @@ export interface FileExplorerSidebarProps {
 	loreOverviewOpen?: boolean;
 	viewingLorePath?: string | null;
 	busy: boolean;
-	onSelectFs: (sel: FsSelection) => void;
-	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onSelectFs: (sel: FsSelection | null) => void;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	onOpenSession: (sessionPath: string, cardPath?: string) => Promise<void> | void;
 	onNewProject: (mode: "rp" | "agent", cardPath?: string) => Promise<void> | void;
 	onNewSessionInChat: (chatId: string, cardPath?: string) => Promise<void> | void;
@@ -201,7 +202,6 @@ export interface FileExplorerSidebarProps {
 	onOpenBtwDetail: (target: BtwEditTarget) => void;
 	onOpenLoreOverview: (opts?: { create?: boolean }) => void;
 	onOpenLoreBook: (bookPath: string, bookName?: string) => void;
-	onOpenPanel: (panel: "roles-card" | "roles-persona" | "roles-btw" | "lorebook" | "uploads") => void;
 	onRefreshSessions: () => void;
 	onFsChanged: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
@@ -240,7 +240,6 @@ export function FileExplorerSidebar({
 	onOpenBtwDetail,
 	onOpenLoreOverview,
 	onOpenLoreBook,
-	onOpenPanel,
 	onRefreshSessions,
 	onFsChanged,
 	toast,
@@ -273,7 +272,9 @@ export function FileExplorerSidebar({
 	const [assetSort, setAssetSort] = useAssetSort();
 	const [cardChatsMap, setCardChatsMap] = useState<Record<string, { rpChats: ExplorerChatEntry[]; agentChats: ExplorerChatEntry[] }>>({});
 	const [fsTrees, setFsTrees] = useState<Record<string, FsTreeNode[]>>({});
+	const [fsRootRels, setFsRootRels] = useState<Record<string, string>>({});
 	const panelTick = useWatchPanelsTick();
+	const avatarBust = useAvatarBust();
 
 	// 树节点展开状态（统一用字符串 key）
 	const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -360,6 +361,9 @@ export function FileExplorerSidebar({
 			apiGetCacheClear("/api/fs/tree");
 			const r = await fsTree(scope);
 			setFsTrees((prev) => ({ ...prev, [key]: r.tree }));
+			if (r.rootRelPath !== undefined) {
+				setFsRootRels((prev) => ({ ...prev, [key]: r.rootRelPath ?? "" }));
+			}
 		} catch {
 			/* ignore */
 		}
@@ -385,19 +389,39 @@ export function FileExplorerSidebar({
 		if (rootsOpen.uploads) void loadScopeTree({ kind: "uploads" });
 	}, [rootsOpen.uploads, loadScopeTree, fsRevision, panelTick]);
 
-	const isCurrentCardExpanded = !!currentCardFolder && !!expanded[`card:${currentCardFolder}`];
-	const isCurrentProjectExpanded =
-		!!currentCardFolder && !!currentChatId && !!expanded[`card:${currentCardFolder}:proj:${currentChatId}`];
+	// 同步所有已手动展开的卡与项目（含非当前卡与非当前项目），避免修改后非当前树停留在旧状态
+	const expandedCardFolders = useMemo(
+		() =>
+			Object.entries(expanded)
+				.filter(([k, v]) => v && k.startsWith("card:") && !k.includes(":proj:") && !k.includes(":mode:") && !k.includes(":sess:"))
+				.map(([k]) => k.slice("card:".length))
+				.filter(Boolean),
+		[expanded],
+	);
+	const expandedProjectPairs = useMemo(
+		() =>
+			Object.entries(expanded)
+				.filter(([k, v]) => v && k.startsWith("card:") && k.includes(":proj:") && !k.includes(":sess:"))
+				.map(([k]) => {
+					const rest = k.slice("card:".length);
+					const idx = rest.indexOf(":proj:");
+					return idx > 0 ? { folder: rest.slice(0, idx), chatId: rest.slice(idx + ":proj:".length) } : null;
+				})
+				.filter((x): x is { folder: string; chatId: string } => Boolean(x && x.folder && x.chatId)),
+		[expanded],
+	);
+	const expandedSig = useMemo(
+		() => `${expandedCardFolders.join("|")}::${expandedProjectPairs.map((p) => `${p.folder}/${p.chatId}`).join("|")}`,
+		[expandedCardFolders, expandedProjectPairs],
+	);
 
-	// 仅在用户已手动展开当前卡/当前项目时跟随同步其子树，避免页面打开或切卡时自动撑开目录树
 	useEffect(() => {
-		if (!currentCardFolder) return;
-		if (isCurrentCardExpanded) {
-			void loadCardChats(currentCardFolder);
-			void loadScopeTree({ kind: "card", card: currentCardFolder });
+		for (const folder of expandedCardFolders) {
+			void loadCardChats(folder);
+			void loadScopeTree({ kind: "card", card: folder });
 		}
-		if (currentChatId && isCurrentProjectExpanded) {
-			void loadScopeTree({ kind: "chat", card: currentCardFolder, chatId: currentChatId });
+		for (const { folder, chatId } of expandedProjectPairs) {
+			void loadScopeTree({ kind: "chat", card: folder, chatId });
 		}
 	}, [
 		currentCardFolder,
@@ -407,8 +431,7 @@ export function FileExplorerSidebar({
 		chats?.length,
 		fsRevision,
 		panelTick,
-		isCurrentCardExpanded,
-		isCurrentProjectExpanded,
+		expandedSig,
 		loadCardChats,
 		loadScopeTree,
 	]);
@@ -471,12 +494,12 @@ export function FileExplorerSidebar({
 
 	const refreshAll = async () => {
 		await loadCards();
-		if (currentCardFolder && isCurrentCardExpanded) {
-			await loadCardChats(currentCardFolder);
-			await loadScopeTree({ kind: "card", card: currentCardFolder });
-			if (currentChatId && isCurrentProjectExpanded) {
-				await loadScopeTree({ kind: "chat", card: currentCardFolder, chatId: currentChatId });
-			}
+		for (const folder of expandedCardFolders) {
+			await loadCardChats(folder);
+			await loadScopeTree({ kind: "card", card: folder });
+		}
+		for (const { folder, chatId } of expandedProjectPairs) {
+			await loadScopeTree({ kind: "chat", card: folder, chatId });
 		}
 		if (rootsOpen.uploads) await loadScopeTree({ kind: "uploads" });
 		if (rootsOpen.lorebook) await loadLorebooks();
@@ -488,6 +511,9 @@ export function FileExplorerSidebar({
 
 	const openCreateIn = (scope: FsScope, scopeLabel: string, parentDir: string, kind: "file" | "dir", anchorKey: string) => {
 		setExpanded((prev) => ({ ...prev, [anchorKey]: true }));
+		// 若从折叠态触发新建，主动拉一次该作用域树（以及卡项目表），避免按 Esc 取消后留下空壳
+		if (!fsTrees[scopeKeyOf(scope)]) void loadScopeTree(scope);
+		if (scope.kind === "card" && !cardChatsMap[scope.card]) void loadCardChats(scope.card);
 		setCreating({ scope, scopeLabel, parentDir, kind, anchorKey });
 		setCreateName("");
 		setContextMenu(null);
@@ -533,7 +559,7 @@ export function FileExplorerSidebar({
 				onFsChanged();
 				onSelectFs({ scope: creating.scope, scopeLabel: creating.scopeLabel, relPath: rel, kind: "directory" });
 			} else {
-				await fsWriteFile(creating.scope, rel, "");
+				await fsWriteFile(creating.scope, rel, "", { createOnly: true });
 				await loadScopeTree(creating.scope);
 				onFsChanged();
 				onSelectFs({ scope: creating.scope, scopeLabel: creating.scopeLabel, relPath: rel, kind: "file" });
@@ -560,19 +586,28 @@ export function FileExplorerSidebar({
 				await fsRename(cur.scope, cur.relPath, nextRel);
 				await loadScopeTree(cur.scope);
 				onFsChanged();
-				if (fsSelection && scopeKeyOf(fsSelection.scope) === scopeKeyOf(cur.scope) && fsSelection.relPath === cur.relPath) {
-					onSelectFs({ scope: cur.scope, scopeLabel: cur.scopeLabel, relPath: nextRel, kind: cur.nodeKind });
+				if (fsSelection && scopeKeyOf(fsSelection.scope) === scopeKeyOf(cur.scope)) {
+					if (fsSelection.relPath === cur.relPath) {
+						onSelectFs({ scope: cur.scope, scopeLabel: cur.scopeLabel, relPath: nextRel, kind: cur.nodeKind });
+					} else if (cur.nodeKind === "directory" && fsSelection.relPath.startsWith(`${cur.relPath}/`)) {
+						onSelectFs({
+							...fsSelection,
+							relPath: `${nextRel}${fsSelection.relPath.slice(cur.relPath.length)}`,
+						});
+					}
 				}
 				toast("info", t("已重命名为 {name}", { name: trimmed }));
 			} else if (cur.kind === "project") {
 				await apiPost("/api/chats/rename", { chatId: cur.chatId, name: trimmed, card: cur.cardFolder });
 				await loadCardChats(cur.cardFolder);
 				onRefreshSessions();
+				bumpWatchPanels();
 				toast("info", t("已重命名"));
 			} else if (cur.kind === "session") {
 				await apiPost("/api/sessions/rename", { path: cur.sessionPath, name: trimmed });
 				await loadCardChats(cur.cardFolder);
 				onRefreshSessions();
+				bumpWatchPanels();
 				toast("info", t("已重命名"));
 			}
 		} catch (err) {
@@ -583,10 +618,23 @@ export function FileExplorerSidebar({
 		}
 	};
 
-	const handleDeleteFs = async (scope: FsScope, relPath: string) => {
+	const handleDeleteFs = async (scope: FsScope, relPath: string, kind: "file" | "directory" = "file") => {
 		setContextMenu(null);
+		const name = relPath.split("/").pop() || relPath;
+		const msg =
+			kind === "directory"
+				? t("确定删除文件夹「{name}」及其下全部内容吗？", { name })
+				: t("确定删除文件「{name}」吗？", { name });
+		if (!window.confirm(msg)) return;
 		try {
 			await fsDelete(scope, relPath);
+			if (
+				fsSelection &&
+				scopeKeyOf(fsSelection.scope) === scopeKeyOf(scope) &&
+				(fsSelection.relPath === relPath || fsSelection.relPath.startsWith(`${relPath}/`))
+			) {
+				onSelectFs(null);
+			}
 			await loadScopeTree(scope);
 			onFsChanged();
 			toast("info", t("已删除"));
@@ -595,25 +643,38 @@ export function FileExplorerSidebar({
 		}
 	};
 
-	const handleDeleteProject = async (cardFolder: string, chatId: string) => {
+	const handleDeleteProject = async (cardFolder: string, chatId: string, projectName?: string) => {
 		setContextMenu(null);
+		const label = projectName || chatId;
+		if (!window.confirm(t("确定删除项目「{name}」及其下全部会话与资产吗？", { name: label }))) return;
 		try {
 			await apiDelete(`/api/chats?chatId=${encodeURIComponent(chatId)}&card=${encodeURIComponent(cardFolder)}`);
+			if (
+				fsSelection &&
+				fsSelection.scope.kind === "chat" &&
+				fsSelection.scope.card === cardFolder &&
+				fsSelection.scope.chatId === chatId
+			) {
+				onSelectFs(null);
+			}
 			await loadCardChats(cardFolder);
 			onRefreshSessions();
 			onFsChanged();
+			bumpWatchPanels();
 			toast("info", t("已删除项目"));
 		} catch (err) {
 			toast("error", err instanceof Error ? err.message : String(err));
 		}
 	};
 
-	const handleDeleteSession = async (cardFolder: string, sessionPath: string) => {
+	const handleDeleteSession = async (cardFolder: string, sessionPath: string, title?: string) => {
 		setContextMenu(null);
+		if (!window.confirm(t("确定删除对话「{name}」吗？", { name: title || sessionPath.split(/[\\/]/).pop() || "" }))) return;
 		try {
 			await apiDelete(`/api/sessions?path=${encodeURIComponent(sessionPath)}`);
 			await loadCardChats(cardFolder);
 			onRefreshSessions();
+			bumpWatchPanels();
 			toast("info", t("已删除对话"));
 		} catch (err) {
 			toast("error", err instanceof Error ? err.message : String(err));
@@ -630,10 +691,14 @@ export function FileExplorerSidebar({
 		}
 	};
 
-	const handleCopyPath = async (relPath: string) => {
+	const diskPathOf = (scope: FsScope, node: FsTreeNode) =>
+		formatFsDiskPath(scope, node.relPath, fsRootRels[scopeKeyOf(scope)], node.diskPath);
+
+	const handleCopyPath = async (scope: FsScope, node: FsTreeNode) => {
 		setContextMenu(null);
-		const ok = await copyTextSafe(relPath);
-		toast("info", ok ? t("已复制路径：{path}", { path: relPath }) : t("复制失败"));
+		const pathStr = diskPathOf(scope, node);
+		const ok = await copyTextSafe(pathStr);
+		toast(ok ? "info" : "error", ok ? t("已复制路径：{path}", { path: pathStr }) : t("复制失败"));
 	};
 
 	// 渲染任意真实文件系统子树（项目内文件、卡级文件、资料库统一走此递归函数）
@@ -702,7 +767,7 @@ export function FileExplorerSidebar({
 								if (e.key === "Enter") {
 									toggleKey(nodeKey);
 									onSelectFs({ scope, scopeLabel, relPath: node.relPath, kind: "directory" });
-								} else if (e.key === "F2" && !(scope.kind === "uploads" && depth === 0)) {
+								} else if (e.key === "F2" && !node.protected && !(scope.kind === "uploads" && depth === 0)) {
 									e.preventDefault();
 									renameSubmittingRef.current = false;
 									setRenaming({ kind: "fs", scope, scopeLabel, relPath: node.relPath, nodeKind: "directory", value: node.name });
@@ -805,7 +870,7 @@ export function FileExplorerSidebar({
 						if (isRenaming) return;
 						if (e.key === "Enter") {
 							onSelectFs({ scope, scopeLabel, relPath: node.relPath, kind: "file" });
-						} else if (e.key === "F2") {
+						} else if (e.key === "F2" && !node.protected && !node.hotInject) {
 							e.preventDefault();
 							renameSubmittingRef.current = false;
 							setRenaming({ kind: "fs", scope, scopeLabel, relPath: node.relPath, nodeKind: "file", value: node.name });
@@ -846,19 +911,19 @@ export function FileExplorerSidebar({
 								title={t("引用到对话")}
 								onClick={(e) => {
 									e.stopPropagation();
-									onQuoteRef(scope, node.relPath, "file");
+									onQuoteRef(scope, node.relPath, "file", diskPathOf(scope, node));
 								}}
 							>
 								<IconQuoteRef size={11} />
 							</button>
-							{!node.hotInject && (
+							{!node.hotInject && !node.protected && (
 								<button
 									type="button"
 									className="fe-mini-btn danger"
 									title={t("删除")}
 									onClick={(e) => {
 										e.stopPropagation();
-										void handleDeleteFs(scope, node.relPath);
+										void handleDeleteFs(scope, node.relPath, "file");
 									}}
 								>
 									<IconTrash size={11} />
@@ -1242,6 +1307,12 @@ export function FileExplorerSidebar({
 													className="fe-row fe-sess-group-row"
 													style={{ paddingLeft: baseIndent + 24 }}
 													onClick={() => toggleKey(sessGroupKey)}
+													onKeyDown={(e) => {
+														if (e.key === "Enter" || e.key === " ") {
+															e.preventDefault();
+															toggleKey(sessGroupKey);
+														}
+													}}
 													role="button"
 													tabIndex={0}
 												>
@@ -1304,6 +1375,17 @@ export function FileExplorerSidebar({
 																		}}
 																		role="button"
 																		tabIndex={0}
+																		onKeyDown={(e) => {
+																			if (isRenamingSess) return;
+																			if (e.key === "Enter" || e.key === " ") {
+																				e.preventDefault();
+																				void onOpenSession(s.path, isCurrentCard ? undefined : card.path);
+																			} else if (e.key === "F2") {
+																				e.preventDefault();
+																				renameSubmittingRef.current = false;
+																				setRenaming({ kind: "session", cardFolder: folder, sessionPath: s.path, value: s.name || "" });
+																			}
+																		}}
 																		title={`${titleText}${s.modified ? `\n${timeAgoShort(s.modified)}` : ""}`}
 																	>
 																		<span className={`fe-sess-dot ${isCurSess ? "on" : ""}`} />
@@ -1342,8 +1424,14 @@ export function FileExplorerSidebar({
 													</div>
 												)}
 
-												{/* 项目级第二行起：真实磁盘文件树 */}
-												{renderFsNodes(chatScope, scopeLabel, chatTree, 0, baseIndent + 24)}
+												{/* 项目级第二行起：真实磁盘文件树（过滤顶部已由结构化「会话」组呈现的 会话/ 目录，避免重复显示） */}
+												{renderFsNodes(
+													chatScope,
+													scopeLabel,
+													chatTree.filter((n) => !(n.kind === "directory" && n.name === "会话")), // i18n-ignore：磁盘固定目录名
+													0,
+													baseIndent + 24,
+												)}
 											</div>
 										)}
 									</div>
@@ -1489,7 +1577,7 @@ export function FileExplorerSidebar({
 												title={active ? p.persona || p.name : t("点击切换用户角色：{name}", { name: p.name })}
 											>
 												{p.avatar ? (
-													<img className="fe-card-thumb" src={personaAvatarUrl(p.id)} alt="" loading="lazy" />
+													<img className="fe-card-thumb" src={personaAvatarUrl(p.id, avatarBust)} alt="" loading="lazy" />
 												) : (
 													<span className="fe-card-seal">{(p.name || "？").slice(0, 1)}</span>
 												)}
@@ -1535,7 +1623,7 @@ export function FileExplorerSidebar({
 						</span>
 						<IconBot size={14} className="fe-root-ico" />
 						<span className="fe-root-title">{t("助手")}</span>
-						{btwConfig && <span className="fe-count">{btwTemplates.length}</span>}
+						{btwConfig && <span className="fe-count">{sortedBtwEntries.length}</span>}
 						<span className="fe-root-acts">
 							<button
 								type="button"
@@ -2119,13 +2207,13 @@ export function FileExplorerSidebar({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									onQuoteRef(contextMenu.scope, contextMenu.node.relPath, "directory");
+									onQuoteRef(contextMenu.scope, contextMenu.node.relPath, "directory", diskPathOf(contextMenu.scope, contextMenu.node));
 									setContextMenu(null);
 								}}
 							>
 								<IconQuoteRef size={13} /> <span>{t("引用到对话")}</span>
 							</button>
-							{!(contextMenu.scope.kind === "uploads" && !contextMenu.node.relPath.includes("/")) && (
+							{!contextMenu.node.protected && !(contextMenu.scope.kind === "uploads" && !contextMenu.node.relPath.includes("/")) && (
 								<button
 									type="button"
 									className="fe-ctx-item"
@@ -2148,7 +2236,7 @@ export function FileExplorerSidebar({
 							<button
 								type="button"
 								className="fe-ctx-item"
-								onClick={() => void handleCopyPath(contextMenu.node.relPath)}
+								onClick={() => void handleCopyPath(contextMenu.scope, contextMenu.node)}
 							>
 								<IconDoc size={13} /> <span>{t("复制相对路径")}</span>
 							</button>
@@ -2159,13 +2247,13 @@ export function FileExplorerSidebar({
 							>
 								<IconFolderOpen size={13} /> <span>{t("在资源管理器中打开")}</span>
 							</button>
-							{!(contextMenu.scope.kind === "uploads" && !contextMenu.node.relPath.includes("/")) && (
+							{!contextMenu.node.protected && !(contextMenu.scope.kind === "uploads" && !contextMenu.node.relPath.includes("/")) && (
 								<>
 									<div className="fe-ctx-sep" />
 									<button
 										type="button"
 										className="fe-ctx-item danger"
-										onClick={() => void handleDeleteFs(contextMenu.scope, contextMenu.node.relPath)}
+										onClick={() => void handleDeleteFs(contextMenu.scope, contextMenu.node.relPath, "directory")}
 									>
 										<IconTrash size={13} /> <span>{t("删除文件夹")}</span>
 									</button>
@@ -2195,35 +2283,37 @@ export function FileExplorerSidebar({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									onQuoteRef(contextMenu.scope, contextMenu.node.relPath, "file");
+									onQuoteRef(contextMenu.scope, contextMenu.node.relPath, "file", diskPathOf(contextMenu.scope, contextMenu.node));
 									setContextMenu(null);
 								}}
 							>
 								<IconQuoteRef size={13} /> <span>{t("引用到对话")}</span>
 							</button>
 							<div className="fe-ctx-sep" />
+							{!contextMenu.node.protected && !contextMenu.node.hotInject && (
+								<button
+									type="button"
+									className="fe-ctx-item"
+									onClick={() => {
+										renameSubmittingRef.current = false;
+										setRenaming({
+											kind: "fs",
+											scope: contextMenu.scope,
+											scopeLabel: contextMenu.scopeLabel,
+											relPath: contextMenu.node.relPath,
+											nodeKind: "file",
+											value: contextMenu.node.name,
+										});
+										setContextMenu(null);
+									}}
+								>
+									<IconPencil size={13} /> <span>{t("重命名")}</span> <span className="fe-ctx-kbd">F2</span>
+								</button>
+							)}
 							<button
 								type="button"
 								className="fe-ctx-item"
-								onClick={() => {
-									renameSubmittingRef.current = false;
-									setRenaming({
-										kind: "fs",
-										scope: contextMenu.scope,
-										scopeLabel: contextMenu.scopeLabel,
-										relPath: contextMenu.node.relPath,
-										nodeKind: "file",
-										value: contextMenu.node.name,
-									});
-									setContextMenu(null);
-								}}
-							>
-								<IconPencil size={13} /> <span>{t("重命名")}</span> <span className="fe-ctx-kbd">F2</span>
-							</button>
-							<button
-								type="button"
-								className="fe-ctx-item"
-								onClick={() => void handleCopyPath(contextMenu.node.relPath)}
+								onClick={() => void handleCopyPath(contextMenu.scope, contextMenu.node)}
 							>
 								<IconDoc size={13} /> <span>{t("复制相对路径")}</span>
 							</button>
@@ -2234,13 +2324,13 @@ export function FileExplorerSidebar({
 							>
 								<IconFolderOpen size={13} /> <span>{t("在资源管理器中定位")}</span>
 							</button>
-							{!contextMenu.node.hotInject && (
+							{!contextMenu.node.hotInject && !contextMenu.node.protected && (
 								<>
 									<div className="fe-ctx-sep" />
 									<button
 										type="button"
 										className="fe-ctx-item danger"
-										onClick={() => void handleDeleteFs(contextMenu.scope, contextMenu.node.relPath)}
+										onClick={() => void handleDeleteFs(contextMenu.scope, contextMenu.node.relPath, "file")}
 									>
 										<IconTrash size={13} /> <span>{t("删除")}</span>
 									</button>
@@ -2335,7 +2425,7 @@ export function FileExplorerSidebar({
 							<button
 								type="button"
 								className="fe-ctx-item danger"
-								onClick={() => void handleDeleteProject(contextMenu.folder, contextMenu.chat.id)}
+								onClick={() => void handleDeleteProject(contextMenu.folder, contextMenu.chat.id, contextMenu.chat.name)}
 							>
 								<IconTrash size={13} /> <span>{t("删除项目")}</span>
 							</button>
@@ -2461,7 +2551,13 @@ export function FileExplorerSidebar({
 									<button
 										type="button"
 										className="fe-ctx-item danger"
-										onClick={() => void handleDeleteSession(contextMenu.folder, contextMenu.session.path)}
+										onClick={() =>
+											void handleDeleteSession(
+												contextMenu.folder,
+												contextMenu.session.path,
+												contextMenu.session.name || contextMenu.session.firstMessage,
+											)
+										}
 									>
 										<IconTrash size={13} /> <span>{t("删除对话")}</span>
 									</button>

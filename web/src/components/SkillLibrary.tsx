@@ -3,10 +3,10 @@
  * 保存后下一拍装载即生效；支持新建、导入/导出 .md、展开预览正文与对模型显隐开关。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { apiDelete, apiGet, apiPost, downloadText } from "../api.ts";
 import { IconDownload, IconPencil, IconPlus, IconTrash, IconUploads } from "./icons.tsx";
-import { ConfirmButton, Toggle } from "./kit.tsx";
+import { ConfirmButton, PanelRefreshContext, Toggle, useWatchPanelsTick } from "./kit.tsx";
 import { t } from "../i18n/index.ts";
 
 type Scope = "global" | "card";
@@ -45,10 +45,12 @@ export function SkillLibrary({ toast }: { toast: (level: "info" | "warning" | "e
 	const [busy, setBusy] = useState(false);
 	const [defaultScope, setDefaultScope] = useState<Scope>("global");
 	const fileRef = useRef<HTMLInputElement>(null);
+	const agentTick = useContext(PanelRefreshContext);
+	const panelTick = useWatchPanelsTick();
 
 	const reload = useCallback(async () => {
 		try {
-			const r = await apiGet<{ skills: StageSkill[]; defaultScope: Scope }>("/api/stage-skills");
+			const r = await apiGet<{ skills: StageSkill[]; defaultScope: Scope }>("/api/stage-skills", { bypassCache: true });
 			setSkills(r.skills);
 			setDefaultScope(r.defaultScope);
 			setError(null);
@@ -59,7 +61,7 @@ export function SkillLibrary({ toast }: { toast: (level: "info" | "warning" | "e
 
 	useEffect(() => {
 		void reload();
-	}, [reload]);
+	}, [reload, agentTick, panelTick]);
 
 	const save = async () => {
 		if (!edit) return;
@@ -195,7 +197,12 @@ export function SkillLibrary({ toast }: { toast: (level: "info" | "warning" | "e
 					onChange={(e) => setEdit({ ...edit, body: e.target.value })}
 				/>
 				<div className="panel-row list-toolbar skill-edit-acts">
-					<button className="drawer-btn save-btn" disabled={busy || !edit.name.trim() || !edit.body.trim()} onClick={() => void save()}>
+					<button
+						className="drawer-btn save-btn"
+						disabled={busy || !edit.name.trim() || !edit.description.trim() || !edit.body.trim()}
+						title={!edit.description.trim() ? t("请先填写简要说明（模型靠它决定何时读取该技能）") : undefined}
+						onClick={() => void save()}
+					>
 						{t("保存")}
 					</button>
 					<button className="drawer-btn" disabled={busy} onClick={() => setEdit(null)}>

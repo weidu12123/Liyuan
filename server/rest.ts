@@ -19,7 +19,9 @@ import {
 	normalizeAssetSort,
 	recordAssetUsage,
 	removeAssetUsage,
+	renameAssetUsage,
 } from "../src/usage-order.ts";
+import { resolveBtwPersonaTemplates } from "../src/stage/btw.ts";
 
 import {
 	deleteChannelFromProfiles,
@@ -209,6 +211,7 @@ import {
 	listCardChatsByMode,
 	mimeTypeOfFile,
 	mkdirFsDir,
+	modelRelPathOfFsTarget,
 	openPathInOs,
 	readFsFile,
 	renameFsPath,
@@ -354,6 +357,18 @@ export interface RestHost {
 	storyDiff(checkpointId: string): { files: FileDiff[] };
 	/** 用户直接改稿：写文件（text 为 null＝删除）并立即落检查点（来源 user） */
 	editStoryFile(input: { name: string; text: string | null }): Promise<{ checkpointId?: string }>;
+	/** 当前活跃子项目是否为写作（agent）模式 */
+	isCurrentChatAgent?(): boolean;
+	/** 当前活跃会话文件绝对路径（防文件浏览器误删） */
+	currentSessionFile?(): string | undefined;
+	/** 直接编辑 世界状态.json 后把磁盘内容对齐进会话树并广播 */
+	syncDiskStateToRuntime?(): void;
+	/** 直接编辑 面板.json 后把磁盘内容对齐进内存并广播 */
+	reloadPanelsFromDisk?(): void;
+	/** 广播刷新会话与子项目列表 */
+	refreshSessionsBroadcast?(): Promise<void>;
+	/** 写作模式 正文/ 发生删除/重命名/上传时同步快照仓与前端 */
+	syncStoryDirChange?(message: string): void;
 	/** 软删除存档节点 */
 	deleteWorldlineSave(saveId: string): void;
 	/** 重命名世界线（自动名可改） */
@@ -765,7 +780,7 @@ function collectCardLoreForExport(cwd: string, cardAbs: string, config: RpConfig
 	const data = (raw.data && typeof raw.data === "object" ? raw.data : raw) as Record<string, unknown>;
 	const book = data.character_book as { entries?: unknown } | undefined;
 	const embedded = loreEntriesForExport(book?.entries);
-	const space = resolveCardSpace(cwd, cardAbs);
+	const space = resolveCardSpace(cwd, relative(cwd, cardAbs));
 	const cardLore = space ? loadCardConfig(space.dir).lorebooks : undefined;
 	if (!Array.isArray(cardLore) || cardLore.length === 0) return embedded;
 	const paths = cardLore.map((p) => resolvePath(cwd, p));
@@ -810,10 +825,15 @@ interface CardLibItem {
 
 function listCardLibrary(cwd: string, config: RpConfig): CardLibItem[] {
 	const out: CardLibItem[] = [];
-	const spaceFiles = new Set(listCardSpaces(cwd).map((s) => basename(s.cardFile)));
+	const spaces = listCardSpaces(cwd);
+	const spaceFiles = new Set(spaces.map((s) => basename(s.cardFile)));
+	const spaceMainByDir = new Map(spaces.map((s) => [resolve(s.dir), basename(s.cardFile)]));
 	for (const spec of cardDirSpecs(cwd, config)) {
 		if (!existsSync(spec.abs)) continue;
-		for (const f of readdirSync(spec.abs)) {
+		// cards/<folder>/ 每个工作空间只认主卡本体文件，避免用户上传的其他 .png/.json 被误列为重复角色卡
+		const fixedMain = spaceMainByDir.get(resolve(spec.abs));
+		const candidates = fixedMain ? [fixedMain] : readdirSync(spec.abs);
+		for (const f of candidates) {
 			if (!/\.(png|json)$/i.test(f)) continue;
 			// 暂存区与卡空间同文件名：空间是正本，暂存是种子/残留，不并列两张
 			if (spec.relBase === "assets/cards" && spaceFiles.has(f)) continue;
@@ -2911,24 +2931,30 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 						body.transport === "http" || body.transport === "sse" || body.transport === "stdio"
 							? body.transport
 							: prev.transport,
-					command: body.command !== undefined ? String(body.command).trim() : prev.command,
-					args: body.args !== undefined
-						? Array.isArray(body.args)
-							? body.args.filter((x): x is string => typeof x === "string")
-							: prev.args
-						: prev.args,
-					env: body.env !== undefined
-						? body.env && typeof body.env === "object"
-							? (body.env as Record<string, string>)
-							: undefined
-						: prev.env,
-					cwd: body.cwd !== undefined ? String(body.cwd).trim() || undefined : prev.cwd,
-					url: body.url !== undefined ? String(body.url).trim() || undefined : prev.url,
-					headers: body.headers !== undefined
-						? body.headers && typeof body.headers === "object"
-							? (body.headers as Record<string, string>)
-							: undefined
-						: prev.headers,
+					command: body.command !== undefined ? String(body.command ?? "").trim() : prev.command,
+					args: body.args === null
+						? undefined
+						: body.args !== undefined
+							? Array.isArray(body.args)
+								? body.args.filter((x): x is string => typeof x === "string")
+								: prev.args
+							: prev.args,
+					env: body.env === null
+						? undefined
+						: body.env !== undefined
+							? body.env && typeof body.env === "object" && Object.keys(body.env).length > 0
+								? (body.env as Record<string, string>)
+								: undefined
+							: prev.env,
+					cwd: body.cwd === null ? undefined : body.cwd !== undefined ? String(body.cwd).trim() || undefined : prev.cwd,
+					url: body.url === null ? undefined : body.url !== undefined ? String(body.url).trim() || undefined : prev.url,
+					headers: body.headers === null
+						? undefined
+						: body.headers !== undefined
+							? body.headers && typeof body.headers === "object" && Object.keys(body.headers).length > 0
+								? (body.headers as Record<string, string>)
+								: undefined
+							: prev.headers,
 				};
 				const v = validateServerConfig(server);
 				if (v) throw new Error(v);
@@ -3112,6 +3138,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 			}
 			// 删除整个子项目（含全部对话、正文、快照与卡级记忆遗忘；支持平滑删除当前项目或非当前卡项目）
 			case "DELETE /api/chats": {
+				if (refuseWhileStreaming()) return true;
 				const chatId = (query.get("chatId") ?? "").trim();
 				if (!chatId) throw new Error(t("缺少 chatId"));
 				if (!chatIdOk(chatId)) throw new Error(t("chatId 不合法"));
@@ -3228,7 +3255,8 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					}
 				}
 				const tree = scanFsScopeTree(host.cwd, scope);
-				sendJson(res, 200, { ok: true, scope, tree });
+				const rootRelPath = scope.kind === "uploads" ? "" : modelRelPathOfFsTarget(host.cwd, scope, "");
+				sendJson(res, 200, { ok: true, scope, rootRelPath, tree });
 				return true;
 			}
 			case "GET /api/fs/file": {
@@ -3255,12 +3283,14 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					chatId?: string;
 					path?: string;
 					content?: string;
+					createOnly?: boolean;
 				};
 				const scopeKind = (body.scope ?? "chat").trim();
 				const cardParam = (body.card ?? "").trim();
 				const chatIdParam = (body.chatId ?? host.currentChatId() ?? "").trim();
 				const relPath = (body.path ?? "").trim().replace(/\\/g, "/");
 				const content = typeof body.content === "string" ? body.content : "";
+				const createOnly = body.createOnly === true;
 				let scope: FsScope;
 				if (scopeKind === "uploads") {
 					scope = { kind: "uploads" };
@@ -3271,22 +3301,48 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				}
 				const storyPrefix = "正文/"; // i18n-ignore：磁盘固定目录名
 				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
-				const isCurrentChatStory =
-					scope.kind === "chat" &&
-					activeSpace?.folder === scope.card &&
-					host.currentChatId() === scope.chatId &&
+				const isActiveCard = scope.kind !== "uploads" && activeSpace?.folder === scope.card;
+				const isActiveChat = scope.kind === "chat" && isActiveCard && host.currentChatId() === scope.chatId;
+				const isCurrentAgentStoryMd =
+					isActiveChat &&
+					host.isCurrentChatAgent?.() === true &&
 					relPath.startsWith(storyPrefix) &&
-					!relPath.slice(storyPrefix.length).includes("/");
-				if (isCurrentChatStory) {
+					!relPath.slice(storyPrefix.length).includes("/") &&
+					/\.md$/i.test(relPath.slice(storyPrefix.length));
+
+				if (isCurrentAgentStoryMd && !createOnly) {
 					const storyName = relPath.slice(storyPrefix.length);
 					await host.editStoryFile({ name: storyName, text: content });
 					sendJson(res, 200, { ok: true, relPath, sizeBytes: Buffer.byteLength(content, "utf8") });
 					return true;
 				}
-				const written = writeFsFile(host.cwd, scope, relPath, content);
+				// 校验托管 JSON 格式合法性，避免写坏状态或面板文件
 				if (
-					(scope.kind === "card" && (written.relPath === "AGENTS.md" || written.relPath === "APPEND_SYSTEM.md")) ||
-					(scope.kind === "chat" && written.relPath === "APPEND_SYSTEM.md")
+					isActiveChat &&
+					(relPath === "世界状态.json" || relPath === "面板.json" || relPath === "对话.json") // i18n-ignore：磁盘固定文件名
+				) {
+					JSON.parse(content);
+				}
+				if (isActiveCard && scope.kind === "card" && (relPath === "AGENTS.md" || relPath === "APPEND_SYSTEM.md")) {
+					await syncBackFromCardPrompts(host.cwd, relPath === "AGENTS.md" ? "agents" : "card", content);
+				}
+				const written = writeFsFile(host.cwd, scope, relPath, content, { createOnly });
+				if (isCurrentAgentStoryMd && createOnly) {
+					host.syncStoryDirChange?.(t("新建 {name}", { name: relPath.slice(storyPrefix.length) }));
+				} else if (isActiveChat && written.relPath === "世界状态.json") { // i18n-ignore：磁盘固定文件名
+					host.syncDiskStateToRuntime?.();
+				} else if (isActiveChat && written.relPath === "面板.json") { // i18n-ignore：磁盘固定文件名
+					host.reloadPanelsFromDisk?.();
+				} else if (isActiveChat && written.relPath === "对话.json") { // i18n-ignore：磁盘固定文件名
+					await host.refreshSessionsBroadcast?.();
+				} else if (
+					(isActiveCard &&
+						scope.kind === "card" &&
+						(written.relPath === "AGENTS.md" ||
+							written.relPath === "APPEND_SYSTEM.md" ||
+							written.relPath === "卡.json" || // i18n-ignore：磁盘固定文件名
+							written.relPath === "补充设定集.json")) || // i18n-ignore：磁盘固定文件名
+					(isActiveChat && (written.relPath === "APPEND_SYSTEM.md" || written.relPath === "前情提要.md")) // i18n-ignore：磁盘固定文件名
 				) {
 					await host.softRefreshConfig();
 				}
@@ -3334,7 +3390,19 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					if (!curSpace) throw new Error(t("角色卡不存在"));
 					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
 				}
-				const r = renameFsPath(host.cwd, scope, body.fromPath ?? "", body.toPath ?? "");
+				const r = renameFsPath(host.cwd, scope, body.fromPath ?? "", body.toPath ?? "", {
+					activeSessionFile: host.currentSessionFile?.(),
+				});
+				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				if (
+					scope.kind === "chat" &&
+					activeSpace?.folder === scope.card &&
+					host.currentChatId() === scope.chatId &&
+					host.isCurrentChatAgent?.() === true &&
+					(r.fromPath.startsWith("正文/") || r.toPath.startsWith("正文/")) // i18n-ignore：磁盘固定目录名
+				) {
+					host.syncStoryDirChange?.(t("重命名 {from} → {to}", { from: basename(r.fromPath), to: basename(r.toPath) }));
+				}
 				sendJson(res, 200, { ok: true, ...r });
 				return true;
 			}
@@ -3355,6 +3423,17 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				}
 				const buf = await readBodyRaw(req, MAX_UPLOAD);
 				const r = uploadFsBuffer(host.cwd, scope, targetDir, rawName, buf);
+				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				if (
+					scope.kind === "chat" &&
+					activeSpace?.folder === scope.card &&
+					host.currentChatId() === scope.chatId &&
+					host.isCurrentChatAgent?.() === true &&
+					r.relPath.startsWith("正文/") && // i18n-ignore：磁盘固定目录名
+					/\.md$/i.test(r.relPath)
+				) {
+					host.syncStoryDirChange?.(t("导入 {name}", { name: basename(r.relPath) }));
+				}
 				sendJson(res, 200, { ok: true, ...r });
 				return true;
 			}
@@ -3371,7 +3450,19 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					if (!curSpace) throw new Error(t("角色卡不存在"));
 					scope = scopeKind === "card" ? { kind: "card", card: curSpace.folder } : { kind: "chat", card: curSpace.folder, chatId: chatIdParam };
 				}
-				const r = deleteFsEntry(host.cwd, scope, relPath);
+				const r = deleteFsEntry(host.cwd, scope, relPath, {
+					activeSessionFile: host.currentSessionFile?.(),
+				});
+				const activeSpace = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				if (
+					scope.kind === "chat" &&
+					activeSpace?.folder === scope.card &&
+					host.currentChatId() === scope.chatId &&
+					host.isCurrentChatAgent?.() === true &&
+					r.relPath.startsWith("正文/") // i18n-ignore：磁盘固定目录名
+				) {
+					host.syncStoryDirChange?.(t("删除 {name}", { name: basename(r.relPath) }));
+				}
 				sendJson(res, 200, { ok: true, ...r });
 				return true;
 			}
@@ -3393,13 +3484,43 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					sendJson(res, 404, { error: t("文件不存在") });
 					return true;
 				}
-				const rawData = readFileSync(resolved.targetAbs);
+				const st = statSync(resolved.targetAbs);
+				const total = st.size;
+				const mime = mimeTypeOfFile(resolved.targetAbs);
+				const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+				if (rangeHeader && total > 0) {
+					const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+					if (m) {
+						let start = m[1] ? Number.parseInt(m[1], 10) : Math.max(0, total - Number.parseInt(m[2] || "0", 10));
+						let end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+						if (!m[1] && m[2]) {
+							const suffix = Number.parseInt(m[2], 10);
+							start = Math.max(0, total - suffix);
+							end = total - 1;
+						}
+						if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+							res.writeHead(416, { "content-range": `bytes */${total}` });
+							res.end();
+							return true;
+						}
+						res.writeHead(206, {
+							"content-type": mime,
+							"accept-ranges": "bytes",
+							"content-range": `bytes ${start}-${end}/${total}`,
+							"content-length": String(end - start + 1),
+							"cache-control": "no-cache",
+						});
+						createReadStream(resolved.targetAbs, { start, end }).pipe(res);
+						return true;
+					}
+				}
 				res.writeHead(200, {
-					"content-type": mimeTypeOfFile(resolved.targetAbs),
+					"content-type": mime,
+					"accept-ranges": "bytes",
+					"content-length": String(total),
 					"cache-control": "no-cache",
-					"content-length": String(rawData.byteLength),
 				});
-				res.end(rawData);
+				createReadStream(resolved.targetAbs).pipe(res);
 				return true;
 			}
 			case "POST /api/fs/open-in-os": {
@@ -3602,6 +3723,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				} catch (err) {
 					console.error(`[liyuan] 导入卡升格失败（留在暂存）：${err instanceof Error ? err.message : String(err)}`); // i18n-ignore：服务端日志
 				}
+				recordAssetUsage(host.cwd, "cards", rel);
 				host.notify("info", t("已导入角色卡「{name}」", { name: card.name }));
 				sendJson(res, 200, {
 					ok: true,
@@ -3652,6 +3774,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					const persona = personaForCard(loadPersonas(host.cwd), fallbackPath);
 					if (persona) projectPersonaToConfig(host.cwd, persona);
 					await host.switchToCard();
+					recordAssetUsage(host.cwd, "cards", fallbackPath);
 					switchedTo = fallbackPath;
 					config = loadConfig(host.cwd);
 				}
@@ -3662,6 +3785,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 
 				// 卡本体（JSON 卡的侧挂封面跟着卡走，留着就是孤儿裸图）
 				deleteAssetOrFile(host.cwd, abs);
+				removeAssetUsage(host.cwd, "cards", p);
 				const sidecar = coverSidecarOf(abs);
 				if (sidecar !== abs && existsSync(sidecar)) deleteAssetOrFile(host.cwd, sidecar);
 				cardMetaCache.delete(abs);
@@ -3814,8 +3938,22 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const store = loadPersonas(host.cwd);
 				if (!findPersona(store, id)) throw new Error(t("身份不存在"));
 				if (store.personas.length <= 1) throw new Error(t("至少保留一个身份"));
-				savePersonas(host.cwd, deletePersona(host.cwd, store, id));
+				const config = loadConfig(host.cwd);
+				const wasActive = personaForCard(store, config.card)?.id === id;
+				let nextStore = deletePersona(host.cwd, store, id);
+				if (!nextStore.current && nextStore.personas.length > 0) {
+					nextStore = { ...nextStore, current: nextStore.personas[0]!.id };
+				}
+				savePersonas(host.cwd, nextStore);
 				removeAssetUsage(host.cwd, "personas", id);
+				if (wasActive) {
+					const fallback = personaForCard(nextStore, config.card) ?? nextStore.personas[0];
+					if (fallback) {
+						recordAssetUsage(host.cwd, "personas", fallback.id);
+						projectPersonaToConfig(host.cwd, fallback);
+						await host.softRefreshConfig();
+					}
+				}
 				sendJson(res, 200, { ok: true });
 				return true;
 			}
@@ -3827,8 +3965,13 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (!p) throw new Error(t("身份不存在"));
 				const config = loadConfig(host.cwd);
 				const byCard = { ...store.byCard };
-				if (body.lockToCard === true) byCard[config.card] = p.id;
-				else if (body.lockToCard === false) delete byCard[config.card];
+				if (body.lockToCard === true) {
+					byCard[config.card] = p.id;
+				} else if (body.lockToCard === false) {
+					delete byCard[config.card];
+				} else if (byCard[config.card] && byCard[config.card] !== p.id) {
+					delete byCard[config.card];
+				}
 				savePersonas(host.cwd, { ...store, current: body.lockToCard ? store.current : p.id, byCard });
 				recordAssetUsage(host.cwd, "personas", p.id);
 				projectPersonaToConfig(host.cwd, p);
@@ -4029,6 +4172,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				clearPresetOverride(host.cwd);
 				writeJsonWithBackup(abs, current);
 				writeJsonWithBackup(configPath(host.cwd), { ...loadConfig(host.cwd), preset: file });
+				recordAssetUsage(host.cwd, "presets", file);
 				await host.softRefreshConfig();
 				sendJson(res, 200, { ok: true, file });
 				return true;
@@ -4050,6 +4194,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (existsSync(nextAbs)) throw new Error(t("同名预设文件已存在：{file}", { file: nextFile }));
 				mkdirSync(join(host.cwd, PRESETS_DIR), { recursive: true });
 				renameSync(abs, nextAbs);
+				renameAssetUsage(host.cwd, "presets", file, nextFile);
 				const prevDecl = declarationPath(host.cwd, presetNameFromFile(file));
 				const nextDecl = declarationPath(host.cwd, presetNameFromFile(nextFile));
 				if (existsSync(prevDecl) && !existsSync(nextDecl)) {
@@ -4074,6 +4219,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const abs = resolvePath(host.cwd, file);
 				if (!existsSync(abs)) throw new Error(t("预设文件不存在"));
 				deleteAssetOrFile(host.cwd, abs); // 刀3：assets/presets/ 下的进回收站
+				removeAssetUsage(host.cwd, "presets", file);
 				const declAbs = declarationPath(host.cwd, presetNameFromFile(file));
 				if (existsSync(declAbs)) {
 					try {
@@ -4104,6 +4250,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				clearPresetOverride(host.cwd);
 				writeJsonWithBackup(abs, body.json);
 				writeJsonWithBackup(configPath(host.cwd), { ...loadConfig(host.cwd), preset: file });
+				recordAssetUsage(host.cwd, "presets", file);
 				await host.softRefreshConfig();
 				const doc = loadPresetDoc(body.json, presetNameFromFile(file));
 				sendJson(res, 200, {
@@ -4362,6 +4509,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const entries = normalizeEntries(body.entries);
 				if (entries.length === 0) throw new Error(t("不是有效的世界书（entries 为空）"));
 				writeFileSync(dest, `${JSON.stringify(body, null, "\t")}\n`, "utf8");
+				recordAssetUsage(host.cwd, "lorebooks", `${LOREBOOKS_DIR}/${safe}`);
 				host.notify("info", t("世界书「{name}」已导入（{n} 条）", { name: rawName, n: entries.length }));
 				sendJson(res, 200, { ok: true, path: `${LOREBOOKS_DIR}/${safe}`, entryCount: entries.length });
 				return true;
@@ -4434,6 +4582,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const abs = join(host.cwd, LOREBOOKS_DIR, base);
 				if (!existsSync(abs)) throw new Error(t("文件不存在"));
 				const trashed = assetVault(host.cwd).trashAsset(abs); // 刀3：不硬删，进回收站
+				removeAssetUsage(host.cwd, "lorebooks", p);
 				const config = loadConfig(host.cwd);
 				const active = mountedLorebookPaths(config);
 				const isTarget = (item: string) => {
@@ -5083,7 +5232,14 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 
 			// ---- 配置（用户角色 / 设置） ----
 			case "GET /api/config": {
-				sendJson(res, 200, { config: loadConfig(host.cwd), btwUsage: loadUsageOrder(host.cwd).btw });
+				const cfg = loadConfig(host.cwd);
+				const tpls = resolveBtwPersonaTemplates(cfg);
+				const curText = (cfg.btwPersona ?? "").trim();
+				const matched = curText ? tpls.find((tpl) => tpl.content.trim() === curText) : tpls[0];
+				const btwUsage = matched?.id
+					? ensureAssetUsage(host.cwd, "btw", matched.id).btw
+					: loadUsageOrder(host.cwd).btw;
+				sendJson(res, 200, { config: cfg, btwUsage });
 				return true;
 			}
 			case "PUT /api/config": {
@@ -5106,9 +5262,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 					recordAssetUsage(host.cwd, "btw", btwTemplateId);
 				} else if (typeof patch.btwPersona === "string" && patch.btwPersona.trim()) {
 					const trimmed = patch.btwPersona.trim();
-					const matched = Array.isArray(next.btwPersonaTemplates)
-						? next.btwPersonaTemplates.find((tpl) => tpl.content.trim() === trimmed)
-						: undefined;
+					const matched = resolveBtwPersonaTemplates(next).find((tpl) => tpl.content.trim() === trimmed);
 					if (matched?.id) recordAssetUsage(host.cwd, "btw", matched.id);
 				}
 				if (!uiOnly) {
@@ -5213,6 +5367,9 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				}
 
 				const { results, nextConfig } = importEmbeddedLoreForCards(host.cwd, targets, config);
+				if (results.length > 0) {
+					recordAssetUsage(host.cwd, "lorebooks", results.map((r) => r.path));
+				}
 
 				if (nextConfig) {
 					writeJsonWithBackup(configPath(host.cwd), nextConfig);
@@ -5419,6 +5576,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (refuseWhileStreaming()) return true;
 				const body = JSON.parse(await readBody(req)) as {
 					fingerprint?: string;
+					path?: string;
 					constant?: boolean;
 					order?: number;
 					keys?: string[];
@@ -5429,6 +5587,7 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				};
 				const fp = (body.fingerprint ?? "").trim();
 				if (!fp) throw new Error(t("缺少 fingerprint"));
+				const scopePath = typeof body.path === "string" && body.path.trim() ? body.path.trim() : undefined;
 				const config = loadConfig(host.cwd);
 
 				const patch: LoreEntryPatch = {};
@@ -5445,8 +5604,8 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				if (typeof body.content === "string") patch.content = body.content;
 				if (Object.keys(patch).length === 0) throw new Error(t("没有可更新的字段"));
 
-				// 寻址（书单全部 + 补充设定）与 disabledLore 指纹迁移都在 patchLoreEntryAnywhere 里
-				const result = patchLoreEntryAnywhere(host.cwd, config, fp, patch);
+				// 传 path 时在指定书文件内限域定位，避免多本书含同内容条目时改错其他书
+				const result = patchLoreEntryAnywhere(host.cwd, config, fp, patch, scopePath);
 				if (!result) throw new Error(t("未找到可写条目（世界书可能已更换，或条目不在挂载书/补充设定中）"));
 
 				// constant / order / content 影响注入，重装会话

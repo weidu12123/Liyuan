@@ -29,6 +29,7 @@ import {
 	CHAT_SESSIONS_DIR,
 	CHAT_STATE_FILE,
 	CHAT_WORLDLINE_FILE,
+	DIRS,
 	SHARED_LIBRARY_DIRS,
 	cardsRoot,
 	insidePath,
@@ -136,6 +137,8 @@ const ROOT_REL_PREFIXES = new Set([
 	"src",
 	".liyuan",
 	".liyuan-skills",
+	DIRS.uploads,
+	DIRS.media,
 	"liyuan.config.json",
 ]);
 
@@ -151,7 +154,8 @@ function sandboxTarget(
 	const normalized = normalizeLikePi(raw);
 	if (isAbsolute(normalized)) return resolve(normalized);
 	if (scope.chatDir) {
-		const cleaned = normalized.replace(/^[.\\/]+/, "");
+		// 仅剥离 `./` 与开头的斜杠，保留 `.liyuan` / `.liyuan-uploads` / `.liyuan-media` 等点目录名
+		const cleaned = normalized.replace(/^(?:\.[\\/]+|[\\/]+)/, "");
 		const firstSeg = cleaned.split(/[\\/]/)[0] ?? "";
 		if (!firstSeg || !ROOT_REL_PREFIXES.has(firstSeg)) {
 			return resolve(scope.chatDir, normalized);

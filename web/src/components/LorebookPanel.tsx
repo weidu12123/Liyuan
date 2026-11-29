@@ -1079,7 +1079,7 @@ export function LorebookDetailPane({
 
 	const patchEntry = (body: LoreEntryPatchBody, doneText?: string) =>
 		run(async () => {
-			await apiPut("/api/lorebook/entry", body);
+			await apiPut("/api/lorebook/entry", { ...body, ...(bookPath ? { path: bookPath } : {}) });
 			syncAll();
 		}, doneText);
 

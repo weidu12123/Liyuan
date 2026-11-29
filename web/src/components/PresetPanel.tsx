@@ -202,7 +202,7 @@ export function PresetPanel({
 }) {
 	const files = usePanelData(() => apiGet<PresetsResponse>("/api/presets"), { cacheKey: "/api/presets", watchAgent: true });
 	const [assetSort] = useAssetSort();
-	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true, watchPanels: true });
+	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true });
 	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
 	const { busy, run } = useAction(toast);
 
@@ -287,6 +287,12 @@ export function PresetPanel({
 					? t("已重新装载——重问一次模型（约 30 秒）后落新条目")
 					: t("已装载并转译——在上方预设库里展开该预设拨开关即自动更新"),
 			);
+			if (editorTarget?.kind === "preset-samplers") {
+				const hit = files.data?.presets.find((f) => f.file === file);
+				onChangeEditorTarget?.(
+					hit ? { kind: "preset-samplers", file: hit.file, presetName: hit.name } : null,
+				);
+			}
 			apiGetCacheClear("/api/presets");
 			apiGetCacheClear("/api/rules");
 			apiGetCacheClear("/api/card-agents");
@@ -1588,7 +1594,7 @@ function PromptSlotEditorSubPane({
 	onClose: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
-	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true, watchPanels: true });
+	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true });
 	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
 	const { busy, run } = useAction(toast);
 

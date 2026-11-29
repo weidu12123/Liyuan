@@ -58,10 +58,11 @@ export function toAttachmentView(file: string): AttachmentView {
 
 /** 附件 HTTP 地址（与 static 托管一致） */
 export function attachmentUrl(a: AttachmentView): string {
+	const encoded = a.name.split("/").map(encodeURIComponent).join("/");
 	if (a.kind === "media" || a.file.startsWith(MEDIA_DIR)) {
-		return `/media/${a.name.split("/").map(encodeURIComponent).join("/")}`;
+		return `/media/${encoded}`;
 	}
-	return `/uploads/${encodeURIComponent(a.name)}`;
+	return `/uploads/${encoded}`;
 }
 
 /** 组装消息尾行 */

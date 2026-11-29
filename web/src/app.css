@@ -1423,7 +1423,7 @@ html[data-theme="dark"] [data-tip]:focus-visible::after {
 .workspace-middle-slot.workspace-middle-slot-wide {
 	flex: 0 0 calc(var(--story-frac, 0.5) * 100%);
 	width: calc(var(--story-frac, 0.5) * 100%);
-	max-width: 52%;
+	max-width: 78%;
 	border-right: none;
 }
 .workspace-middle-slot.workspace-middle-slot-subopen {

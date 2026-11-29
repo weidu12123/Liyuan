@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createChat, listChats, migrateLegacyCardChats, cardDirOfChatDir, chatModeOfSessionDir } from "../src/cardspace.ts";
+import { cardFileIn, createChat, listChats, migrateLegacyCardChats, renameChat, cardDirOfChatDir, chatModeOfSessionDir } from "../src/cardspace.ts";
 import { CHATS_AGENT_DIR, CHATS_DIR, CHATS_RP_DIR, chatDirOf } from "../src/paths.ts";
 import {
 	deleteFsEntry,
@@ -126,6 +126,34 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		assert.throws(() => readFsFile(cwd, chatScope, "../AGENTS.md"));
 		assert.equal(readFsFile(cwd, chatScope, "世界状态.json").content, "{}");
 		assert.throws(() => deleteFsEntry(cwd, uploadsScope, "uploads"));
+
+		// 7. 节点携带真实相对数据根路径 diskPath；createOnly 不覆盖已有文件；核心托管项拒绝删改
+		const storyNode = chatTree.find((n) => n.name === "正文");
+		assert.equal(storyNode?.diskPath, `cards/${folder}/${CHATS_AGENT_DIR}/${agent.id}/正文`);
+		assert.equal(agentsNode?.diskPath, `cards/${folder}/AGENTS.md`);
+		assert.equal(upTree[0]?.diskPath, ".liyuan-uploads");
+		assert.equal(upTree[0]?.children?.find((c) => c.name === "备忘.txt")?.diskPath, ".liyuan-uploads/备忘.txt");
+		assert.throws(() => writeFsFile(cwd, chatScope, "设定/人物/沈青.md", "", { createOnly: true }));
+		assert.equal(readFsFile(cwd, chatScope, "设定/人物/沈青.md").content, "# 阿青\n剑客", "createOnly 失败不得清空原文件");
+		assert.throws(() => deleteFsEntry(cwd, chatScope, "世界状态.json"));
+		assert.throws(() => deleteFsEntry(cwd, chatScope, "会话"));
+		assert.throws(() => deleteFsEntry(cwd, cardScope, `${folder}.json`));
+		assert.throws(() => renameFsPath(cwd, cardScope, "AGENTS.md", "AGENTS2.md"));
+
+		// 8. 删除 记忆/*.md 同步清理 MEMORY.md 死链；手改 MEMORY.md 不会被强制回填
+		deleteFsEntry(cwd, chatScope, "记忆/初见之约.md");
+		assert.ok(!readFileSync(join(agent.dir, "记忆", "MEMORY.md"), "utf8").includes("初见之约.md"));
+		writeFsFile(cwd, chatScope, "记忆/二遇.md", "# 二遇\n重逢");
+		writeFsFile(cwd, chatScope, "记忆/MEMORY.md", "# 自定义索引\n");
+		assert.equal(readFileSync(join(agent.dir, "记忆", "MEMORY.md"), "utf8"), "# 自定义索引\n");
+
+		// 9. 向卡目录放一张排序靠前的 01.png 不得劫持主卡本体识别；无 对话.json 的旧项目支持重命名
+		writeFileSync(join(cardDir, "01.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+		assert.equal(cardFileIn(cardDir), join(cardDir, `${folder}.json`));
+		const bareChatId = "20260902-000001-bare";
+		mkdirSync(join(cardDir, CHATS_RP_DIR, bareChatId, "会话"), { recursive: true });
+		renameChat(cardDir, bareChatId, "补回名字");
+		assert.ok(readFileSync(join(cardDir, CHATS_RP_DIR, bareChatId, "对话.json"), "utf8").includes("补回名字"));
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}

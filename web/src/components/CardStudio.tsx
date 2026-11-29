@@ -428,7 +428,47 @@ export function CardStudio({
 		}
 	};
 
-	const changedCount = status?.resources.filter((r) => r.changed).length ?? 0;
+	// 自动加载未提交草稿及 05/06/07/08 当前选中项正文，避免重开显示旧底稿或切入板块文本框空白
+	useEffect(() => {
+		if (!status || !cardPath) return;
+		const toLoad: CardResource[] = [];
+		for (const r of status.resources) {
+			if (r.changed && !r.removed) toLoad.push(r);
+		}
+		if (outline) {
+			const allItems = outline.sections.flatMap((s) => s.items);
+			const pushByIds = (ids?: string[]) => {
+				if (!ids) return;
+				for (const id of ids) {
+					const r = status.resources.find((x) => x.id === id && !x.removed);
+					if (r) toLoad.push(r);
+				}
+			};
+			if (activeSec === "05") {
+				const items = outline.sections.find((s) => s.id === "mvu")?.items ?? [];
+				for (const it of items) pushByIds(it.resources);
+			} else if (activeSec === "06") {
+				const uiItems = outline.sections.find((s) => s.id === "ui")?.items ?? [];
+				pushByIds(uiItems[selectedUiIdx]?.resources);
+			} else if (activeSec === "07") {
+				const regexItems = allItems.filter((i) => i.path && i.path[i.path.length - 2] === "regex_scripts" && i.section !== "ui");
+				pushByIds(regexItems[selectedRegexIdx]?.resources);
+			} else if (activeSec === "08") {
+				const scriptItems = outline.sections.find((s) => s.id === "scripts")?.items ?? [];
+				for (const it of scriptItems) pushByIds(it.resources);
+			}
+		}
+		const unique = [...new Map(toLoad.map((r) => [r.id, r])).values()];
+		for (const r of unique) {
+			if (drafts[r.id] === undefined) void ensureDraft(r);
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在工程状态/板块/选中项变化时按需拉取缺失草稿
+	}, [status, outline, activeSec, selectedUiIdx, selectedRegexIdx, cardPath]);
+
+	const chSummary = status?.changes;
+	const changedCount =
+		(status?.resources.filter((r) => r.changed && !r.removed).length ?? 0) +
+		(chSummary ? chSummary.added + chSummary.removed + chSummary.meta + (chSummary.cover ? 1 : 0) : 0);
 	const curSectionMeta = SECTIONS.find((s) => s.code === activeSec)!;
 
 	// --------------------------------------------------------------------------

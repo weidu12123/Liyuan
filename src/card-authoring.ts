@@ -130,6 +130,7 @@ function valueAt(raw: Record<string, unknown>, path: string[]): unknown {
 	return value;
 }
 const tryValueAt = (raw: Record<string, unknown>, path: string[]): unknown => { try { return valueAt(raw, path); } catch { return undefined; } };
+const stringAt = (raw: Record<string, unknown>, path: string[]): string => { const v = tryValueAt(raw, path); return typeof v === "string" ? v : ""; };
 
 /** 资源身份＝类型＋原始 JSON 路径；同名同内容的资源各自保留身份 */
 const resourceId = (kind: CardResourceKind, path: string[]) => kind + "-" + cardSourceHash(JSON.stringify(path)).slice(0, 16);
@@ -151,8 +152,10 @@ export function cardResources(raw: Record<string, unknown>): CardResource[] {
 		creator_notes: "作者注", first_mes: "默认开场", creator: "作者", character_version: "版本",
 	};
 	for (const [field, label] of Object.entries(fields)) {
-		const owner = Object.hasOwn(data, field) ? data : raw;
-		add(field === "first_mes" ? "greeting" : "field", label, [...(owner === raw ? [] : prefix), field], owner[field]);
+		const owner = Object.hasOwn(data, field) ? data : Object.hasOwn(raw, field) ? raw : data;
+		const val = owner[field];
+		// 角色卡 JSON 缺省的可选标准文本字段按空串展开，确保写卡平台输入框可正常填写并写回
+		add(field === "first_mes" ? "greeting" : "field", label, [...(owner === raw ? [] : prefix), field], typeof val === "string" ? val : val === undefined ? "" : val);
 	}
 	const greetingsOwner = Object.hasOwn(data, "alternate_greetings") ? data : raw;
 	if (Array.isArray(greetingsOwner.alternate_greetings)) greetingsOwner.alternate_greetings.forEach((g, i) =>
@@ -195,9 +198,9 @@ function draftResources(root: string, view: DraftView, materialize: boolean): Ca
 		const flags = { ...(underAny(r.path, view.removed) ? { removed: true } : {}), ...(underAny(r.path, view.added) ? { addition: true } : {}) };
 		if (!materialize) return { ...r, ...flags };
 		const file = guardedPath(root, r.file);
-		if (!existsSync(file)) writeFileSync(file, String(valueAt(view.raw, r.path) ?? ""), { flag: "w" });
+		if (!existsSync(file)) writeFileSync(file, stringAt(view.raw, r.path), { flag: "w" });
 		const text = readFileSync(file, "utf8");
-		return { ...r, ...flags, length: text.length, hash: cardSourceHash(text), changed: text !== valueAt(view.raw, r.path) };
+		return { ...r, ...flags, length: text.length, hash: cardSourceHash(text), changed: text !== stringAt(view.raw, r.path) };
 	});
 }
 function changeSummary(view: DraftView, changes: CardChanges): CardProjectStatus["changes"] {
@@ -226,7 +229,7 @@ export function prepareCardProject(cwd: string, cardPath: string): CardProjectSt
 	for (const r of cardResources(raw)) {
 		const file = guardedPath(root, r.file);
 		// 未完成的初始化不覆盖已经写过的源文件。
-		if (!existsSync(file)) writeFileSync(file, String(valueAt(raw, r.path)), { flag: "wx" });
+		if (!existsSync(file)) writeFileSync(file, stringAt(raw, r.path), { flag: "wx" });
 	}
 	const base = saveSnapshot(root, bytes);
 	saveManifest(root, { version: 1, original: base, base });
@@ -282,7 +285,8 @@ export function buildCardProject(cwd: string, cardPath: string): CardProjectBuil
 	for (const r of draftResources(root, view, true)) {
 		if (r.removed) continue;
 		const text = readFileSync(guardedPath(root, r.file), "utf8");
-		if (text === valueAt(raw, r.path)) continue;
+		const origVal = tryValueAt(raw, r.path);
+		if (text === (typeof origVal === "string" ? origVal : "")) continue;
 		report.changed.push(r.id);
 		if (r.kind === "script") {
 			report.checkedScripts.push(r.id);
@@ -320,7 +324,7 @@ function materializeSources(root: string, raw: Record<string, unknown>, overlay:
 	for (const r of cardResources(raw)) {
 		const file = guardedPath(root, r.file);
 		keep.add(file);
-		const text = overlay[r.id] ?? String(valueAt(raw, r.path));
+		const text = overlay[r.id] ?? stringAt(raw, r.path);
 		if (!existsSync(file) || readFileSync(file, "utf8") !== text) atomicWrite(file, text);
 	}
 	const sources = guardedPath(root, "sources");
@@ -464,9 +468,9 @@ export function rebaseCardProject(cwd: string, cardPath: string): CardProjectSta
 	for (const r of oldResources) {
 		if (!r.changed || r.removed) continue;
 		const text = readFileSync(guardedPath(root, r.file), "utf8");
-		const oldBase = valueAt(old.view.raw, r.path);
+		const oldBase = stringAt(old.view.raw, r.path);
 		const next = relocate(r);
-		const nextBase = nextIds.has(next.id) ? tryValueAt(nextView.raw, next.path) : undefined;
+		const nextBase = nextIds.has(next.id) ? stringAt(nextView.raw, next.path) : undefined;
 		if (nextBase !== undefined && (nextBase === oldBase || nextBase === text)) { overlay[next.id] = text; continue; }
 		conflicts.push(next.id);
 		atomicWrite(guardedPath(root, "conflicts/" + next.id + sourceExt(r.kind)), text);
@@ -521,7 +525,7 @@ export function removeCardNode(cwd: string, cardPath: string, key: string, resto
 		const view = loadDraft(root, cardPath).view;
 		materializeSources(root, view.raw, Object.fromEntries(draftResources(root, view, false).map(r => {
 			const file = guardedPath(root, r.file);
-			return [r.id, existsSync(file) ? readFileSync(file, "utf8") : String(valueAt(view.raw, r.path))];
+			return [r.id, existsSync(file) ? readFileSync(file, "utf8") : stringAt(view.raw, r.path)];
 		})));
 		return { item: null, status: inspectCardProject(cwd, cardPath) };
 	} else if (!changes.removed.includes(k)) changes.removed.push(k);

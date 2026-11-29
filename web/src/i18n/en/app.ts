@@ -349,4 +349,12 @@ export const app: Record<string, string> = {
 	"项目文件夹还是空的": "This project folder is empty",
 	"可直接拖入本地文件，或点上方按钮新建大纲、设定与章节。": "Drop local files here or use the buttons above to create outlines, notes, and chapters.",
 	"以画廊打开": "Open as gallery",
+	"删除角色卡「{name}」": "Delete character card “{name}”",
+	"{name}（{n} 条）": "{name} ({n} entries)",
+	"检测到角色卡自带配套世界书：{summary}。\n是否立即导入到世界书库？": "Detected embedded lorebook(s): {summary}.\nImport into the lorebook library now?",
+	"切换为此卡": "Switch to this card",
+	"确定删除项目「{name}」及其下全部会话与资产吗？": "Delete project “{name}” along with all its sessions and assets?",
+	"确定删除对话「{name}」吗？": "Delete conversation “{name}”?",
+	"文件夹不存在或已被移除": "Folder does not exist or has been removed",
+	"请先填写简要说明（模型靠它决定何时读取该技能）": "Please fill in a brief description (the model uses it to decide when to read this skill)",
 };

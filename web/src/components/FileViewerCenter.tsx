@@ -12,7 +12,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	apiGetCacheClear,
+	classifyFsCategoryClient,
 	formatFsBytes,
+	formatFsDiskPath,
 	fsDelete,
 	fsMkdir,
 	fsOpenInOs,
@@ -112,10 +114,11 @@ export function FileViewerCenter({
 	onClose: () => void;
 	onChanged: () => void;
 	onDeletedFile?: () => void;
-	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
 	const [tree, setTree] = useState<FsTreeNode[]>([]);
+	const [scopeRootRel, setScopeRootRel] = useState("");
 	const [treeLoading, setTreeLoading] = useState(true);
 	const [localRev, setLocalRev] = useState(0);
 	const scopeSig = scopeKeyOf(selection.scope);
@@ -126,6 +129,7 @@ export function FileViewerCenter({
 			apiGetCacheClear("/api/fs/tree");
 			const r = await fsTree(selection.scope);
 			setTree(r.tree);
+			setScopeRootRel(r.rootRelPath ?? "");
 		} catch (err) {
 			toast("error", err instanceof Error ? err.message : String(err));
 		} finally {
@@ -141,6 +145,28 @@ export function FileViewerCenter({
 		setLocalRev((n) => n + 1);
 		onChanged();
 	}, [onChanged]);
+
+	const quoteWithDiskPath = useCallback(
+		(scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => {
+			const nodeHit = relPath ? findNodeByPath(tree, relPath) : null;
+			const resolved = formatFsDiskPath(scope, relPath, scopeRootRel, diskPath ?? nodeHit?.diskPath);
+			onQuoteRef(scope, relPath, kind, resolved);
+		},
+		[tree, scopeRootRel, onQuoteRef],
+	);
+
+	// 独立浮层模式下按 Escape 关闭查看器（编辑态由 DocEditorView 优先处理 Escape）
+	useEffect(() => {
+		if (embedded) return;
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key !== "Escape" || e.defaultPrevented) return;
+			const tag = (e.target as HTMLElement | null)?.tagName;
+			if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+			onClose();
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [embedded, onClose]);
 
 	const selectedNode = useMemo(
 		() => (selection.relPath ? findNodeByPath(tree, selection.relPath) : null),
@@ -171,7 +197,20 @@ export function FileViewerCenter({
 	}, [selection.relPath, selection.scope]);
 
 	const isDir = selection.kind === "directory" || !selection.relPath || selectedNode?.kind === "directory";
-	const category = selectedNode?.category ?? (selection.relPath.toLowerCase().endsWith(".md") ? "markdown" : "text");
+	const category = selectedNode?.category ?? classifyFsCategoryClient(selection.relPath);
+	// 首帧尚未拉回 tree 时按扩展名构造占位节点，避免图片/音视频/二进制文件误落入 DocEditorView 触发 512KB 二进制 JSON 读取
+	const fallbackFileNode = useMemo<FsTreeNode>(
+		() => ({
+			name: selection.relPath.split("/").pop() || selection.relPath,
+			relPath: selection.relPath,
+			diskPath: formatFsDiskPath(selection.scope, selection.relPath, scopeRootRel),
+			kind: "file",
+			category,
+			mtimeMs: 0,
+		}),
+		[selection.scope, selection.relPath, scopeRootRel, category],
+	);
+	const effectiveFileNode = selectedNode ?? fallbackFileNode;
 	const handleAfterDelete = () => {
 		triggerRefresh();
 		if (onDeletedFile) onDeletedFile();
@@ -254,46 +293,46 @@ export function FileViewerCenter({
 						revisionKey={revisionKey + localRev}
 						onSelect={(relPath, kind) => onSelect({ ...selection, relPath, kind })}
 						onRefresh={triggerRefresh}
-						onQuoteRef={onQuoteRef}
+						onQuoteRef={quoteWithDiskPath}
 						toast={toast}
 					/>
-				) : category === "image" && selectedNode ? (
+				) : category === "image" ? (
 					<ImageViewer
 						scope={selection.scope}
-						node={selectedNode}
+						node={effectiveFileNode}
 						siblings={siblings}
 						revisionKey={revisionKey + localRev}
 						onSelect={(relPath) => onSelect({ ...selection, relPath, kind: "file" })}
-						onQuoteRef={onQuoteRef}
+						onQuoteRef={quoteWithDiskPath}
 						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
-				) : category === "video" && selectedNode ? (
+				) : category === "video" ? (
 					<MediaViewer
 						kind="video"
 						scope={selection.scope}
-						node={selectedNode}
+						node={effectiveFileNode}
 						revisionKey={revisionKey + localRev}
-						onQuoteRef={onQuoteRef}
+						onQuoteRef={quoteWithDiskPath}
 						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
-				) : category === "audio" && selectedNode ? (
+				) : category === "audio" ? (
 					<MediaViewer
 						kind="audio"
 						scope={selection.scope}
-						node={selectedNode}
+						node={effectiveFileNode}
 						revisionKey={revisionKey + localRev}
-						onQuoteRef={onQuoteRef}
+						onQuoteRef={quoteWithDiskPath}
 						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
-				) : category === "other" && selectedNode ? (
+				) : category === "other" ? (
 					<BinaryFileView
 						scope={selection.scope}
-						node={selectedNode}
-						onQuoteRef={onQuoteRef}
-						onOpenInOs={() => void openInOs(selectedNode.relPath)}
+						node={effectiveFileNode}
+						onQuoteRef={quoteWithDiskPath}
+						onOpenInOs={() => void openInOs(effectiveFileNode.relPath)}
 						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
@@ -302,10 +341,11 @@ export function FileViewerCenter({
 						scope={selection.scope}
 						relPath={selection.relPath}
 						hotInject={selectedNode?.hotInject}
+						isProtected={selectedNode?.protected}
 						revisionKey={revisionKey + localRev}
 						busy={busy}
 						onNavigateRel={(targetRel) => onSelect({ ...selection, relPath: targetRel, kind: "file" })}
-						onQuoteRef={onQuoteRef}
+						onQuoteRef={quoteWithDiskPath}
 						onSaved={triggerRefresh}
 						onDeleted={handleAfterDelete}
 						toast={toast}
@@ -341,7 +381,8 @@ function FolderGalleryView({
 	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
-	const children = dirNode ? dirNode.children ?? [] : rootNodes;
+	const missingDir = Boolean(dirRelPath && !dirNode && !loading);
+	const children = dirRelPath ? (dirNode?.children ?? []) : rootNodes;
 	const uploadRef = useRef<HTMLInputElement>(null);
 	const [creating, setCreating] = useState<"file" | "dir" | null>(null);
 	const [createName, setCreateName] = useState("");
@@ -383,7 +424,7 @@ function FolderGalleryView({
 				onRefresh();
 				onSelect(rel, "directory");
 			} else {
-				await fsWriteFile(scope, rel, "");
+				await fsWriteFile(scope, rel, "", { createOnly: true });
 				onRefresh();
 				onSelect(rel, "file");
 			}
@@ -470,6 +511,10 @@ function FolderGalleryView({
 
 			{loading && children.length === 0 ? (
 				<div className="fs-empty-state">{t("读取中…")}</div>
+			) : missingDir ? (
+				<div className="fs-empty-state">
+					<p>{t("文件夹不存在或已被移除")}</p>
+				</div>
 			) : children.length === 0 ? (
 				<div className="fs-empty-state">
 					<p>{t("空文件夹")}</p>
@@ -547,6 +592,7 @@ function DocEditorView({
 	scope,
 	relPath,
 	hotInject,
+	isProtected,
 	revisionKey,
 	busy,
 	onNavigateRel,
@@ -558,10 +604,11 @@ function DocEditorView({
 	scope: FsScope;
 	relPath: string;
 	hotInject?: boolean;
+	isProtected?: boolean;
 	revisionKey: number;
 	busy: boolean;
 	onNavigateRel: (targetRel: string) => void;
-	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	onSaved: () => void;
 	onDeleted: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
@@ -572,14 +619,31 @@ function DocEditorView({
 	const [truncated, setTruncated] = useState(false);
 	const [editing, setEditing] = useState(false);
 	const { busy: saving, run } = useAction(toast);
+	const editingRef = useRef(false);
+	const dirtyRef = useRef(false);
+	const loadedFileKeyRef = useRef("");
+	const skipSelfRefreshRef = useRef(false);
 
 	const isMarkdown = /\.(md|markdown)$/i.test(relPath);
 	const dirty = content !== saved;
+	editingRef.current = editing;
+	dirtyRef.current = dirty;
+	const fileKey = `${scopeKeyOf(scope)}:${relPath}`;
 
 	useEffect(() => {
+		const isSameFile = loadedFileKeyRef.current === fileKey;
+		// 同一文件正在编辑或存在未保存修改时，忽略后台 revisionKey 刷新，避免冲掉用户输入
+		if (isSameFile && (editingRef.current || dirtyRef.current)) return;
+		if (isSameFile && skipSelfRefreshRef.current) {
+			skipSelfRefreshRef.current = false;
+			return;
+		}
+		loadedFileKeyRef.current = fileKey;
 		let alive = true;
-		setLoading(true);
-		setEditing(false);
+		if (!isSameFile) {
+			setLoading(true);
+			setEditing(false);
+		}
 		apiGetCacheClear("/api/fs/file");
 		void fsReadFile(scope, relPath)
 			.then((r) => {
@@ -597,7 +661,7 @@ function DocEditorView({
 		return () => {
 			alive = false;
 		};
-	}, [scopeKeyOf(scope), relPath, revisionKey]);
+	}, [fileKey, revisionKey]);
 
 	const handleSave = useCallback(
 		() =>
@@ -605,6 +669,7 @@ function DocEditorView({
 				await fsWriteFile(scope, relPath, content);
 				setSaved(content);
 				setEditing(false);
+				skipSelfRefreshRef.current = true;
 				onSaved();
 			}, t("已保存")),
 		[scope, relPath, content, run, onSaved],
@@ -615,11 +680,15 @@ function DocEditorView({
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editing && !saving && !busy && dirty) {
 				e.preventDefault();
 				handleSave();
+			} else if (e.key === "Escape" && editing && !saving) {
+				e.preventDefault();
+				setContent(saved);
+				setEditing(false);
 			}
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [editing, saving, busy, dirty, handleSave]);
+	}, [editing, saving, busy, dirty, saved, handleSave]);
 
 	const handleDelete = () =>
 		run(async () => {
@@ -629,11 +698,28 @@ function DocEditorView({
 
 	const handleMdLink = useCallback(
 		(href: string) => {
-			const clean = href.trim().replace(/^\.\//, "");
-			if (!clean || /^https?:\/\//i.test(clean)) return;
-			const parent = getParentDir(relPath);
-			const target = clean.includes("/") || !parent ? clean : `${parent}/${clean}`;
-			onNavigateRel(target);
+			const stripped = href.trim().split("#")[0]?.split("?")[0]?.trim() ?? "";
+			if (!stripped || /^https?:\/\//i.test(stripped) || /^mailto:/i.test(stripped)) return;
+			let decoded = stripped;
+			try {
+				decoded = decodeURIComponent(stripped);
+			} catch {
+				/* 保留原样 */
+			}
+			const isRootRel = decoded.startsWith("/");
+			const baseParts = isRootRel ? [] : getParentDir(relPath).split("/").filter(Boolean);
+			const segs = decoded.replace(/^\/+/, "").split("/");
+			const stack = [...baseParts];
+			for (const s of segs) {
+				if (!s || s === ".") continue;
+				if (s === "..") {
+					if (stack.length > 0) stack.pop();
+				} else {
+					stack.push(s);
+				}
+			}
+			const target = stack.join("/");
+			if (target) onNavigateRel(target);
 		},
 		[relPath, onNavigateRel],
 	);
@@ -689,7 +775,7 @@ function DocEditorView({
 							<IconEdit size={13} /> {t("编辑")}
 						</button>
 					)}
-					{!hotInject && (
+					{!hotInject && !isProtected && (
 						<ConfirmButton
 							className="drawer-btn danger"
 							disabled={saving || busy}

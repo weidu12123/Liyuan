@@ -711,10 +711,10 @@ test("台前工具面：无 conversation_mode、无世界书写族；主模型�
 			fauxScribeEmpty(),
 		]);
 		await engine.performTurn("继续走。");
-		for (const gone of ["conversation_mode", "lorebook_write", "lorebook_update", "lorebook_delete", "lorebook_create", "read", "write", "card_project"]) {
+		for (const gone of ["conversation_mode", "lorebook_write", "lorebook_update", "lorebook_delete", "lorebook_create", "write", "edit", "bash", "card_project"]) {
 			assert.ok(!seen.includes(gone), `台上不该有 ${gone}`);
 		}
-		for (const kept of ["lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount", "memory_search", "memory_read", "memory_list", "memory_add", "memory_delete", "card_read", "world_state_get", "worldline_list", "worldline_store", "panel_write", "panel_read", "panel_close", "draft_write", "previous_draft_edit", "ask"]) {
+		for (const kept of ["read", "ls", "lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount", "memory_search", "memory_read", "memory_list", "memory_add", "memory_delete", "card_read", "world_state_get", "worldline_list", "worldline_store", "panel_write", "panel_read", "panel_close", "draft_write", "previous_draft_edit", "ask"]) {
 			assert.ok(seen.includes(kept), `台上应当有 ${kept}`);
 		}
 	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
@@ -2124,6 +2124,47 @@ test("Issue #18：旁路助手 btwToolkit 可调用 world_state_update 修改标
 		await engine.performTurn("我走进城门。");
 		assert.equal(mainToolsSeen.length, 1);
 		assert.equal(mainToolsSeen[0]!.includes("world_state_update"), false, "扮演主模型不得暴露 world_state_update");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演模式只读文件能力：可直接 read .liyuan-uploads 附件与卡目录真实相对路径，严禁 write/edit/bash", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-read-")));
+	const cardDir = join(cwd, "cards", "云澜");
+	const chatDir = join(cardDir, "扮演对话", "chat-read-1");
+	const sessDir = join(chatDir, "会话");
+	mkdirSync(sessDir, { recursive: true });
+	mkdirSync(join(cwd, ".liyuan-uploads"), { recursive: true });
+	mkdirSync(join(cwd, ".liyuan"), { recursive: true });
+	writeFileSync(join(cardDir, "云澜.json"), JSON.stringify({ data: { name: "云澜", description: "{{user}}的师姐", first_mes: "你来了。" } }));
+	writeFileSync(join(cardDir, "AGENTS.md"), "# 师姐卡档案\n暗河之约\n", "utf8");
+	writeFileSync(join(cwd, ".liyuan-uploads", "clue.txt"), "密信内容：三更时分城南集合\n", "utf8");
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "cards/云澜/云澜.json", userName: "沈舟" }));
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+	try {
+		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")), false, true);
+		let readUploadResult = "";
+		let readCardResult = "";
+		reg.setResponses([
+			fauxAssistantMessage([fauxToolCall("read", { path: ".liyuan-uploads/clue.txt" })], { stopReason: "toolUse" }),
+			(ctx) => {
+				const tr = ctx.messages.findLast((m: any) => m.role === "toolResult") as any;
+				readUploadResult = tr?.content?.[0]?.text ?? "";
+				return fauxAssistantMessage([fauxToolCall("read", { path: "@cards/云澜/AGENTS.md" })], { stopReason: "toolUse" });
+			},
+			(ctx) => {
+				const tr = ctx.messages.findLast((m: any) => m.role === "toolResult") as any;
+				readCardResult = tr?.content?.[0]?.text ?? "";
+				return fauxAssistantMessage("她看完密信与档案，微微颔首。");
+			},
+			fauxScribeEmpty(),
+		]);
+		await engine.performTurn("看看这封信 @cards/云澜/AGENTS.md\n（附件：.liyuan-uploads/clue.txt）");
+		assert.ok(readUploadResult.includes("密信内容：三更时分城南集合"), `扮演模式应能读取 .liyuan-uploads 文件，实际：${readUploadResult}`);
+		assert.ok(readCardResult.includes("暗河之约"), `扮演模式应能读取 @cards/云澜/AGENTS.md，实际：${readCardResult}`);
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });

@@ -65,7 +65,7 @@ export const DIRS = {
  * 全局共享的库（相对项目根）：世界书库、预设库、全局技能根、办事笔记。
  * 卡级只存指针指向它们（见下方两层布局注释）；工作模式沙箱把它们当只读根（docs/PLAN-SANDBOX.md）。
  */
-export const SHARED_LIBRARY_DIRS = ["assets/lorebooks", "assets/presets", "skills", DIRS.skills] as const;
+export const SHARED_LIBRARY_DIRS = ["assets/lorebooks", "assets/presets", "skills", DIRS.skills, DIRS.uploads, DIRS.media] as const;
 
 /**
  * `target` 是否落在 `root` 之内（含 root 本身）。两边都应是已 resolve 的绝对路径；
@@ -476,14 +476,14 @@ function mergePiAgentTree(legacyAgent: string, targetAgent: string): string[] {
 	let copied = 0;
 	let skippedNewer = 0;
 	const walk = (dir: string) => {
-		let ents: ReturnType<typeof readdirSync>;
+		let ents: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
 		try {
-			ents = readdirSync(dir, { withFileTypes: true });
+			ents = readdirSync(dir, { withFileTypes: true, encoding: "utf8" });
 		} catch {
 			return;
 		}
 		for (const e of ents) {
-			const from = join(dir, e.name);
+			const from = join(dir, String(e.name));
 			if (e.isDirectory()) {
 				walk(from);
 				continue;

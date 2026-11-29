@@ -368,7 +368,16 @@ function McpServerRow({
 								setSaving(true);
 								try {
 									if (projectOwned) {
-										await apiPut("/api/mcp/servers", { ...body, id: st.id });
+										// PUT 显式将用户删除/置空的可选字段送 null，让后端清除旧值而不是保留磁盘残留
+										await apiPut("/api/mcp/servers", {
+											...body,
+											id: st.id,
+											args: body.args ?? null,
+											cwd: body.cwd ?? null,
+											env: body.env ?? null,
+											url: body.url ?? null,
+											headers: body.headers ?? null,
+										});
 									} else {
 										await apiPost("/api/mcp/servers", { ...body, id: st.id });
 									}

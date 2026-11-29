@@ -9,6 +9,7 @@ import {
 	normalizeAssetSort,
 	recordAssetUsage,
 	removeAssetUsage,
+	renameAssetUsage,
 } from "../src/usage-order.ts";
 
 test("usage-order：记录、更新、补记与删除五类资产使用顺序", () => {
@@ -41,9 +42,13 @@ test("usage-order：记录、更新、补记与删除五类资产使用顺序", 
 		recordAssetUsage(dir, "cards", "cards/a/a.json", 9000);
 		assert.equal(loadUsageOrder(dir).cards["cards/a/a.json"], 9000);
 
-		// 删除清理
+		// 删除清理与重命名迁移
 		removeAssetUsage(dir, "cards", "cards/b/b.json");
 		assert.equal(loadUsageOrder(dir).cards["cards/b/b.json"], undefined);
+		recordAssetUsage(dir, "presets", "assets/presets/old.json", 7777);
+		renameAssetUsage(dir, "presets", "assets/presets/old.json", "assets/presets/new.json");
+		assert.equal(loadUsageOrder(dir).presets["assets/presets/old.json"], undefined);
+		assert.equal(loadUsageOrder(dir).presets["assets/presets/new.json"], 7777);
 
 		// 排序模式归一化
 		assert.equal(normalizeAssetSort(undefined), "recent-used");

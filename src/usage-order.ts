@@ -103,3 +103,16 @@ export function removeAssetUsage(cwd: string, category: AssetUsageCategory, key:
 	delete store[category][trimmed];
 	saveUsageOrder(cwd, store);
 }
+
+/** 重命名资产时迁移其最近使用时间戳，避免重命名后掉到底部 */
+export function renameAssetUsage(cwd: string, category: AssetUsageCategory, oldKey: string, newKey: string): void {
+	const from = oldKey.trim();
+	const to = newKey.trim();
+	if (!from || !to || from === to) return;
+	const store = loadUsageOrder(cwd);
+	const ts = store[category][from];
+	if (!ts) return;
+	store[category][to] = Math.max(ts, store[category][to] ?? 0);
+	delete store[category][from];
+	saveUsageOrder(cwd, store);
+}

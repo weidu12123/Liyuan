@@ -20,7 +20,6 @@ import {
 	type ExplorerChatEntry,
 } from "../api.ts";
 import {
-	IconCard,
 	IconChevronDown,
 	IconChevronRight,
 	IconClose,
@@ -199,6 +198,19 @@ function CardRowItem({
 					}}
 				>
 					{t("详情")}
+				</button>
+				<button
+					type="button"
+					className="card-del"
+					disabled={busy}
+					title={t("删除角色卡「{name}」", { name: c.name })}
+					aria-label={t("删除「{name}」", { name: c.name })}
+					onClick={(e) => {
+						e.stopPropagation();
+						onDelete(c);
+					}}
+				>
+					<IconTrash size={13} />
 				</button>
 			</div>
 		);
@@ -416,13 +428,15 @@ export function CardPanel({
 		run(async () => {
 			if (!lorePrompt || lorePrompt.items.length === 0) return;
 			const items = lorePrompt.items;
+			// 与弹窗按钮文案一致：优先挂当前卡，否则挂多卡列表中最后一张（即按钮点名挂载的那张）
+			const mountTargetPath = items.find((it) => it.isCurrent)?.cardPath ?? items[items.length - 1]?.cardPath;
 			const r = await apiPost<{
 				ok: true;
 				results?: Array<{ path: string; entryCount: number; name: string; mounted: boolean }>;
 			}>("/api/card/import-embedded-lore", {
 				cards: items.map((it) => ({
 					card: it.cardPath,
-					mount: mountCurrent && (it.isCurrent || items.length === 1),
+					mount: mountCurrent && it.cardPath === mountTargetPath,
 				})),
 			});
 			for (const it of items) clearLorePending(it.cardPath);
@@ -749,6 +763,7 @@ export function CardHistoryPane({
 	onClose,
 	onCreated,
 	onOpenStudio,
+	onSwitchCard,
 	onEnterChat,
 	onOpenSession,
 	onNewProject,
@@ -762,6 +777,7 @@ export function CardHistoryPane({
 	onClose: () => void;
 	onCreated?: (cardPath: string) => void;
 	onOpenStudio: (cardPath: string) => void;
+	onSwitchCard?: (cardPath: string) => Promise<void> | void;
 	onEnterChat?: () => void;
 	onOpenSession: (sessionPath: string, cardPath?: string) => Promise<void> | void;
 	onNewProject: (mode: "rp" | "agent", cardPath?: string) => Promise<void> | void;
@@ -893,14 +909,33 @@ export function CardHistoryPane({
 		setImporting(true);
 		try {
 			let lastPath: string | null = null;
+			const withLore: Array<{ card: string; name: string; count: number }> = [];
 			for (const f of Array.from(files)) {
 				try {
 					const r = await importCard(f);
 					toast("info", t("已导入「{name}」", { name: r.name }));
-					if ((r.embeddedLoreCount ?? 0) > 0) markLorePending(r.path);
+					if ((r.embeddedLoreCount ?? 0) > 0) {
+						withLore.push({ card: r.path, name: r.name, count: r.embeddedLoreCount! });
+					}
 					lastPath = r.path;
 				} catch (e) {
 					toast("error", t("「{name}」导入失败：{err}", { name: f.name, err: e instanceof Error ? e.message : String(e) }));
+				}
+			}
+			if (withLore.length > 0) {
+				const summary = withLore.map((x) => t("{name}（{n} 条）", { name: x.name, n: x.count })).join(" / ");
+				const ok = window.confirm(
+					t("检测到角色卡自带配套世界书：{summary}。\n是否立即导入到世界书库？", { summary }),
+				);
+				if (ok) {
+					try {
+						await apiPost("/api/card/import-embedded-lore", {
+							cards: withLore.map((x) => ({ card: x.card, mount: false })),
+						});
+						toast("info", t("配套世界书已导入（未挂载）"));
+					} catch (e) {
+						toast("error", e instanceof Error ? e.message : String(e));
+					}
 				}
 			}
 			apiGetCacheClear("/api/cards");
@@ -1104,12 +1139,22 @@ export function CardHistoryPane({
 									<div className="ch-hero-desc empty">{cardPath}</div>
 								)}
 								<div className="ch-hero-actions">
-									{isCurrent && (
+									{isCurrent ? (
 										<button type="button" className="rc-btn" onClick={() => onEnterChat?.()}>
 											<IconSessions size={12} />
 											<span>{t("进入对话")}</span>
 										</button>
-									)}
+									) : onSwitchCard ? (
+										<button
+											type="button"
+											className="rc-btn rc-btn-primary"
+											disabled={busy}
+											onClick={() => void run(async () => { await onSwitchCard(cardPath); })}
+										>
+											<IconSessions size={12} />
+											<span>{t("切换为此卡")}</span>
+										</button>
+									) : null}
 									<button
 										type="button"
 										className="rc-btn"

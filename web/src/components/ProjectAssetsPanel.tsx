@@ -11,6 +11,7 @@ import {
 	apiGet,
 	apiGetCacheClear,
 	formatFsBytes,
+	formatFsDiskPath,
 	fsDelete,
 	fsMkdir,
 	fsOpenInOs,
@@ -170,7 +171,7 @@ export interface ProjectAssetsPanelProps {
 	revisionKey: number;
 	busy?: boolean;
 	onSelectFile: (sel: FsSelection | null) => void;
-	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	onChanged: () => void;
 	onOpenCardsOverview?: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
@@ -194,9 +195,11 @@ export function ProjectAssetsPanel({
 	const [cardsData, setCardsData] = useState<CardsResponse | null>(null);
 	const [scopeTab, setScopeTab] = useState<"project" | "card">("project");
 	const [tree, setTree] = useState<FsTreeNode[]>([]);
+	const [scopeRootRel, setScopeRootRel] = useState("");
 	const [loading, setLoading] = useState(true);
 	const [search, setSearch] = useState("");
 	const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+	const [searchCollapsed, setSearchCollapsed] = useState<Record<string, boolean>>({});
 	const [creating, setCreating] = useState<InlineCreateState | null>(null);
 	const [createName, setCreateName] = useState("");
 	const [renaming, setRenaming] = useState<InlineRenameState | null>(null);
@@ -268,6 +271,7 @@ export function ProjectAssetsPanel({
 	const loadTree = useCallback(async () => {
 		if (!activeScope) {
 			setTree([]);
+			setScopeRootRel("");
 			setLoading(false);
 			return;
 		}
@@ -276,6 +280,7 @@ export function ProjectAssetsPanel({
 			apiGetCacheClear("/api/fs/tree");
 			const r = await fsTree(activeScope);
 			setTree(r.tree);
+			setScopeRootRel(r.rootRelPath ?? "");
 			// 首次进入某个项目目录时，若存在「正文」文件夹则默认展开方便直达各章
 			if (activeScope.kind === "chat" && !autoExpandedScopeRef.current.has(activeScopeKey)) {
 				autoExpandedScopeRef.current.add(activeScopeKey);
@@ -358,10 +363,19 @@ export function ProjectAssetsPanel({
 	const q = search.trim().toLowerCase();
 	const visibleTree = useMemo(() => (q ? filterTree(tree, q) : tree), [tree, q]);
 
-	const dirOpen = (relPath: string) => (q ? true : Boolean(expanded[`${activeScopeKey}:${relPath}`]));
+	useEffect(() => {
+		setSearchCollapsed({});
+	}, [q, activeScopeKey]);
+
+	const dirOpen = (relPath: string) =>
+		q ? !searchCollapsed[`${activeScopeKey}:${relPath}`] : Boolean(expanded[`${activeScopeKey}:${relPath}`]);
 	const toggleDir = (relPath: string) => {
 		const k = `${activeScopeKey}:${relPath}`;
-		setExpanded((prev) => ({ ...prev, [k]: !prev[k] }));
+		if (q) {
+			setSearchCollapsed((prev) => ({ ...prev, [k]: !prev[k] }));
+		} else {
+			setExpanded((prev) => ({ ...prev, [k]: !prev[k] }));
+		}
 	};
 
 	const toggleExpandAll = () => {
@@ -395,7 +409,7 @@ export function ProjectAssetsPanel({
 				await fsMkdir(activeScope, rel);
 				setExpanded((prev) => ({ ...prev, [`${activeScopeKey}:${rel}`]: true }));
 			} else {
-				await fsWriteFile(activeScope, rel, "");
+				await fsWriteFile(activeScope, rel, "", { createOnly: true });
 				onSelectFile({ scope: activeScope, scopeLabel: activeScopeLabel, relPath: rel, kind: "file" });
 			}
 			setCreating(null);
@@ -438,12 +452,15 @@ export function ProjectAssetsPanel({
 	const submitRename = async () => {
 		if (!renaming || !activeScope || renameSubmittingRef.current) return;
 		renameSubmittingRef.current = true;
-		const newName = renaming.value.trim();
-		const oldName = renaming.relPath.split("/").pop() ?? renaming.relPath;
+		const newName = renaming.value.trim().replace(/[\\/]+/g, "");
+		const lastSlash = renaming.relPath.lastIndexOf("/");
+		const parentDir = lastSlash >= 0 ? renaming.relPath.slice(0, lastSlash) : "";
+		const oldName = lastSlash >= 0 ? renaming.relPath.slice(lastSlash + 1) : renaming.relPath;
+		const nextRel = parentDir ? `${parentDir}/${newName}` : newName;
 		setRenaming(null);
 		if (!newName || newName === oldName) return;
 		try {
-			const r = await fsRename(activeScope, renaming.relPath, newName);
+			const r = await fsRename(activeScope, renaming.relPath, nextRel);
 			await loadTree();
 			onChanged();
 			if (activeFile && scopeKeyOf(activeFile.scope) === activeScopeKey) {
@@ -496,9 +513,13 @@ export function ProjectAssetsPanel({
 		}
 	};
 
-	const copyPath = async (relPath: string) => {
-		const ok = await copyTextSafe(relPath);
-		toast(ok ? "info" : "error", ok ? t("已复制路径：{path}", { path: relPath }) : t("复制失败"));
+	const diskPathOf = (node: FsTreeNode) =>
+		activeScope ? formatFsDiskPath(activeScope, node.relPath, scopeRootRel, node.diskPath) : node.relPath;
+
+	const copyPath = async (node: FsTreeNode) => {
+		const pathStr = diskPathOf(node);
+		const ok = await copyTextSafe(pathStr);
+		toast(ok ? "info" : "error", ok ? t("已复制路径：{path}", { path: pathStr }) : t("复制失败"));
 	};
 
 	const handleClickFile = (node: FsTreeNode) => {
@@ -578,7 +599,7 @@ export function ProjectAssetsPanel({
 							}}
 							onKeyDown={(e) => {
 								if (isRenaming) return;
-								if (e.key === "F2") {
+								if (e.key === "F2" && !node.protected) {
 									e.preventDefault();
 									setRenaming({ relPath: node.relPath, nodeKind: "directory", value: node.name });
 								} else if (e.key === "Enter" || e.key === " ") {
@@ -695,7 +716,7 @@ export function ProjectAssetsPanel({
 					}}
 					onKeyDown={(e) => {
 						if (isRenaming) return;
-						if (e.key === "F2") {
+						if (e.key === "F2" && !node.protected && !node.hotInject) {
 							e.preventDefault();
 							setRenaming({ relPath: node.relPath, nodeKind: "file", value: node.name });
 						} else if (e.key === "Enter" || e.key === " ") {
@@ -749,7 +770,7 @@ export function ProjectAssetsPanel({
 										className="proj-mini-btn"
 										title={t("引用到对话")}
 										aria-label={t("引用到对话")}
-										onClick={() => onQuoteRef(activeScope, node.relPath, "file")}
+										onClick={() => onQuoteRef(activeScope, node.relPath, "file", diskPathOf(node))}
 									>
 										<IconQuoteRef size={11.5} />
 									</button>
@@ -1017,9 +1038,9 @@ export function ProjectAssetsPanel({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									const rel = contextMenu.node.relPath;
+									const node = contextMenu.node;
 									setContextMenu(null);
-									onQuoteRef(activeScope, rel, "directory");
+									onQuoteRef(activeScope, node.relPath, "directory", diskPathOf(node));
 								}}
 							>
 								<IconQuoteRef size={13} /> {t("引用到对话")}
@@ -1028,24 +1049,26 @@ export function ProjectAssetsPanel({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									const rel = contextMenu.node.relPath;
+									const node = contextMenu.node;
 									setContextMenu(null);
-									void copyPath(rel);
+									void copyPath(node);
 								}}
 							>
 								<IconCopy size={13} /> {t("复制相对路径")}
 							</button>
-							<button
-								type="button"
-								className="fe-ctx-item"
-								onClick={() => {
-									const node = contextMenu.node;
-									setContextMenu(null);
-									setRenaming({ relPath: node.relPath, nodeKind: "directory", value: node.name });
-								}}
-							>
-								<IconPencil size={13} /> {t("重命名")}
-							</button>
+							{!contextMenu.node.protected && (
+								<button
+									type="button"
+									className="fe-ctx-item"
+									onClick={() => {
+										const node = contextMenu.node;
+										setContextMenu(null);
+										setRenaming({ relPath: node.relPath, nodeKind: "directory", value: node.name });
+									}}
+								>
+									<IconPencil size={13} /> {t("重命名")}
+								</button>
+							)}
 							<button
 								type="button"
 								className="fe-ctx-item"
@@ -1057,18 +1080,22 @@ export function ProjectAssetsPanel({
 							>
 								<IconFolderOpen size={13} /> {t("在资源管理器中打开")}
 							</button>
-							<div className="fe-ctx-sep" />
-							<button
-								type="button"
-								className="fe-ctx-item danger"
-								onClick={() => {
-									const node = contextMenu.node;
-									setContextMenu(null);
-									void handleDeleteNode(node);
-								}}
-							>
-								<IconTrash size={13} /> {t("删除文件夹")}
-							</button>
+							{!contextMenu.node.protected && (
+								<>
+									<div className="fe-ctx-sep" />
+									<button
+										type="button"
+										className="fe-ctx-item danger"
+										onClick={() => {
+											const node = contextMenu.node;
+											setContextMenu(null);
+											void handleDeleteNode(node);
+										}}
+									>
+										<IconTrash size={13} /> {t("删除文件夹")}
+									</button>
+								</>
+							)}
 						</>
 					) : (
 						<>
@@ -1092,9 +1119,9 @@ export function ProjectAssetsPanel({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									const rel = contextMenu.node.relPath;
+									const node = contextMenu.node;
 									setContextMenu(null);
-									onQuoteRef(activeScope, rel, "file");
+									onQuoteRef(activeScope, node.relPath, "file", diskPathOf(node));
 								}}
 							>
 								<IconQuoteRef size={13} /> {t("引用到对话")}
@@ -1103,24 +1130,26 @@ export function ProjectAssetsPanel({
 								type="button"
 								className="fe-ctx-item"
 								onClick={() => {
-									const rel = contextMenu.node.relPath;
+									const node = contextMenu.node;
 									setContextMenu(null);
-									void copyPath(rel);
+									void copyPath(node);
 								}}
 							>
 								<IconCopy size={13} /> {t("复制相对路径")}
 							</button>
-							<button
-								type="button"
-								className="fe-ctx-item"
-								onClick={() => {
-									const node = contextMenu.node;
-									setContextMenu(null);
-									setRenaming({ relPath: node.relPath, nodeKind: "file", value: node.name });
-								}}
-							>
-								<IconPencil size={13} /> {t("重命名")}
-							</button>
+							{!contextMenu.node.protected && !contextMenu.node.hotInject && (
+								<button
+									type="button"
+									className="fe-ctx-item"
+									onClick={() => {
+										const node = contextMenu.node;
+										setContextMenu(null);
+										setRenaming({ relPath: node.relPath, nodeKind: "file", value: node.name });
+									}}
+								>
+									<IconPencil size={13} /> {t("重命名")}
+								</button>
+							)}
 							<button
 								type="button"
 								className="fe-ctx-item"
@@ -1132,7 +1161,7 @@ export function ProjectAssetsPanel({
 							>
 								<IconFolderOpen size={13} /> {t("在资源管理器中定位")}
 							</button>
-							{!contextMenu.node.hotInject && (
+							{!contextMenu.node.hotInject && !contextMenu.node.protected && (
 								<>
 									<div className="fe-ctx-sep" />
 									<button

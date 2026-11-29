@@ -249,3 +249,37 @@ test("沙箱：turboMode 开启后完全放行跨目录读写与 bash，不再�
 	} finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+test("沙箱：项目模式下 .liyuan-uploads 与 .liyuan-media 按数据根解析且免弹窗只读放行、禁止写入", async () => {
+	const { cwd, cardDir, config } = makeWorkspace();
+	try {
+		const chatDir = join(cardDir, "扮演对话", "p1");
+		mkdirSync(chatDir, { recursive: true });
+		mkdirSync(join(cwd, ".liyuan-uploads"), { recursive: true });
+		mkdirSync(join(cwd, ".liyuan-media"), { recursive: true });
+		writeFileSync(join(cwd, ".liyuan-uploads", "a.txt"), "hello", "utf8");
+		writeFileSync(join(cwd, ".liyuan-media", "b.png"), "png", "utf8");
+
+		const scope = sandboxScope(cwd, config, chatDir);
+		// 读取 .liyuan-uploads 与 @.liyuan-media 必须直接放行，不再错拼进 chatDir
+		assert.deepEqual(sandboxVerdict("read", { path: ".liyuan-uploads/a.txt" }, scope, NO_GRANTS), { kind: "allow" });
+		assert.deepEqual(sandboxVerdict("read", { path: "@.liyuan-media/b.png" }, scope, NO_GRANTS), { kind: "allow" });
+		// 写操作仍被拒绝（在 chatDir 之外）
+		assert.equal(sandboxVerdict("write", { path: ".liyuan-uploads/a.txt" }, scope, NO_GRANTS).kind, "deny");
+
+		// 实际执行目标回写必须落到 <cwd>/.liyuan-uploads/a.txt，而非 <chatDir>/.liyuan-uploads/a.txt
+		const input: Record<string, unknown> = { path: ".liyuan-uploads/a.txt" };
+		const gate = createSandboxGate({
+			cwd,
+			config,
+			chatDir,
+			sessionGrants: () => NO_GRANTS,
+			rememberSession: () => {},
+			onStop: () => {},
+		});
+		assert.equal(await gate("read", input), undefined);
+		assert.equal(input.path, join(cwd, ".liyuan-uploads", "a.txt"));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+

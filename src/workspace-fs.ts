@@ -7,20 +7,30 @@
  * - `uploads`：全局资料库（聚合 `.liyuan-uploads/` 与 `.liyuan-media/`）
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, closeSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 
 import {
+	CARD_CONFIG_FILE,
+	CARD_OVERLAY_FILE,
 	CHAT_DOCS_MEMORY_DIR,
+	CHAT_HISTORY_DIR,
+	CHAT_MEMORY_DIR,
 	CHAT_MEMORY_INDEX_FILE,
+	CHAT_META_FILE,
+	CHAT_PANELS_FILE,
+	CHAT_SESSIONS_DIR,
+	CHAT_STATE_FILE,
 	CHAT_STORY_DIR,
 	CHAT_SUMMARY_FILE,
+	CHAT_WORLDLINE_FILE,
 	DIRS,
 	chatDirOf,
 	dir,
 	insidePath,
 	isChatsRootDirName,
+	resolveExistingChatDir,
 } from "./paths.ts";
 import {
 	listChats,
@@ -35,12 +45,16 @@ export interface FsTreeNode {
 	name: string;
 	/** 相对当前 scope 根的正斜杠路径 */
 	relPath: string;
+	/** 相对梨园数据根的真实正斜杠路径（模型 read/ls 与用户复制相对路径统一使用此路径） */
+	diskPath?: string;
 	kind: "file" | "directory";
 	category: FsFileCategory;
 	sizeBytes?: number;
 	mtimeMs: number;
 	/** 是否为常驻热注入核心文档（如 AGENTS.md / APPEND_SYSTEM.md / MEMORY.md / 前情提要.md） */
 	hotInject?: boolean;
+	/** 是否为受保护的核心文件/目录（不可删除或重命名） */
+	protected?: boolean;
 	children?: FsTreeNode[];
 }
 
@@ -202,6 +216,77 @@ export function isHiddenInFsScope(scope: FsScope, relPath: string): boolean {
 	return false;
 }
 
+const PROTECTED_CHAT_ROOT_DIRS = new Set([CHAT_SESSIONS_DIR, CHAT_HISTORY_DIR, CHAT_MEMORY_DIR]);
+const PROTECTED_CHAT_ROOT_FILES = new Set([
+	CHAT_META_FILE,
+	CHAT_STATE_FILE,
+	CHAT_PANELS_FILE,
+	CHAT_WORLDLINE_FILE,
+	CHAT_SUMMARY_FILE,
+	"APPEND_SYSTEM.md",
+]);
+const PROTECTED_CARD_ROOT_FILES = new Set([
+	CARD_CONFIG_FILE,
+	CARD_OVERLAY_FILE,
+	"AGENTS.md",
+	"APPEND_SYSTEM.md",
+]);
+
+function protectedReason(
+	cwd: string,
+	scope: FsScope,
+	relPath: string,
+	activeSessionFile?: string,
+): string | null {
+	const norm = normalizeRelPath(relPath);
+	if (!norm) return "不允许删除或重命名根目录";
+	const segs = norm.split("/").filter(Boolean);
+	if (scope.kind === "uploads") {
+		if (norm === UPLOADS_ROOT_UPLOADS || norm === UPLOADS_ROOT_MEDIA) {
+			return "顶层资料目录不允许删除或重命名";
+		}
+		return null;
+	}
+	const cardRef = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
+	const space = resolveCardSpace(cwd, cardRef);
+	if (scope.kind === "card") {
+		if (segs.length === 1) {
+			if (space && basename(space.cardFile) === segs[0]) {
+				return "角色卡本体文件不可直接删除或重命名";
+			}
+			if (PROTECTED_CARD_ROOT_FILES.has(segs[0]!)) {
+				return `角色卡核心文件不可删除或重命名：${segs[0]}`;
+			}
+		}
+		return null;
+	}
+	if (segs[0] === CHAT_SESSIONS_DIR) {
+		return "会话目录与会话记录请通过左侧会话列表管理，不可直接删除或重命名";
+	}
+	if (segs.length === 1 && PROTECTED_CHAT_ROOT_DIRS.has(segs[0]!)) {
+		return `内部数据目录不可删除或重命名：${segs[0]}`;
+	}
+	if (segs.length === 1 && PROTECTED_CHAT_ROOT_FILES.has(segs[0]!)) {
+		return `项目核心文件不可删除或重命名：${segs[0]}`;
+	}
+	if (norm === `${CHAT_DOCS_MEMORY_DIR}/${CHAT_MEMORY_INDEX_FILE}`) {
+		return "项目记忆总索引不可删除或重命名";
+	}
+	if (activeSessionFile && space) {
+		const targetAbs = resolve(chatDirOf(space.dir, scope.chatId), norm);
+		if (resolve(activeSessionFile).toLowerCase() === targetAbs.toLowerCase()) {
+			return "当前正在使用的会话文件不可删除或重命名";
+		}
+	}
+	return null;
+}
+
+/** 计算给定 scope + relPath 相对梨园数据根的正斜杠真实磁盘路径（供模型 read/ls 与用户复制路径使用） */
+export function modelRelPathOfFsTarget(cwd: string, scope: FsScope, relPath = ""): string {
+	const resolved = resolveFsScopeTarget(cwd, scope, relPath);
+	return relative(resolve(cwd), resolved.targetAbs).replace(/\\/g, "/");
+}
+
 /**
  * 解析 scope 根绝对路径与具体目标绝对路径（保证绝不越界或触碰内部托管路径）。
  */
@@ -209,6 +294,7 @@ export function resolveFsScopeTarget(
 	cwd: string,
 	scope: FsScope,
 	relPath = "",
+	opts?: { requireExistingChat?: boolean },
 ): { rootAbs: string; targetAbs: string; relPath: string } {
 	const norm = normalizeRelPath(relPath);
 	const segs = assertValidSegments(norm);
@@ -258,6 +344,9 @@ export function resolveFsScopeTarget(
 	if (norm && isHiddenInFsScope(scope, norm)) {
 		throw new Error(`受保护路径不可直接操作：${norm}`);
 	}
+	if (opts?.requireExistingChat && !resolveExistingChatDir(space.dir, chatId)) {
+		throw new Error(`子项目不存在：${chatId}`);
+	}
 	const rootAbs = resolve(chatDirOf(space.dir, chatId));
 	const targetAbs = norm ? resolve(rootAbs, norm) : rootAbs;
 	if (!insidePath(rootAbs, targetAbs)) throw new Error(`路径越界：${relPath}`);
@@ -265,16 +354,18 @@ export function resolveFsScopeTarget(
 }
 
 function scanDirRecursive(
+	cwdAbs: string,
 	absDir: string,
 	relPrefix: string,
 	scope: FsScope,
 	depth: number,
 	maxDepth: number,
+	cardMainFileName?: string,
 ): FsTreeNode[] {
 	if (depth > maxDepth || !existsSync(absDir)) return [];
-	let entries: ReturnType<typeof readdirSync>;
+	let entries: Array<{ name: string; isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean }>;
 	try {
-		entries = readdirSync(absDir, { withFileTypes: true });
+		entries = readdirSync(absDir, { withFileTypes: true, encoding: "utf8" });
 	} catch {
 		return [];
 	}
@@ -283,7 +374,7 @@ function scanDirRecursive(
 	for (const entry of entries) {
 		const name = String(entry.name);
 		if (entry.isSymbolicLink()) continue;
-		if (name.endsWith(".tmp")) continue;
+		if (name.endsWith(".tmp") || name.includes(".tmp-")) continue;
 		if (scope.kind === "uploads" && name.startsWith(".")) continue;
 		const relPath = relPrefix ? `${relPrefix}/${name}` : name;
 		if (isHiddenInFsScope(scope, relPath)) continue;
@@ -295,15 +386,20 @@ function scanDirRecursive(
 		} catch {
 			continue;
 		}
+		const diskPath = relative(cwdAbs, full).replace(/\\/g, "/");
 
 		if (entry.isDirectory()) {
-			const children = scanDirRecursive(full, relPath, scope, depth + 1, maxDepth);
+			const isProtectedDir =
+				scope.kind === "chat" && depth === 0 && PROTECTED_CHAT_ROOT_DIRS.has(name);
+			const children = scanDirRecursive(cwdAbs, full, relPath, scope, depth + 1, maxDepth, cardMainFileName);
 			nodes.push({
 				name,
 				relPath,
+				diskPath,
 				kind: "directory",
 				category: "directory",
 				mtimeMs: st.mtimeMs,
+				...(isProtectedDir ? { protected: true } : {}),
 				children,
 			});
 		} else if (entry.isFile()) {
@@ -313,14 +409,24 @@ function scanDirRecursive(
 					: scope.kind === "chat"
 						? HOT_INJECT_CHAT_PATHS.has(relPath)
 						: false;
+			const isProtectedFile =
+				hotInject ||
+				(scope.kind === "card" &&
+					depth === 0 &&
+					(PROTECTED_CARD_ROOT_FILES.has(name) || (cardMainFileName !== undefined && name === cardMainFileName))) ||
+				(scope.kind === "chat" &&
+					((depth === 0 && PROTECTED_CHAT_ROOT_FILES.has(name)) ||
+						relPath.startsWith(`${CHAT_SESSIONS_DIR}/`)));
 			nodes.push({
 				name,
 				relPath,
+				diskPath,
 				kind: "file",
 				category: classifyFsCategory(name),
 				sizeBytes: st.size,
 				mtimeMs: st.mtimeMs,
 				...(hotInject ? { hotInject: true } : {}),
+				...(isProtectedFile ? { protected: true } : {}),
 			});
 		}
 	}
@@ -341,6 +447,7 @@ function scanDirRecursive(
 
 /** 扫描指定作用域的真实磁盘目录树 */
 export function scanFsScopeTree(cwd: string, scope: FsScope, maxDepth = 8): FsTreeNode[] {
+	const cwdAbs = resolve(cwd);
 	if (scope.kind === "uploads") {
 		const uploadsAbs = resolve(dir(cwd, "uploads"));
 		const mediaAbs = resolve(dir(cwd, "media"));
@@ -352,18 +459,22 @@ export function scanFsScopeTree(cwd: string, scope: FsScope, maxDepth = 8): FsTr
 			{
 				name: UPLOADS_ROOT_UPLOADS,
 				relPath: UPLOADS_ROOT_UPLOADS,
+				diskPath: DIRS.uploads,
 				kind: "directory",
 				category: "directory",
 				mtimeMs: upStat.mtimeMs,
-				children: scanDirRecursive(uploadsAbs, UPLOADS_ROOT_UPLOADS, scope, 1, maxDepth),
+				protected: true,
+				children: scanDirRecursive(cwdAbs, uploadsAbs, UPLOADS_ROOT_UPLOADS, scope, 1, maxDepth),
 			},
 			{
 				name: UPLOADS_ROOT_MEDIA,
 				relPath: UPLOADS_ROOT_MEDIA,
+				diskPath: DIRS.media,
 				kind: "directory",
 				category: "directory",
 				mtimeMs: medStat.mtimeMs,
-				children: scanDirRecursive(mediaAbs, UPLOADS_ROOT_MEDIA, scope, 1, maxDepth),
+				protected: true,
+				children: scanDirRecursive(cwdAbs, mediaAbs, UPLOADS_ROOT_MEDIA, scope, 1, maxDepth),
 			},
 		];
 	}
@@ -373,7 +484,13 @@ export function scanFsScopeTree(cwd: string, scope: FsScope, maxDepth = 8): FsTr
 	if (scope.kind === "chat") {
 		reconcileChatMemoryIndex(rootAbs);
 	}
-	return scanDirRecursive(rootAbs, "", scope, 0, maxDepth);
+	let cardMainFileName: string | undefined;
+	if (scope.kind === "card") {
+		const cardRef = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
+		const space = resolveCardSpace(cwd, cardRef);
+		cardMainFileName = space ? basename(space.cardFile) : undefined;
+	}
+	return scanDirRecursive(cwdAbs, rootAbs, "", scope, 0, maxDepth, cardMainFileName);
 }
 
 /** 读取文本文件（超 512KB 安全截断） */
@@ -413,26 +530,44 @@ function atomicWriteBuffer(filePath: string, data: Buffer): void {
 	try {
 		renameSync(tmp, filePath);
 	} catch {
-		writeFileSync(filePath, data);
-		rmSync(tmp, { force: true });
+		try {
+			writeFileSync(filePath, data);
+		} finally {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				/* ignore */
+			}
+		}
 	}
 }
 
-/** 写入或新建文本文件 */
+/** 写入或新建文本文件（createOnly=true 时若文件已存在则拒绝，避免新建同名清空原文件） */
 export function writeFsFile(
 	cwd: string,
 	scope: FsScope,
 	relPath: string,
 	content: string,
+	opts?: { createOnly?: boolean },
 ): { relPath: string; sizeBytes: number } {
-	const resolved = resolveFsScopeTarget(cwd, scope, relPath);
+	const resolved = resolveFsScopeTarget(cwd, scope, relPath, { requireExistingChat: true });
 	if (!resolved.relPath) throw new Error("缺少文件路径");
 	if (scope.kind === "uploads" && (resolved.relPath === UPLOADS_ROOT_UPLOADS || resolved.relPath === UPLOADS_ROOT_MEDIA)) {
 		throw new Error("不能覆写根目录");
 	}
+	if (existsSync(resolved.targetAbs)) {
+		const st = statSync(resolved.targetAbs);
+		if (st.isDirectory()) throw new Error(`目标路径是文件夹：${resolved.relPath}`);
+		if (opts?.createOnly) throw new Error(`文件已存在，未覆盖：${resolved.relPath}`);
+	}
 	const buf = Buffer.from(content, "utf8");
 	atomicWriteBuffer(resolved.targetAbs, buf);
-	if (scope.kind === "chat" && resolved.relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`)) {
+	// 仅新增/修改 记忆/ 下的子文档时补录索引；直接编辑 MEMORY.md 本身时不强行回填刚删掉的条目
+	if (
+		scope.kind === "chat" &&
+		resolved.relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`) &&
+		resolved.relPath.toLowerCase() !== `${CHAT_DOCS_MEMORY_DIR}/${CHAT_MEMORY_INDEX_FILE}`.toLowerCase()
+	) {
 		reconcileChatMemoryIndex(resolved.rootAbs);
 	}
 	return { relPath: resolved.relPath, sizeBytes: buf.byteLength };
@@ -440,7 +575,7 @@ export function writeFsFile(
 
 /** 新建文件夹（支持多级） */
 export function mkdirFsDir(cwd: string, scope: FsScope, relPath: string): { relPath: string } {
-	const resolved = resolveFsScopeTarget(cwd, scope, relPath);
+	const resolved = resolveFsScopeTarget(cwd, scope, relPath, { requireExistingChat: true });
 	if (!resolved.relPath) throw new Error("缺少文件夹路径");
 	mkdirSync(resolved.targetAbs, { recursive: true });
 	return { relPath: resolved.relPath };
@@ -452,15 +587,15 @@ export function renameFsPath(
 	scope: FsScope,
 	fromRel: string,
 	toRel: string,
+	opts?: { activeSessionFile?: string },
 ): { fromPath: string; toPath: string } {
-	const from = resolveFsScopeTarget(cwd, scope, fromRel);
-	const to = resolveFsScopeTarget(cwd, scope, toRel);
+	const from = resolveFsScopeTarget(cwd, scope, fromRel, { requireExistingChat: true });
+	const to = resolveFsScopeTarget(cwd, scope, toRel, { requireExistingChat: true });
 	if (!from.relPath || !to.relPath) throw new Error("路径不能为空");
-	if (scope.kind === "uploads") {
-		if (from.relPath === UPLOADS_ROOT_UPLOADS || from.relPath === UPLOADS_ROOT_MEDIA) {
-			throw new Error("顶层资料目录不允许重命名");
-		}
-	}
+	const deniedFrom = protectedReason(cwd, scope, from.relPath, opts?.activeSessionFile);
+	if (deniedFrom) throw new Error(deniedFrom);
+	const deniedTo = protectedReason(cwd, scope, to.relPath, opts?.activeSessionFile);
+	if (deniedTo) throw new Error(deniedTo);
 	if (!existsSync(from.targetAbs)) throw new Error(`源文件不存在：${from.relPath}`);
 	if (existsSync(to.targetAbs) && from.targetAbs.toLowerCase() !== to.targetAbs.toLowerCase()) {
 		throw new Error(`目标已存在：${to.relPath}`);
@@ -468,7 +603,7 @@ export function renameFsPath(
 	mkdirSync(dirname(to.targetAbs), { recursive: true });
 	renameSync(from.targetAbs, to.targetAbs);
 	if (scope.kind === "chat" && (from.relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`) || to.relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`))) {
-		reconcileChatMemoryIndex(from.rootAbs);
+		reconcileChatMemoryIndex(from.rootAbs, { pruneMissing: true });
 	}
 	return { fromPath: from.relPath, toPath: to.relPath };
 }
@@ -490,20 +625,26 @@ export function uploadFsBuffer(
 	if (scope.kind === "uploads" && !combined.startsWith(`${UPLOADS_ROOT_UPLOADS}/`) && !combined.startsWith(`${UPLOADS_ROOT_MEDIA}/`)) {
 		combined = `${UPLOADS_ROOT_UPLOADS}/${combined}`;
 	}
-	const resolved = resolveFsScopeTarget(cwd, scope, combined);
+	const resolved = resolveFsScopeTarget(cwd, scope, combined, { requireExistingChat: true });
 	atomicWriteBuffer(resolved.targetAbs, data);
 	return { relPath: resolved.relPath, sizeBytes: data.byteLength };
 }
 
 /** 删除文件或文件夹 */
-export function deleteFsEntry(cwd: string, scope: FsScope, relPath: string): { relPath: string } {
-	const resolved = resolveFsScopeTarget(cwd, scope, relPath);
-	if (!resolved.relPath) throw new Error("不允许删除根目录");
-	if (scope.kind === "uploads" && (resolved.relPath === UPLOADS_ROOT_UPLOADS || resolved.relPath === UPLOADS_ROOT_MEDIA)) {
-		throw new Error("顶层资料目录不允许删除");
-	}
+export function deleteFsEntry(
+	cwd: string,
+	scope: FsScope,
+	relPath: string,
+	opts?: { activeSessionFile?: string },
+): { relPath: string } {
+	const resolved = resolveFsScopeTarget(cwd, scope, relPath, { requireExistingChat: true });
+	const denied = protectedReason(cwd, scope, resolved.relPath, opts?.activeSessionFile);
+	if (denied) throw new Error(denied);
 	if (!existsSync(resolved.targetAbs)) return { relPath: resolved.relPath };
 	rmSync(resolved.targetAbs, { recursive: true, force: true });
+	if (scope.kind === "chat" && resolved.relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`)) {
+		reconcileChatMemoryIndex(resolved.rootAbs, { pruneMissing: true });
+	}
 	return { relPath: resolved.relPath };
 }
 
@@ -514,16 +655,33 @@ export function openPathInOs(targetAbs: string): { path: string; revealedFile: b
 	const st = statSync(abs);
 	const isFile = st.isFile();
 	if (process.platform === "win32") {
-		const args = isFile ? [`/select,${abs}`] : [abs];
-		const child = spawn("explorer.exe", args, { detached: true, stdio: "ignore", windowsVerbatimArguments: false });
+		// Windows explorer.exe 对带空格路径的 `/select,"..."` 需要原样传参，否则整段加引号会打不开目标文件
+		const safeAbs = abs.replace(/"/g, "");
+		const args = isFile ? [`/select,"${safeAbs}"`] : [abs];
+		const child = spawn("explorer.exe", args, {
+			detached: true,
+			stdio: "ignore",
+			windowsVerbatimArguments: isFile,
+		});
+		child.on("error", () => {});
 		child.unref();
 	} else if (process.platform === "darwin") {
 		const args = isFile ? ["-R", abs] : [abs];
 		const child = spawn("open", args, { detached: true, stdio: "ignore" });
+		child.on("error", () => {});
 		child.unref();
 	} else {
+		// 无头 Linux / Docker 容器通常既无图形会话也无 xdg-open，提前给出明确提示避免子进程 ENOENT 崩溃
+		if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+			throw new Error("当前运行环境（无图形桌面 / Docker 容器）不支持打开系统文件管理器");
+		}
+		const probe = spawnSync("which", ["xdg-open"], { stdio: "ignore" });
+		if (probe.status !== 0) {
+			throw new Error("当前系统未安装 xdg-open，无法打开系统文件管理器");
+		}
 		const dirToOpen = isFile ? dirname(abs) : abs;
 		const child = spawn("xdg-open", [dirToOpen], { detached: true, stdio: "ignore" });
+		child.on("error", () => {});
 		child.unref();
 	}
 	return { path: abs, revealedFile: isFile };

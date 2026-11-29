@@ -43,13 +43,13 @@ function invalidateAfterWrite(writePath: string): void {
 		},
 		// 换卡 / 卡详情写：必须连带清 cardfront 与 lorebooks（目标卡若保存过世界书选择会自动切换）
 		{ test: /^\/api\/cardfront/, prefixes: ["/api/cardfront"] },
-		{ test: /^\/api\/cards?/, prefixes: ["/api/card", "/api/cards", "/api/cardfront", "/api/card-agents", "/api/rules", "/api/lorebooks", "/api/lorebook", "/api/config", "/api/fs"] },
+		{ test: /^\/api\/cards?/, prefixes: ["/api/card", "/api/cards", "/api/cardfront", "/api/card-agents", "/api/rules", "/api/lorebooks", "/api/lorebook", "/api/personas", "/api/config", "/api/fs"] },
 		{ test: /^\/api\/persona/, prefixes: ["/api/personas", "/api/config"] },
 		// 挂载/改书 ⇒ 卡档案里的（世界书·…）镜像条目随之重写；装载/拨开关 ⇒ （预设）条目落进卡文件——两份文件的缓存一起失效
 		{ test: /^\/api\/lorebook/, prefixes: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents", "/api/rules", "/api/fs"] },
 		{ test: /^\/api\/preset/, prefixes: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules", "/api/fs"] },
 		{ test: /^\/api\/mcp/, prefixes: ["/api/mcp"] },
-		{ test: /^\/api\/skills/, prefixes: ["/api/skills", "/api/stage-skills", "/api/fs"] },
+		{ test: /^\/api\/(?:stage-)?skills/, prefixes: ["/api/skills", "/api/stage-skills", "/api/fs"] },
 		{ test: /^\/api\/memory/, prefixes: ["/api/memory", "/api/fs"] },
 		{ test: /^\/api\/agent-/, prefixes: ["/api/agent-config", "/api/agent-profiles", "/api/models"] },
 		{ test: /^\/api\/models/, prefixes: ["/api/models", "/api/agent-config"] },
@@ -57,7 +57,7 @@ function invalidateAfterWrite(writePath: string): void {
 		{ test: /^\/api\/config/, prefixes: ["/api/config", "/api/commands", "/api/rules"] },
 		{ test: /^\/api\/chats/, prefixes: ["/api/chats", "/api/fs"] },
 		{ test: /^\/api\/sessions/, prefixes: ["/api/sessions", "/api/fs"] },
-		{ test: /^\/api\/fs/, prefixes: ["/api/fs", "/api/chats", "/api/uploads", "/api/story", "/api/card-agents", "/api/rules"] },
+		{ test: /^\/api\/fs/, prefixes: ["/api/fs", "/api/chats", "/api/uploads", "/api/story", "/api/card-agents", "/api/rules", "/api/stage-skills", "/api/skills"] },
 		{ test: /^\/api\/backup/, prefixes: [] },
 		{ test: /^\/api\/upload/, prefixes: ["/api/uploads", "/api/fs"] },
 	];
@@ -147,7 +147,7 @@ export async function apiGet<T>(path: string, opts?: { bypassCache?: boolean }):
 export function apiGetCacheClearForPanel(panelId: string): void {
 	const map: Record<string, string[]> = {
 		// 角色板块＝卡库 + 用户角色两页签，刷新一次清两边
-		roles: ["/api/card", "/api/cards", "/api/cardfront", "/api/personas", "/api/config", "/api/lorebooks"],
+		roles: ["/api/card", "/api/cards", "/api/cardfront", "/api/personas", "/api/config", "/api/lorebooks", "/api/fs"],
 		card: ["/api/card", "/api/cards", "/api/cardfront", "/api/lorebooks"],
 		lorebook: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents"],
 		persona: ["/api/personas", "/api/config"],
@@ -383,6 +383,7 @@ export interface LoreEntryView {
 /** 写回世界书源文件的条目补丁 */
 export interface LoreEntryPatchBody {
 	fingerprint: string;
+	path?: string;
 	constant?: boolean;
 	order?: number;
 	keys?: string[];
@@ -689,11 +690,13 @@ export type FsFileCategory = "directory" | "markdown" | "text" | "image" | "vide
 export interface FsTreeNode {
 	name: string;
 	relPath: string;
+	diskPath?: string;
 	kind: "file" | "directory";
 	category: FsFileCategory;
 	sizeBytes?: number;
 	mtimeMs: number;
 	hotInject?: boolean;
+	protected?: boolean;
 	children?: FsTreeNode[];
 }
 
@@ -731,6 +734,7 @@ export interface FsCardChatsResponse {
 export interface FsTreeResponse {
 	ok: true;
 	scope: FsScope;
+	rootRelPath?: string;
 	tree: FsTreeNode[];
 }
 
@@ -769,14 +773,62 @@ export const fsTree = (scope: FsScope) =>
 export const fsReadFile = (scope: FsScope, relPath: string) =>
 	apiGet<FsFileResponse>(`/api/fs/file?${buildFsQuery(scope, { path: relPath })}`);
 
-export const fsWriteFile = (scope: FsScope, relPath: string, content: string) =>
+export const fsWriteFile = (
+	scope: FsScope,
+	relPath: string,
+	content: string,
+	opts?: { createOnly?: boolean },
+) =>
 	apiPut<{ ok: true; relPath: string; sizeBytes: number }>("/api/fs/file", {
 		scope: scope.kind,
 		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
 		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
 		path: relPath,
 		content,
+		...(opts?.createOnly ? { createOnly: true } : {}),
 	});
+
+/** 计算前端文件树节点对应的真实相对数据根路径（与后端沙箱解析规则 100% 对齐） */
+export function formatFsDiskPath(
+	scope: FsScope,
+	relPath: string,
+	rootRelPath?: string,
+	nodeDiskPath?: string,
+): string {
+	if (nodeDiskPath && nodeDiskPath.trim()) return nodeDiskPath.trim();
+	const clean = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	if (scope.kind === "uploads") {
+		if (!clean || clean === "uploads") return ".liyuan-uploads";
+		if (clean === "media") return ".liyuan-media";
+		if (clean.startsWith("uploads/")) return `.liyuan-uploads/${clean.slice("uploads/".length)}`;
+		if (clean.startsWith("media/")) return `.liyuan-media/${clean.slice("media/".length)}`;
+		return `.liyuan-uploads/${clean}`;
+	}
+	const root = rootRelPath?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	if (root) return clean ? `${root}/${clean}` : root;
+	if (scope.kind === "card") {
+		const folder = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
+		return clean ? `${folder}/${clean}` : folder;
+	}
+	return clean;
+}
+
+const CLIENT_IMAGE_EXTS = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
+const CLIENT_VIDEO_EXTS = /\.(mp4|mov|webm|mkv|m4v)$/i;
+const CLIENT_AUDIO_EXTS = /\.(mp3|wav|m4a|ogg|opus|aac|flac)$/i;
+const CLIENT_MD_EXTS = /\.(md|markdown)$/i;
+const CLIENT_TEXT_EXTS = /\.(txt|json|jsonl|yaml|yml|toml|srt|vtt|csv|tsv|xml|html|htm|css|js|mjs|cjs|ts|tsx|jsx|py|sh|ps1|bat|ini|cfg|log|ejs)$/i;
+
+/** 前端按扩展名立即归类文件，避免首帧等待 fsTree 时把图片/视频误挂到文本编辑器 */
+export function classifyFsCategoryClient(relPath: string): FsFileCategory {
+	const name = relPath.split("/").pop() ?? relPath;
+	if (CLIENT_MD_EXTS.test(name)) return "markdown";
+	if (CLIENT_IMAGE_EXTS.test(name)) return "image";
+	if (CLIENT_VIDEO_EXTS.test(name)) return "video";
+	if (CLIENT_AUDIO_EXTS.test(name)) return "audio";
+	if (CLIENT_TEXT_EXTS.test(name)) return "text";
+	return "other";
+}
 
 export const fsMkdir = (scope: FsScope, relPath: string) =>
 	apiPost<{ ok: true; relPath: string }>("/api/fs/mkdir", {

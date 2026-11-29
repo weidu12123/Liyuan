@@ -202,4 +202,7 @@ export const rest: Record<string, string> = {
 	"未知接口：{route}": "Unknown endpoint: {route}",
 	"角色卡不存在": "Character card not found",
 	"缺少文件名": "Missing file name",
+	"新建 {name}": "Created {name}",
+	"重命名 {from} → {to}": "Renamed {from} → {to}",
+	"导入 {name}": "Imported {name}",
 };

@@ -20,7 +20,7 @@ import {
 } from "../api.ts";
 import { IconBot, IconCheck, IconClose, IconPersona, IconPlus, IconSearch, IconTrash } from "./icons.tsx";
 import { AvatarCropModal } from "./AvatarCropModal.tsx";
-import { bumpWatchPanels, ConfirmButton, PanelStatus, Toggle, useAction, usePanelData } from "./kit.tsx";
+import { bumpAvatarBust, bumpWatchPanels, ConfirmButton, PanelStatus, Toggle, useAction, useAvatarBust, usePanelData } from "./kit.tsx";
 import { sortAssetItems, useAssetSort } from "../assetSort.ts";
 import { t } from "../i18n/index.ts";
 
@@ -37,6 +37,8 @@ function PersonaAvatar({
 	bust?: number;
 	size?: "sm" | "md" | "lg";
 }) {
+	const globalBust = useAvatarBust();
+	const effectiveBust = bust ?? globalBust;
 	const cls =
 		size === "lg"
 			? "persona-avatar persona-avatar-lg"
@@ -46,7 +48,7 @@ function PersonaAvatar({
 	if (p.avatar) {
 		return (
 			<span className={`${cls} has-img`} aria-hidden="true">
-				<img src={personaAvatarUrl(p.id, bust)} alt="" />
+				<img src={personaAvatarUrl(p.id, effectiveBust)} alt="" />
 			</span>
 		);
 	}
@@ -369,6 +371,7 @@ export function PersonaEditorPane({
 			if (!res.ok || resData.error) throw new Error(resData.error || t("上传失败（HTTP {status}）", { status: res.status }));
 			setCropFile(null);
 			setAvatarBust(Date.now());
+			bumpAvatarBust();
 			syncAll();
 			toast("info", t("头像已更新"));
 		} catch (e) {
@@ -383,6 +386,7 @@ export function PersonaEditorPane({
 			if (!persona) return;
 			await apiDelete(`/api/personas/avatar?id=${encodeURIComponent(persona.id)}`);
 			setAvatarBust(Date.now());
+			bumpAvatarBust();
 			syncAll();
 		}, t("已清除头像"));
 
@@ -1154,9 +1158,12 @@ export function BtwEditorPane({
 			reloadConfig();
 		}, t("已保存"));
 
-	const applyTemplate = (tpl: { name: string; content: string }) =>
+	const applyTemplate = (tpl: { id?: string; name: string; content: string }) =>
 		run(async () => {
-			await apiPut("/api/config", { btwPersona: tpl.content });
+			await apiPut("/api/config", {
+				btwPersona: tpl.content,
+				...(tpl.id ? { btwTemplateId: tpl.id } : {}),
+			});
 			reloadConfig();
 		}, t("已切换助手性格：{name}", { name: tpl.name }));
 
@@ -1193,6 +1200,7 @@ export function BtwEditorPane({
 			const nextBust = Date.now();
 			setCropFile(null);
 			setAvatarBust(nextBust);
+			bumpAvatarBust();
 			reloadConfig();
 			onProfileChange?.({ name: btwName, avatar: resData.avatar || "assets/personas/__btw__.png", bust: nextBust });
 			toast("info", t("头像已更新"));
@@ -1208,6 +1216,7 @@ export function BtwEditorPane({
 			await apiDelete("/api/personas/avatar?id=__btw__");
 			const nextBust = Date.now();
 			setAvatarBust(nextBust);
+			bumpAvatarBust();
 			reloadConfig();
 			onProfileChange?.({ name: btwName, avatar: undefined, bust: nextBust });
 		}, t("已清除头像"));

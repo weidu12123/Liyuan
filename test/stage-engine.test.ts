@@ -714,7 +714,7 @@ test("台前工具面：无 conversation_mode、无世界书写族；主模型�
 		for (const gone of ["conversation_mode", "lorebook_write", "lorebook_update", "lorebook_delete", "lorebook_create", "write", "edit", "bash", "card_project"]) {
 			assert.ok(!seen.includes(gone), `台上不该有 ${gone}`);
 		}
-		for (const kept of ["read", "ls", "lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount", "memory_search", "memory_read", "memory_list", "memory_add", "memory_delete", "card_read", "world_state_get", "worldline_list", "worldline_store", "panel_write", "panel_read", "panel_close", "draft_write", "previous_draft_edit", "ask"]) {
+		for (const kept of ["read", "ls", "grep", "find", "lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount", "memory_search", "memory_read", "memory_list", "memory_add", "memory_delete", "card_read", "world_state_get", "worldline_list", "worldline_store", "panel_write", "panel_read", "panel_close", "draft_write", "previous_draft_edit", "ask"]) {
 			assert.ok(seen.includes(kept), `台上应当有 ${kept}`);
 		}
 	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }

@@ -26,6 +26,7 @@ import {
 import {
 	attachmentUrl,
 	buildAttachmentLine,
+	isAttachPath,
 	splitAttachments,
 	toAttachmentView,
 	type AttachmentView,
@@ -2695,17 +2696,17 @@ export default function App() {
 
 	const handleQuoteFsRef = useCallback(
 		(scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => {
-			if (scope.kind === "uploads" && kind === "file") {
-				const mapped = formatFsDiskPath(scope, relPath, undefined, diskPath);
-				const name = relPath.split("/").pop() || relPath;
-				setPending((prev) =>
-					prev.some((x) => x.file === mapped) ? prev : [...prev, { ...toAttachmentView(mapped), size: "" }],
-				);
-				pushToast("info", t("已附到待发送：{name}", { name }));
-				return;
-			}
 			const resolved = formatFsDiskPath(scope, relPath, undefined, diskPath);
 			const suffix = kind === "directory" && !resolved.endsWith("/") ? `${resolved}/` : resolved;
+			const name = relPath.split("/").pop() || resolved.split("/").pop() || resolved;
+			if (isAttachPath(suffix)) {
+				setPending((prev) =>
+					prev.some((x) => x.file === suffix) ? prev : [...prev, { ...toAttachmentView(suffix), size: "" }],
+				);
+				pushToast("info", t("已附到待发送：{name}", { name }));
+				requestAnimationFrame(() => inputRef.current?.focus());
+				return;
+			}
 			const token = `@${suffix} `;
 			setInput((prev) => (prev && !prev.endsWith(" ") && !prev.endsWith("\n") ? `${prev} ${token}` : `${prev}${token}`));
 			pushToast("info", t("已引用路径到输入框：{path}", { path: suffix }));
@@ -4565,7 +4566,11 @@ export default function App() {
 							<div className="composer-shell attach-row">
 								{pending.map((p) => (
 									<span key={p.file} className="attach-chip" title={`${p.file}（${p.size}）`}>
-										{p.image ? <img className="attach-thumb" src={attachmentUrl(p)} alt={p.label} /> : <span className="file-ext">{(p.name.split(".").pop() ?? "?").toUpperCase()}</span>}
+										{p.image ? (
+											<img className="attach-thumb" src={attachmentUrl(p)} alt={p.label} />
+										) : (
+											<span className="file-ext">{p.directory ? "DIR" : (p.name.split(".").pop() ?? "?").toUpperCase()}</span>
+										)}
 										<span className="attach-label">{p.label}</span>
 										<button
 											className="attach-x"

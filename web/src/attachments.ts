@@ -14,8 +14,10 @@ export interface AttachmentView {
 	/** 显示名 */
 	label: string;
 	image: boolean;
+	/** 是否目录引用 */
+	directory?: boolean;
 	/** 来源目录 */
-	kind: "upload" | "media";
+	kind: "upload" | "media" | "card";
 }
 
 // 附件清单是写进消息正文尾行的协议标记，不是界面文案（解析历史消息也靠它）
@@ -23,41 +25,76 @@ const PREFIX = "（附件："; // i18n-ignore
 const SUFFIX = "）";
 export const UPLOAD_DIR = ".liyuan-uploads/";
 export const MEDIA_DIR = ".liyuan-media/";
+export const CARDS_DIR = "cards/";
 /** 历史消息兼容 */
 export const UPLOAD_DIR_LEGACY = ".rp-uploads/";
 export const MEDIA_DIR_LEGACY = ".rp-media/";
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
+const CHAT_ROOT_DIRS = new Set(["扮演对话", "写作对话", "对话"]); // i18n-ignore
 
 export function isAttachPath(file: string): boolean {
+	if (!file || file.includes("..")) return false;
 	return (
 		file.startsWith(UPLOAD_DIR) ||
 		file.startsWith(MEDIA_DIR) ||
 		file.startsWith(UPLOAD_DIR_LEGACY) ||
-		file.startsWith(MEDIA_DIR_LEGACY)
+		file.startsWith(MEDIA_DIR_LEGACY) ||
+		file.startsWith(CARDS_DIR)
 	);
 }
 
 export function toAttachmentView(file: string): AttachmentView {
-	let name = file;
+	const directory = file.endsWith("/");
+	const clean = directory ? file.slice(0, -1) : file;
+	let name = clean;
 	let kind: AttachmentView["kind"] = "upload";
-	if (file.startsWith(UPLOAD_DIR) || file.startsWith(UPLOAD_DIR_LEGACY)) {
-		name = file.startsWith(UPLOAD_DIR) ? file.slice(UPLOAD_DIR.length) : file.slice(UPLOAD_DIR_LEGACY.length);
+	if (clean.startsWith(UPLOAD_DIR) || clean.startsWith(UPLOAD_DIR_LEGACY)) {
+		name = clean.startsWith(UPLOAD_DIR) ? clean.slice(UPLOAD_DIR.length) : clean.slice(UPLOAD_DIR_LEGACY.length);
 		kind = "upload";
-	} else if (file.startsWith(MEDIA_DIR) || file.startsWith(MEDIA_DIR_LEGACY)) {
-		name = file.startsWith(MEDIA_DIR) ? file.slice(MEDIA_DIR.length) : file.slice(MEDIA_DIR_LEGACY.length);
+	} else if (clean.startsWith(MEDIA_DIR) || clean.startsWith(MEDIA_DIR_LEGACY)) {
+		name = clean.startsWith(MEDIA_DIR) ? clean.slice(MEDIA_DIR.length) : clean.slice(MEDIA_DIR_LEGACY.length);
 		kind = "media";
+	} else if (clean.startsWith(CARDS_DIR)) {
+		name = clean.slice(CARDS_DIR.length);
+		kind = "card";
 	}
+	const base = name.split("/").pop() || name;
+	const labelBase = kind === "upload" ? base.replace(/^\d{8}-\d{6}-/, "") : base;
 	return {
 		file,
 		name,
-		label: kind === "upload" ? name.replace(/^\d{8}-\d{6}-/, "") : name,
-		image: IMAGE_RE.test(name),
+		label: directory ? `${labelBase}/` : labelBase,
+		image: !directory && IMAGE_RE.test(base),
+		...(directory ? { directory: true } : {}),
 		kind,
 	};
 }
 
-/** 附件 HTTP 地址（与 static 托管一致） */
+/** 附件 HTTP 地址（与 static / fs raw 托管一致） */
 export function attachmentUrl(a: AttachmentView): string {
+	if (a.directory) return "";
+	if (a.kind === "card" || a.file.startsWith(CARDS_DIR)) {
+		const rel = a.file.startsWith(CARDS_DIR) ? a.file.slice(CARDS_DIR.length) : a.name;
+		const segs = rel.split("/").filter(Boolean);
+		if (segs.length >= 4 && CHAT_ROOT_DIRS.has(segs[1]!)) {
+			const params = new URLSearchParams({
+				scope: "chat",
+				card: segs[0]!,
+				chatId: segs[2]!,
+				path: segs.slice(3).join("/"),
+			});
+			return `/api/fs/raw?${params.toString()}`;
+		}
+		if (segs.length >= 2) {
+			const params = new URLSearchParams({
+				scope: "card",
+				card: segs[0]!,
+				path: segs.slice(1).join("/"),
+			});
+			return `/api/fs/raw?${params.toString()}`;
+		}
+		return "";
+	}
 	const encoded = a.name.split("/").map(encodeURIComponent).join("/");
 	if (a.kind === "media" || a.file.startsWith(MEDIA_DIR)) {
 		return `/media/${encoded}`;

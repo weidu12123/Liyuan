@@ -966,7 +966,12 @@ export function Bubble({
 										<ZoomImg src={attachmentUrl(a)} alt={a.label} title={a.file} />
 									</span>
 								) : (
-									<a key={a.file} href={attachmentUrl(a)} target="_blank" rel="noreferrer" className="file-chip" title={a.file}>
+									a.directory || !attachmentUrl(a) ? (
+										<span key={a.file} className="file-chip" title={a.file}>
+											<span className="file-ext">{a.directory ? "DIR" : (a.name.split(".").pop() ?? "?").toUpperCase()}</span>
+											{a.label}
+										</span>
+									) : <a key={a.file} href={attachmentUrl(a)} target="_blank" rel="noreferrer" className="file-chip" title={a.file}>
 										<span className="file-ext">{(a.name.split(".").pop() ?? "?").toUpperCase()}</span>
 										{a.label}
 									</a>

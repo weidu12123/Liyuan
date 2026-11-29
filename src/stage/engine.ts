@@ -1208,7 +1208,7 @@ export class StageEngine {
 				...mediaTools, ...mcpTools,
 				...authoringTools(config.language, cardDeps),
 			] : [];
-			const rpReadNative = nativeNames.filter((n) => n === "read" || n === "ls");
+			const rpReadNative = nativeNames.filter((n) => NATIVE_TOOL_ACCESS[n as keyof typeof NATIVE_TOOL_ACCESS] === "read");
 			rpNames = [...new Set([...rpTools.map((t) => t.name), ...rpReadNative])];
 			agentNames = [...new Set([...agentTools.map((t) => t.name), ...nativeNames])];
 			tools = [...new Map([...agentTools, ...rpTools].map((t) => [t.name, t])).values()];

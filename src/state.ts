@@ -7,9 +7,55 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { getUiLocale } from "./i18n/index.ts";
 import { readJsonFile } from "./jsonio.ts";
+import { applyMvuPatch } from "./mvu.ts";
 import type { CharacterState, StateRoster, WorldState } from "./types.ts";
 
-const TOP_KEYS = ["time", "location", "characters", "inventory", "flags", "plot_threads"] as const;
+const TOP_KEYS = [
+	"time",
+	"location",
+	"characters",
+	"inventory",
+	"flags",
+	"plot_threads",
+	"roster",
+	"mvu_patch",
+	"mvu_delete",
+	"mvu",
+	"panel_vars",
+] as const;
+
+/** 按点路径从 MVU 状态树删除指定键（缺段安全跳过） */
+function deleteMvuPaths(
+	tree: Record<string, unknown>,
+	paths: string[],
+	en: boolean,
+): { tree: Record<string, unknown>; applied: string[]; warnings: string[] } {
+	const next = structuredClone(tree);
+	const applied: string[] = [];
+	const warnings: string[] = [];
+	for (const rawPath of paths) {
+		const segs = rawPath.split(".").map((s) => s.trim()).filter(Boolean);
+		if (segs.length === 0) continue;
+		let cursor: Record<string, unknown> = next;
+		let found = true;
+		for (let i = 0; i < segs.length - 1; i++) {
+			const cur = cursor[segs[i]!];
+			if (!cur || typeof cur !== "object" || Array.isArray(cur)) {
+				found = false;
+				break;
+			}
+			cursor = cur as Record<string, unknown>;
+		}
+		const leaf = segs[segs.length - 1]!;
+		if (found && Object.prototype.hasOwnProperty.call(cursor, leaf)) {
+			delete cursor[leaf];
+			applied.push(en ? `mvu.${segs.join(".")} removed` : `mvu.${segs.join(".")} 已移除`);
+		} else {
+			warnings.push(en ? `mvu.${segs.join(".")} not found; skipped` : `mvu.${segs.join(".")} 不存在，已跳过`);
+		}
+	}
+	return { tree: next, applied, warnings };
+}
 
 export function defaultState(): WorldState {
 	return {
@@ -260,6 +306,66 @@ export function applyPatch(state: WorldState, patch: Record<string, unknown>): P
 					}
 					next.roster = roster;
 				} else warnings.push(en ? "roster must be an object; ignored" : "roster 需要对象，已忽略");
+				break;
+			}
+			case "mvu_patch": {
+				if (value && typeof value === "object" && !Array.isArray(value)) {
+					const base = next.mvu && typeof next.mvu === "object" && !Array.isArray(next.mvu) ? next.mvu : {};
+					const mv = applyMvuPatch(base, value as Record<string, unknown>);
+					next.mvu = mv.tree;
+					for (const a of mv.applied) applied.push(`mvu.${a}`);
+					for (const w of mv.warnings) warnings.push(w);
+				} else {
+					warnings.push(en ? "mvu_patch must be an object; ignored" : "mvu_patch 需要对象，已忽略");
+				}
+				break;
+			}
+			case "mvu_delete": {
+				if (Array.isArray(value)) {
+					const paths = value.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+					const base = next.mvu && typeof next.mvu === "object" && !Array.isArray(next.mvu) ? next.mvu : {};
+					const del = deleteMvuPaths(base, paths, en);
+					next.mvu = del.tree;
+					applied.push(...del.applied);
+					warnings.push(...del.warnings);
+				} else {
+					warnings.push(en ? "mvu_delete must be a string array; ignored" : "mvu_delete 需要路径字符串数组，已忽略");
+				}
+				break;
+			}
+			case "mvu": {
+				if (value && typeof value === "object" && !Array.isArray(value)) {
+					next.mvu = structuredClone(value as Record<string, unknown>);
+					applied.push(en ? "mvu updated" : "mvu 已更新");
+				} else {
+					warnings.push(en ? "mvu must be an object; ignored" : "mvu 需要对象，已忽略");
+				}
+				break;
+			}
+			case "panel_vars": {
+				if (value && typeof value === "object" && !Array.isArray(value)) {
+					const panelData: Record<string, Record<string, unknown>> = next.panelData
+						? structuredClone(next.panelData)
+						: {};
+					for (const [panelName, flat] of Object.entries(value as Record<string, unknown>)) {
+						if (!flat || typeof flat !== "object" || Array.isArray(flat)) {
+							warnings.push(
+								en
+									? `panel_vars.${panelName} must be an object; ignored`
+									: `panel_vars.${panelName} 需要对象，已忽略`,
+							);
+							continue;
+						}
+						const before = panelData[panelName] ?? {};
+						const pv = applyMvuPatch(before, flat as Record<string, unknown>);
+						panelData[panelName] = pv.tree;
+						for (const a of pv.applied) applied.push(`panel.${panelName}.${a}`);
+						for (const w of pv.warnings) warnings.push(w);
+					}
+					next.panelData = panelData;
+				} else {
+					warnings.push(en ? "panel_vars must be an object; ignored" : "panel_vars 需要对象，已忽略");
+				}
 				break;
 			}
 			default:

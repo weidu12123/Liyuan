@@ -2071,6 +2071,65 @@ test("引擎：uiLanguage=en 下真实送模链路（主请求+工具+场记+活
 	}
 });
 
+test("Issue #18：旁路助手 btwToolkit 可调用 world_state_update 修改标准字段与 mvu.任务栏，且扮演主模型不暴露该工具", async () => {
+	const { cwd, sm } = makeStage();
+	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+	const stateFile = join(cwd, "state.json");
+	try {
+		sm.appendCustomEntry("rp-state", {
+			time: "午后",
+			location: "罗玛利亚城门",
+			characters: {},
+			inventory: [],
+			flags: {},
+			plot_threads: [],
+			mvu: {
+				任务栏: {
+					初入罗玛利亚: {
+						伪装名: ["进城补给", "伪装名"],
+						状态: ["进行中", "进行中/已完成"],
+					},
+				},
+			},
+		});
+		const mainToolsSeen: string[][] = [];
+		reg.setResponses([
+			(ctx) => {
+				mainToolsSeen.push(((ctx.tools ?? []) as Array<{ name: string }>).map((t) => t.name));
+				return fauxAssistantMessage("城门守卫挥手放行。");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		const engine = await makePiEngine({
+			...piDeps(cwd, sm, reg.getModel("faux-rp")),
+			getStateFile: () => stateFile,
+		});
+
+		// 1. 旁路助手工具集包含 world_state_update，且能直接改 mvu.任务栏并落盘+写树
+		const kit = engine.btwToolkit();
+		assert.ok(kit.tools.some((t) => t.name === "world_state_update"), "旁路助手工具清单应包含 world_state_update");
+		const res = await kit.execute("world_state_update", "call-btw-1", {
+			location: "冒险者公会",
+			mvu_patch: { "任务栏.初入罗玛利亚.状态": "已完成" },
+		});
+		assert.equal(res.isError, false);
+		const afterBranch = stateFromBranch(sm.getBranch() as never);
+		assert.equal(afterBranch.location, "冒险者公会");
+		assert.deepEqual((afterBranch.mvu as any).任务栏.初入罗玛利亚.状态, ["已完成", "进行中/已完成"]);
+		const afterDisk = JSON.parse(readFileSync(stateFile, "utf8"));
+		assert.deepEqual(afterDisk.mvu.任务栏.初入罗玛利亚.状态, ["已完成", "进行中/已完成"]);
+
+		// 2. 扮演主模型仍不暴露 world_state_update（铁律：主模型不自己记账）
+		await engine.performTurn("我走进城门。");
+		assert.equal(mainToolsSeen.length, 1);
+		assert.equal(mainToolsSeen[0]!.includes("world_state_update"), false, "扮演主模型不得暴露 world_state_update");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
 
 
 

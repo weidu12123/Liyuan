@@ -22,8 +22,9 @@ const GITHUB_REPO_URL = "https://github.com/weidu12123/Liyuan";
 export function AboutPanel({ update, onOpenUpdate, toast }: AboutPanelProps) {
 	const [checking, setChecking] = useState(false);
 
-	const currentVersion = update?.currentVersion || "1.6.0";
+	const currentVersion = update?.currentVersion || "";
 	const hasNewVersion =
+		Boolean(currentVersion) &&
 		update?.latestVersion &&
 		update.latestVersion !== currentVersion &&
 		update.phase !== "none";
@@ -65,7 +66,7 @@ export function AboutPanel({ update, onOpenUpdate, toast }: AboutPanelProps) {
 				<div className="about-status-grid">
 					<div className="about-status-row">
 						<span className="about-label">{t("当前版本")}</span>
-						<span className="about-val about-ver-tag">v{currentVersion}</span>
+						<span className="about-val about-ver-tag">{currentVersion ? `v${currentVersion}` : "—"}</span>
 					</div>
 					<div className="about-status-row">
 						<span className="about-label">{t("运行环境")}</span>

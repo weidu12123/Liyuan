@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSrcDoc, looksLikeProgramApp, programViewportHeight, resolveViewportUnits } from "../web/src/frameDoc.ts";
+import {
+	buildSrcDoc,
+	htmlDeclaresDarkColorScheme,
+	looksLikeProgramApp,
+	programViewportHeight,
+	resolveViewportUnits,
+} from "../web/src/frameDoc.ts";
 import { IFRAME_TAVERN_GLOBALS_SNIPPET } from "../web/src/tavernShim.ts";
 
 test("programViewportHeight: 约 78vh 且有上下限", () => {
@@ -180,4 +186,25 @@ test("脚本注入不腐蚀 $ 序列：head 里的垫片(含 minified jQuery 的
 			`${label}：注入的垫片被腐蚀（$ 序列被 String.replace 当替换模式解释）`,
 		);
 	}
+});
+
+test("Issue #23：<body> 省壳远程加载器不套双层 <body> 且注入 MutationObserver 异步高度监测", () => {
+	const loader = "<body><script>$('body').load('https://testingcf.jsdelivr.net/gh/demo/ui/index.html')</script></body>";
+	const doc = buildSrcDoc(loader, true, true);
+	assert.equal((doc.match(/<body\b/gi) ?? []).length, 1, "不应出现双层 <body><body>");
+	assert.ok(doc.includes("MutationObserver"), "应包含 MutationObserver 以便远程 .load() 完成后补测高度");
+	assert.ok(doc.includes("jQuery") || doc.includes("IFRAME") || doc.includes("TavernHelper"), "脚本垫片已就位");
+});
+
+test("Issue #23：htmlDeclaresDarkColorScheme 与暗色模式兜底样式", () => {
+	assert.equal(htmlDeclaresDarkColorScheme('<meta name="color-scheme" content="dark"><div>hi</div>'), true);
+	assert.equal(htmlDeclaresDarkColorScheme('<style>:root{color-scheme:dark}</style><div>hi</div>'), true);
+	assert.equal(htmlDeclaresDarkColorScheme('<meta name="color-scheme" content="light dark"><div>hi</div>'), false);
+	assert.equal(htmlDeclaresDarkColorScheme("<div>plain</div>"), false);
+
+	const darkFrag = buildSrcDoc("<div>血量 80</div>", false, true, undefined, { dark: true });
+	assert.ok(darkFrag.includes("color:#e6dfd7"), "无文档壳片段在暗色模式下应带浅色兜底字色");
+
+	const darkDebug = buildSrcDoc("<div>debug</div>", false, false, undefined, { dark: true });
+	assert.ok(darkDebug.includes("color-scheme:dark") && darkDebug.includes("color:#e6dfd7"), "非 seamless 调试帧应适配暗色");
 });

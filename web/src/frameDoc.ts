@@ -23,8 +23,29 @@ const DOC_ROOT_RE = /^\s*<(?:!doctype\s+html|(?:html|head|body)(?=[\s>]))/i;
  * 判据只问「有没有文档结构根元素」，不按界面标签名列举，故 `<head>` 之外
  * （只写 `<body>`、只写 doctype 的下一张卡）同样落在正确一侧。
  */
-function looksLikeDocument(html: string): boolean {
+/** 这份内容是否自带 HTML 文档结构根元素（<!doctype>/<html>/<head>/<body>） */
+export function looksLikeDocument(html: string): boolean {
 	return DOC_ROOT_RE.test(html);
+}
+
+/**
+ * 检查 HTML 文档自身是否显式声明了纯暗色 color-scheme（含 dark 且不含 light）。
+ * 浏览器规范要求 <iframe> 与内部文档的 color-scheme 同侧才允许透明画布；
+ * 据此让外层 iframe 的 colorScheme 始终与内部文档对齐，避免宿主暗色时 Chrome 强铺不透明白底。
+ */
+export function htmlDeclaresDarkColorScheme(html: string): boolean {
+	if (!html) return false;
+	const metaRe = /<meta\b[^>]*\bname\s*=\s*["']color-scheme["'][^>]*>/gi;
+	let m: RegExpExecArray | null;
+	while ((m = metaRe.exec(html)) !== null) {
+		const cm = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(m[0]);
+		if (cm && /\bdark\b/i.test(cm[1]) && !/\blight\b/i.test(cm[1])) return true;
+	}
+	const cssRe = /\bcolor-scheme\s*:\s*([^;}"']+)/gi;
+	while ((m = cssRe.exec(html)) !== null) {
+		if (/\bdark\b/i.test(m[1]) && !/\blight\b/i.test(m[1])) return true;
+	}
+	return false;
 }
 
 /** 程序卡默认高度：约 78vh，夹在 480–2400（fixed 全屏 UI 不能靠内容盒量高） */
@@ -113,7 +134,15 @@ export function resolveViewportUnits(html: string, viewportPx: number): string {
  */
 const TAVERN_BOX_SIZING = `*{box-sizing:border-box}`;
 
-const LEGACY_BASE_CSS = `html,body{margin:0;padding:0;background:transparent;color:#3f3f3f;` +
+const LEGACY_BASE_CSS_LIGHT =
+	`html,body{margin:0;padding:0;background:transparent;color:#3f3f3f;` +
+	`font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif}` +
+	`img,video{max-width:100%;height:auto}` +
+	`* {box-sizing:border-box}`;
+
+const LEGACY_BASE_CSS_DARK =
+	`:root{color-scheme:dark}` +
+	`html,body{margin:0;padding:0;background:transparent;color:#e6dfd7;` +
 	`font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif}` +
 	`img,video{max-width:100%;height:auto}` +
 	`* {box-sizing:border-box}`;
@@ -124,6 +153,12 @@ const LEGACY_BASE_CSS = `html,body{margin:0;padding:0;background:transparent;col
  */
 const SEAMLESS_FRAGMENT_CSS =
 	`html,body{margin:0;padding:0;background:transparent;` +
+	`white-space:pre-wrap;word-wrap:break-word;overflow-wrap:break-word}` +
+	`img,video{max-width:100%;height:auto;vertical-align:middle}` +
+	TAVERN_BOX_SIZING;
+
+const SEAMLESS_FRAGMENT_CSS_DARK =
+	`html,body{margin:0;padding:0;background:transparent;color:#e6dfd7;` +
 	`white-space:pre-wrap;word-wrap:break-word;overflow-wrap:break-word}` +
 	`img,video{max-width:100%;height:auto;vertical-align:middle}` +
 	TAVERN_BOX_SIZING;
@@ -193,13 +228,18 @@ export const HEIGHT_REPORTER_SNIPPET =
 	`last=h;stable=0;` +
 	`parent.postMessage({liyuanFrameHeight:h,frameId:window.name},"*");` +
 	`}` +
+	`var ro=null;` +
+	`function observeKids(){` +
+	`if(!ro||!document.body)return;` +
+	`var kids=document.body.children;` +
+	`for(var i=0;i<kids.length;i++){if(!isFlowNode(kids[i]))continue;try{ro.observe(kids[i]);}catch(e){}}` +
+	`}` +
 	`if(typeof ResizeObserver!=="undefined"){` +
-	`try{new ResizeObserver(post).observe(document.body);` +
-	`var kids=document.body?document.body.children:[];` +
-	`for(var i=0;i<kids.length;i++){` +
-	`if(!isFlowNode(kids[i]))continue;` +
-	`try{new ResizeObserver(post).observe(kids[i]);}catch(e){}}` +
-	`}catch(e){}` +
+	`try{ro=new ResizeObserver(post);ro.observe(document.body);observeKids();}catch(e){}` +
+	`}` +
+	`/* 兼容 $('body').load(remoteUrl) 异步替换 body 子树后自动补测高度 */` +
+	`if(typeof MutationObserver!=="undefined"&&document.body){` +
+	`try{new MutationObserver(function(){observeKids();post();}).observe(document.body,{childList:true});}catch(e){}` +
 	`}` +
 	`window.addEventListener("load",post);` +
 	`/* 前几秒兜底轮询，之后停掉，避免反馈环长期抖动 */` +
@@ -413,7 +453,13 @@ export const IMPORT_MAP_SNIPPET = `<script type="importmap">${JSON.stringify({
 	},
 })}</script>`;
 
-export function buildSrcDoc(html: string, scripts: boolean, seamless: boolean, viewportPx?: number): string {
+export function buildSrcDoc(
+	html: string,
+	scripts: boolean,
+	seamless: boolean,
+	viewportPx?: number,
+	opts?: { dark?: boolean },
+): string {
 	// 先修用户 HTML 内脚本截断，再注入带真实 </script> 的垫片
 	const raw = escapeScriptEndTags(html.trim());
 	// 静态无痕帧：作者样式里的 vh 折成真窗口高的 px。帧高按内容量，而 vh 的内容高又取决于帧高，
@@ -426,13 +472,21 @@ export function buildSrcDoc(html: string, scripts: boolean, seamless: boolean, v
 	const csp = scripts
 		? SCRIPT_FRAME_CSP
 		: `default-src 'none'; style-src 'unsafe-inline' https: http: data:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob: https: http:`;
-	const seamlessCss = isFull ? (takeover ? TAKEOVER_DOC_CSS : SEAMLESS_DOC_CSS) : SEAMLESS_FRAGMENT_CSS;
+	const dark = opts?.dark === true;
+	const seamlessCss = isFull
+		? takeover
+			? TAKEOVER_DOC_CSS
+			: SEAMLESS_DOC_CSS
+		: dark
+			? SEAMLESS_FRAGMENT_CSS_DARK
+			: SEAMLESS_FRAGMENT_CSS;
+	const legacyCss = dark ? LEGACY_BASE_CSS_DARK : LEGACY_BASE_CSS_LIGHT;
 	// 脚本帧：垫片桥必须先于卡脚本，保证 eventOn / TavernHelper / jQuery / 变量系统在初始化时已存在
 	const bridge = scripts ? IMPORT_MAP_SNIPPET + IFRAME_TAVERN_BRIDGE_SNIPPET + IFRAME_TAVERN_GLOBALS_SNIPPET : "";
 	const head =
 		`<meta charset="utf-8">` +
 		`<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-		`<style>${seamless ? seamlessCss : LEGACY_BASE_CSS}</style>` +
+		`<style>${seamless ? seamlessCss : legacyCss}</style>` +
 		bridge;
 	// 高度：脚本+seamless 用 postMessage；接管型不上报——父页锁视口高不收内容量高，
 	// 上报器与卡内 ResizeObserver 互踩正是「收拢/涨高」乒乓抖动的源头
@@ -450,6 +504,9 @@ export function buildSrcDoc(html: string, scripts: boolean, seamless: boolean, v
 		} else if (/<html[\s>]/i.test(trimmed)) {
 			// 缺 head 时插入，保证 CSP/量高用 CSS（含打断 100vh）能生效
 			withHead = trimmed.replace(/<html([^>]*)>/i, (_m, attrs: string) => `<html${attrs}><head>${head}</head>`);
+		} else if (/^<body(?=[\s>])/i.test(trimmed)) {
+			// 省壳 <body>...</body> 文档（如远程加载器）：直接拼在 <html><head> 后，不套双层 <body>
+			withHead = `<!doctype html><html><head>${head}</head>${trimmed}</html>`;
 		} else {
 			withHead = `<!doctype html><html><head>${head}</head><body>${trimmed}</body></html>`;
 		}

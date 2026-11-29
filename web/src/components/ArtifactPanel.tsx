@@ -14,17 +14,25 @@ import { t } from "../i18n/index.ts";
 import { fillPanelTemplate } from "../../../src/panelTemplate.ts";
 import type { RpPanel } from "../wire.ts";
 
-/** srcdoc 文档头：CSP 锁死一切外部加载（只留内联样式），加一段与主题同调的基础排版 */
-const FRAME_HEAD =
-	`<meta charset="utf-8">` +
-	`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">` +
-	`<style>` +
-	`html,body{margin:0;padding:10px;background:#fff;color:#3f3f3f;` +
-	`font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif}` +
-	`svg{max-width:100%;height:auto;display:block}` +
-	`table{border-collapse:collapse;max-width:100%}td,th{border:1px solid #ddd;padding:4px 10px;text-align:left}` +
-	`img{display:none}` + // CSP 已拦外链图；彻底不显示避免碎图标
-	`</style>`;
+/** srcdoc 文档头：CSP 锁死一切外部加载（只留内联样式），按当前明暗主题给出同调基底 */
+function buildArtifactFrameHead(dark: boolean): string {
+	const bg = dark ? "#1c1917" : "#fff";
+	const fg = dark ? "#e6dfd7" : "#3f3f3f";
+	const bd = dark ? "#3a342e" : "#ddd";
+	const scheme = dark ? "dark" : "light";
+	return (
+		`<meta charset="utf-8">` +
+		`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">` +
+		`<style>` +
+		`:root{color-scheme:${scheme}}` +
+		`html,body{margin:0;padding:10px;background:${bg};color:${fg};` +
+		`font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif}` +
+		`svg{max-width:100%;height:auto;display:block}` +
+		`table{border-collapse:collapse;max-width:100%}td,th{border:1px solid ${bd};padding:4px 10px;text-align:left}` +
+		`img{display:none}` + // CSP 已拦外链图；彻底不显示避免碎图标
+		`</style>`
+	);
+}
 
 const KINDS = ["markdown", "svg", "html"] as const;
 type PanelKind = (typeof KINDS)[number];
@@ -47,6 +55,19 @@ export function ArtifactPanel({
 	);
 	const [saving, setSaving] = useState(false);
 	const [err, setErr] = useState<string | null>(null);
+	const [isDark, setIsDark] = useState(() =>
+		typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark",
+	);
+
+	useEffect(() => {
+		if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+		const root = document.documentElement;
+		const sync = () => setIsDark(root.getAttribute("data-theme") === "dark");
+		sync();
+		const mo = new MutationObserver(sync);
+		mo.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+		return () => mo.disconnect();
+	}, []);
 
 	// 外部 panels 帧更新时：非编辑态跟盘；编辑态不抢草稿
 	useEffect(() => {
@@ -169,7 +190,8 @@ export function ArtifactPanel({
 						className="artifact-frame"
 						title={panel.name}
 						sandbox=""
-						srcDoc={`<!doctype html><html><head>${FRAME_HEAD}</head><body>${shown}</body></html>`}
+						style={{ colorScheme: isDark ? "dark" : "light" }}
+						srcDoc={`<!doctype html><html><head>${buildArtifactFrameHead(isDark)}</head><body>${shown}</body></html>`}
 					/>
 				</div>
 			)}

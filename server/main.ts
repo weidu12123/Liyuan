@@ -475,8 +475,13 @@ const UPDATE_SUPERVISED = process.env.LIYUAN_SUPERVISED === "1";
 const IS_DOCKER = existsSync("/.dockerenv") || process.env.LIYUAN_DOCKER === "1";
 /** 桌面版：升级走安装包，应用内 zip 更新没有启动脚本接盘（docs/PLAN-DESKTOP.md §四） */
 const IS_DESKTOP = process.env.LIYUAN_DESKTOP === "1";
-const pushUpdate = () =>
-	broadcast({ type: "update", update: { ...updateState, supervised: UPDATE_SUPERVISED, dockerDeploy: IS_DOCKER, desktopDeploy: IS_DESKTOP } });
+const updateFramePayload = (): UpdateWire => ({
+	...updateState,
+	supervised: UPDATE_SUPERVISED,
+	dockerDeploy: IS_DOCKER,
+	desktopDeploy: IS_DESKTOP,
+});
+const pushUpdate = () => broadcast({ type: "update", update: updateFramePayload() });
 
 /** 启动后静默检查一次；失败不提示（manual 时才把 error 带给 UI） */
 const runUpdateCheck = async (manual: boolean): Promise<void> => {
@@ -1837,6 +1842,26 @@ const currentModelInfo = (): CurrentModelInfo | null => {
 	};
 };
 
+/** 统一世界状态写入通道（用户面板编辑、EJS 写回与旁路助手 world_state_update 共用）：以分支/磁盘/MVU 初始树权威态为底本，落盘 + 落会话树 + 立即广播 */
+const applyHostStatePatch = (patch: Record<string, unknown>) => {
+	const file = stateFileOf();
+	const r = applyPatch(currentState(), patch);
+	saveState(file, r.state);
+	syncStoryStateFromDisk();
+	try {
+		const branch = session.sessionManager.getBranch() as BranchEntryLike[];
+		const latestOnBranch = stateFromBranch(branch);
+		if (JSON.stringify(latestOnBranch) !== JSON.stringify(r.state)) {
+			session.sessionManager.appendCustomEntry("rp-state", r.state);
+			session.sessionManager.flush();
+		}
+	} catch {
+		// 树不可写时磁盘已落盘，下拍会从盘恢复
+	}
+	broadcast({ type: "state", state: r.state });
+	return r;
+};
+
 const restHost: RestHost = {
 	cwd,
 	isStreaming: () => session.isStreaming,
@@ -2076,12 +2101,9 @@ const restHost: RestHost = {
 		const saved = r.panels[name];
 		return { name: saved.name, kind: saved.kind, updatedAt: saved.updatedAt };
 	},
-	// ---- 世界状态编辑（PLAN-PANELS §2.11）：用户主权 applyPatch，落盘即广播，命令桥收编进树 ----
+	// ---- 世界状态编辑（PLAN-PANELS §2.11）：用户主权与旁路助手统一 applyPatch，落盘 + 落会话树 + 立即广播 ----
 	async applyStatePatch(patch) {
-		const file = stateFileOf();
-		const r = applyPatch(loadState(file), patch);
-		saveState(file, r.state); // fs.watch 自动广播 state 帧
-		syncStoryStateFromDisk();
+		const r = applyHostStatePatch(patch);
 		return { applied: r.applied, warnings: r.warnings };
 	},
 	async refreshState() {
@@ -2778,6 +2800,8 @@ stage = new StageEngine({
 	getThinking: () => session.thinkingLevel,
 	// 场记落盘 → fs.watch 自动广播 state 帧（与扩展/REST 写路径同一条）
 	getStateFile: (sessionId) => stateFileOf(sessionId),
+	getCurrentState: () => currentState(),
+	applyStatePatch: (patch) => applyHostStatePatch(patch),
 	// memory_search 工具：剧情库 + 外部资料库合并取前 6（与扩展侧同一套语义）
 	// 分支隔离与被动召回同源——模型主动检索也不该捞到重roll 掉的那些拍。
 	searchMemory: (sessionId, query) => memorySearchReport(cwd, memoryScopeFor(sessionId), query, branchNodeIds()),
@@ -4621,9 +4645,8 @@ wss.on("connection", (ws, req) => {
 	ws.on("pong", () => wsAlive.set(ws, true));
 	ws.send(JSON.stringify(helloFrame()));
 	// hello already restores the active beat and its stream; another start would erase that snapshot.
-	// 在线更新状态：新连接即对齐（有新版/就绪时主页 chip 才能亮）
-	if (updateState.phase !== "none")
-		ws.send(JSON.stringify({ type: "update", update: { ...updateState, supervised: UPDATE_SUPERVISED } } satisfies ServerFrame));
+	// 在线更新状态与当前版本/部署环境：新连接无条件同步一次，避免已是最新版时前端缺版本号与环境标识
+	ws.send(JSON.stringify({ type: "update", update: updateFramePayload() } satisfies ServerFrame));
 	// 断线重连 / 新端接入：补发当前挂起的决策询问（未决卡不随 hello 历史走）
 	for (const [id, p] of pendingChoices) ws.send(JSON.stringify(choiceFrame(id, p)));
 	for (const request of cardPreviews.pending()) ws.send(JSON.stringify({ type: "card_preview", ...request }));

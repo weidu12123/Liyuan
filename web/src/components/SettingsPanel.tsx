@@ -942,7 +942,7 @@ export function SettingsPanel({
 					<section className="sp-section">
 						<h4>{t("关于")}</h4>
 						<div className="field-hint">
-							{t("梨园 Liyuan v{v} · 基于 pi 构建的 RP Agent", { v: currentVersion || "1.6.0" })}
+							{t("梨园 Liyuan v{v} · 基于 pi 构建的 RP Agent", { v: currentVersion || "—" })}
 						</div>
 						{onOpenAbout && (
 							<div className="access-actions" style={{ marginTop: 6 }}>

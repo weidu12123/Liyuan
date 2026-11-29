@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { prepareDisplayText } from "../src/postprocess.ts";
 import { isFullInterface, looksLikeHtmlDocument, splitHtmlParts } from "../web/src/htmlEmbed.ts";
 
 test("splitHtmlParts: plain text", () => {
@@ -102,4 +103,82 @@ test("splitHtmlParts: 前缀 + 裸文档 + 文档后的内容——文档一帧�
 
 test("looksLikeHtmlDocument: 带前缀时仍为 false（前缀容忍只做在 splitHtmlParts 里）", () => {
 	assert.equal(looksLikeHtmlDocument("【开场 · 某卡】\n<html><body>x</body></html>"), false);
+});
+
+test("Issue #23 异常 1：完整 HTML 文档内嵌 ```html 插图子围栏时，前后端均不得提前截断", () => {
+	const nestedGreeting = [
+		"【开场 · 测试卡】",
+		"```html",
+		"<!DOCTYPE html>",
+		"<html>",
+		"<head><style>.card{padding:12px;background:#fdfbf2}</style></head>",
+		"<body>",
+		'<div class="card">',
+		'<div class="header">欢迎来到测试世界，这里是一段足够超过二百字的前置头部结构内容，确保触发旧版 body.length >= 200 的误截断条件。</div>',
+		'<p class="option-item">开局 1：清晨醒来</p>',
+		"```html",
+		'<img src="https://example.com/a.png" alt="cover" />',
+		"```",
+		'<p class="option-item">开局 2：午夜造访</p>',
+		'<p class="option-item">开局 3：雨夜重逢</p>',
+		"</div>",
+		"</body>",
+		"</html>",
+		"```",
+	].join("\n");
+
+	// 服务端预处理：整段围栏文档完整受保护，后半段不得脱壳
+	const prepared = prepareDisplayText(nestedGreeting, null);
+	assert.ok(prepared.includes('<p class="option-item">开局 2：午夜造访</p>'));
+	assert.ok(prepared.includes("</html>"));
+
+	// 前端切分：前缀文本 + 1 份完整 HTML（无外泄残片）
+	const parts = splitHtmlParts(prepared);
+	const htmlParts = parts.filter((p) => p.kind === "html");
+	const textParts = parts.filter((p) => p.kind === "text");
+	assert.equal(htmlParts.length, 1, "内嵌子围栏不得把整页拆碎");
+	assert.ok(htmlParts[0].kind === "html" && htmlParts[0].html.includes("开局 2：午夜造访"));
+	assert.ok(htmlParts[0].kind === "html" && htmlParts[0].html.includes("</html>"));
+	assert.ok(
+		textParts.every((p) => p.kind === "text" && !p.text.includes("option-item") && !p.text.includes("</html>")),
+		"文档后半段不得掉到卡片外变成纯文本",
+	);
+});
+
+test("Issue #23 异常 2：不足 200 字的裸围栏/无围栏 <body> 远程加载器均应识别为交互 HTML 帧", () => {
+	const fencedLoader = [
+		"```",
+		"",
+		"<body>",
+		"<script>",
+		"$('body').load('https://testingcf.jsdelivr.net/gh/demo/ui/index.html')",
+		"</script>",
+		"</body>",
+		"```",
+	].join("\n");
+	const p1 = splitHtmlParts(prepareDisplayText(fencedLoader, null));
+	assert.equal(p1.length, 1);
+	assert.equal(p1[0].kind, "html");
+	if (p1[0].kind === "html") {
+		assert.equal(p1[0].scripts, true);
+		assert.ok(p1[0].html.includes("$('body').load("));
+	}
+
+	const bareLoader = [
+		"正文一段。",
+		"  <body>",
+		"    <script>",
+		"      $('body').load('https://testingcf.jsdelivr.net/gh/demo/ui/status.html')",
+		"    </script>",
+		"  </body>",
+	].join("\n");
+	const p2 = splitHtmlParts(prepareDisplayText(bareLoader, null));
+	assert.equal(p2.filter((x) => x.kind === "html").length, 1);
+	const htmlP2 = p2.find((x) => x.kind === "html");
+	assert.ok(htmlP2 && htmlP2.kind === "html" && htmlP2.scripts === true);
+
+	// 反向保护：裸围栏里的自定义标签或普通文本仍不当 HTML 帧
+	const customFenced = "```\n<StatusBlock>\nHP: 80\n</StatusBlock>\n```";
+	const p3 = splitHtmlParts(customFenced);
+	assert.equal(p3.every((x) => x.kind === "text"), true, "裸围栏自定义状态标签不应被误认成 HTML 帧");
 });

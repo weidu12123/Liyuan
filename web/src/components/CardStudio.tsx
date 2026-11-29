@@ -1902,7 +1902,7 @@ export function CardStudio({
 						title={t("角色卡预览")}
 						sandbox={CARD_PREVIEW_SANDBOX}
 						src={preview.url}
-						style={{ flex: 1, width: "100%", border: "none", background: "#fff" }}
+						style={{ flex: 1, width: "100%", border: "none", background: "var(--surface)", colorScheme: "light" }}
 					/>
 					<PreviewEventList events={previewEvents} />
 				</div>

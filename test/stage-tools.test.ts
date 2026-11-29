@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { MAX_LOOKUPS, runStageTool, stageTools, type StageToolDeps } from "../src/stage/tools.ts";
-import { defaultState, formatState } from "../src/state.ts";
+import { applyPatch, defaultState, formatState } from "../src/state.ts";
 import type { WorldState } from "../src/types.ts";
 
 const makeDeps = (over: Partial<StageToolDeps> = {}): StageToolDeps => ({
@@ -149,4 +149,38 @@ test("工具容错：检索抛错/缺参/未知工具都返回可读文本，不
 
 test("检索配额常量是 3（一拍封顶，防查资料上瘾）", () => {
 	assert.equal(MAX_LOOKUPS, 3);
+});
+
+test("Issue #18：注入 updateState 后暴露 world_state_update，支持顶层与 patch 包装修改标准字段及 mvu_patch", async () => {
+	let state: WorldState = {
+		...defaultState(),
+		time: "午后",
+		mvu: { 任务栏: { 初入罗玛利亚: { 状态: ["进行中", "任务状态"] } } },
+	};
+	const deps = makeDeps({
+		getState: () => state,
+		updateState: (patch) => {
+			const r = applyPatch(state, patch);
+			state = r.state;
+			return r;
+		},
+	});
+	const tools = stageTools("中文", deps);
+	assert.ok(tools.some((x) => x.name === "world_state_update"), "注入 updateState 后应出现 world_state_update");
+
+	// 直接传顶层 mvu_patch + location
+	const r1 = await runStageTool(deps, "world_state_update", {
+		location: "冒险者公会",
+		mvu_patch: { "任务栏.初入罗玛利亚.状态": "已完成" },
+	});
+	assert.equal(r1.isError, false);
+	assert.equal(state.location, "冒险者公会");
+	assert.deepEqual((state.mvu as any).任务栏.初入罗玛利亚.状态, ["已完成", "任务状态"]);
+
+	// 兼容模型把字段包在 patch 里
+	const r2 = await runStageTool(deps, "world_state_update", {
+		patch: { time: "傍晚" },
+	});
+	assert.equal(r2.isError, false);
+	assert.equal(state.time, "傍晚");
 });

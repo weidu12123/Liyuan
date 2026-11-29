@@ -13,10 +13,27 @@
  */
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { buildSrcDoc, looksLikeProgramApp, programViewportHeight } from "../frameDoc.ts";
+import { buildSrcDoc, htmlDeclaresDarkColorScheme, looksLikeDocument, looksLikeProgramApp, programViewportHeight } from "../frameDoc.ts";
 import { t } from "../i18n/index.ts";
 
 export { looksLikeProgramApp, programViewportHeight } from "../frameDoc.ts";
+
+/** 订阅宿主文档的暗色主题状态（data-theme="dark"） */
+function useHostDarkTheme(): boolean {
+	const [dark, setDark] = useState(() =>
+		typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark",
+	);
+	useEffect(() => {
+		if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+		const root = document.documentElement;
+		const sync = () => setDark(root.getAttribute("data-theme") === "dark");
+		sync();
+		const mo = new MutationObserver(sync);
+		mo.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+		return () => mo.disconnect();
+	}, []);
+	return dark;
+}
 
 export function HtmlFrame({
 	html,
@@ -52,19 +69,27 @@ export function HtmlFrame({
 	 * 会把用户的交互清零，比省下的开销更烦。
 	 */
 	const [inView, setInView] = useState(false);
+	const hostDark = useHostDarkTheme();
+	const isFullDoc = useMemo(() => looksLikeDocument(html.trim()), [html]);
+	const cardDarkOnly = useMemo(() => seamless && htmlDeclaresDarkColorScheme(html), [html, seamless]);
 	const programApp = useMemo(() => seamless && looksLikeProgramApp(html, scripts), [html, scripts, seamless]);
 	const [height, setHeight] = useState(() =>
 		programApp && typeof window !== "undefined" ? programViewportHeight(window) : minHeight,
 	);
 	const [showSource, setShowSource] = useState(false);
+	// 整页 seamless 文档样式主权归卡，不因宿主昼夜切换重拼 srcdoc（避免丢失卡内状态）；
+	// 非 seamless 调试帧或无文档壳极简片段才随宿主明暗调整默认字色。
+	const docDarkOpt = !seamless || !isFullDoc ? hostDark : false;
 	// 未进视口不建 srcdoc：整页卡的 srcdoc 可达数十 KB，没必要为屏外的帧逐次拼串
 	// memo：html 来自 splitRichContentParts 的 useMemo，输入不变就不重拼——此前每次重渲染
 	// 都重拼整份串再扔掉（533KB 帧实测 ~18ms/次）。视口高度进依赖：折 vh 用它，变了才该重拼
 	const viewportPx = inView && typeof window !== "undefined" ? window.innerHeight : undefined;
 	const srcDoc = useMemo(
-		() => (inView ? buildSrcDoc(html, scripts, seamless, viewportPx) : ""),
-		[html, scripts, seamless, inView, viewportPx],
+		() => (inView ? buildSrcDoc(html, scripts, seamless, viewportPx, docDarkOpt ? { dark: true } : undefined) : ""),
+		[html, scripts, seamless, inView, viewportPx, docDarkOpt],
 	);
+	// 让 iframe 容器的 colorScheme 始终与内部文档保持同侧，避免宿主暗色时 Chrome 无视 background:transparent 强绘纯白底
+	const frameColorScheme: "light" | "dark" = seamless ? (cardDarkOnly ? "dark" : "light") : hostDark ? "dark" : "light";
 
 	useEffect(() => {
 		if (inView) return;
@@ -245,7 +270,7 @@ export function HtmlFrame({
 					title={title || (seamless ? t("界面") : "HTML")}
 					sandbox={sandbox}
 					srcDoc={srcDoc}
-					style={{ height }}
+					style={{ height, colorScheme: frameColorScheme }}
 				/>
 			) : (
 				// 占位：占住同样的高度，滚动条与布局不跳；进视口即换成真帧

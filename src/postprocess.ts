@@ -31,7 +31,7 @@
 import type { DisplayRule } from "./cardfront.ts";
 import { hasDepthLimits, rulesAtDepth } from "./cardfront.ts";
 import { applySkinKeepingBody } from "./cardSkin.ts";
-import { fencedBlockHoldsMarkup } from "./htmlMarkup.ts";
+import { findFencedHtmlBlock } from "./htmlMarkup.ts";
 import { mountMvuPanel } from "./mvu.ts";
 
 type TagPolicy = "fold" | "strip" | "unwrap" | "keep";
@@ -431,25 +431,18 @@ export function isHtmlDisplayPayload(text: string): boolean {
 	return false;
 }
 
-/** 整页 HTML（doctype/html 整文档或围栏整页）——只有这种才允许跳过全部显示层策略 */
+/** 整页 HTML（doctype/html/head/body 文档或围栏 HTML 块）——只有这种才允许跳过全部显示层策略 */
 function isFullPageHtmlPayload(text: string): boolean {
 	if (!text) return false;
 	const t = text.trim();
-	// 围栏整页（可带开场前缀）：围栏内是标记语言即算界面——**不问**有没有 doctype/html 外壳。
-	// 原先三条判据分别要求 doctype、`<html>`、或 ` ```html ` 语言标记，于是「根标签 <head>、
-	// 收尾只到 </body>、裸围栏」的作者界面全部落空 → 放行 unwrap → 壳被剥、CSS/JS 当正文
-	// 上屏（实卡开场白实测）。判据统一到 src/htmlMarkup.ts，见那里的由来。
-	for (const block of text.match(/```[^\n`]*\r?\n[\s\S]*?\r?\n```/g) ?? []) {
-		if (fencedBlockHoldsMarkup(block) && block.length > 80) return true;
-	}
+	// 围栏 HTML 块（与前端 htmlEmbed 共用 findFencedHtmlBlock，不再用非贪婪正则在嵌套围栏处截断）
+	if (findFencedHtmlBlock(text)) return true;
 	// 裸整页
 	const head = t.slice(0, 80).toLowerCase();
 	if (head.startsWith("<!doctype html") || head.startsWith("<html")) return true;
-	// 裸整页 + 短前言：上面围栏判据都容忍前缀，裸整页这条却要求
-	// 文档落在第 0 位——而**梨园自己**给开场白加了「【开场 · 卡名】\n」（greeting.ts:16）。
-	// 于是「裸整份文档」的开场白被判成不是整页，走通用 unwrap：`<style>` 壳被剥、CSS 当正文
-	// 上屏、容器标签也被剥。同一份原文去掉前缀或补上围栏都正常，实证只差这个前缀。
+	// 裸整页 / 省壳文档 + 短前言（容忍【开场 · 卡名】等前置文本）
 	if (/(?:^|\n)[ \t]*(?:<!doctype\s+html|<html[\s>])/i.test(text) && /<\/html\s*>/i.test(text)) return true;
+	if (/(?:^|\n)[ \t]*<(?:head|body)(?=[\s>])/i.test(text) && /<\/body\s*>/i.test(text)) return true;
 	return false;
 }
 
@@ -549,43 +542,53 @@ function isBareFullPagePayload(text: string): boolean {
 	const head = t.slice(0, 80).toLowerCase();
 	// 裸整页：doctype/html 开头且 </html> 收尾
 	if ((head.startsWith("<!doctype html") || head.startsWith("<html")) && /<\/html\s*>\s*$/i.test(t)) return true;
-	// 围栏整页：``` 开头 ``` 收尾，且中间只有一份文档
-	if (/^```/.test(t) && /```$/.test(t)) {
-		const fences = t.match(/^```/gm);
-		if (fences && fences.length === 2) return true;
-	}
+	// 省壳裸文档：<head>/<body> 开头且 </body> 收尾
+	if (/^<(?:head|body)(?=[\s>])/i.test(head) && /<\/body\s*>\s*$/i.test(t)) return true;
+	// 围栏整页：复用 findFencedHtmlBlock，容忍完整 HTML 文档内部含嵌套 ``` 围栏
+	const fenced = findFencedHtmlBlock(t);
+	if (fenced && fenced.start === 0 && fenced.end === t.length) return true;
 	return false;
 }
 
 /**
- * 把「围栏整页 HTML」块换成占位符暂存，避免被标签策略撕碎；过滤后按占位符还原。
- * 与 protectSkinDivs 同机制，保护对象是 ```html…``` / doctype 整页段。
+ * 把「围栏 HTML / 整页 HTML」块换成占位符暂存，避免被标签策略撕碎；过滤后按占位符还原。
+ * 与前端 htmlEmbed 共用 findFencedHtmlBlock，杜绝嵌套围栏被非贪婪正则提前截断。
  */
 function protectFullPageBlocks(text: string): { text: string; stash: string[] } {
 	const stash: string[] = [];
-	let out = text;
-	// 围栏块整段占位：围栏内是标记语言就保护（**不问** doctype/html 外壳——
-	// 检测侧 isFullPageHtmlPayload 已同源放宽，两边必须用同一条判据，否则
-	// 「判成界面却没保护」＝照旧被 unwrap 剥壳，等于没修）
-	out = out.replace(/```[^\n`]*\r?\n[\s\S]*?\r?\n```/g, (m) => {
-		if (!fencedBlockHoldsMarkup(m)) return m;
+	// 1. 围栏 HTML 块按 findFencedHtmlBlock 逐段占位（完整文档会跨越内部嵌套 ``` 直至 </html>）
+	let out = "";
+	let cursor = 0;
+	for (;;) {
+		const hit = findFencedHtmlBlock(text, cursor);
+		if (!hit) {
+			out += text.slice(cursor);
+			break;
+		}
+		out += text.slice(cursor, hit.start);
 		const token = skinDivToken(stash.length);
-		stash.push(m);
-		return token;
-	});
-	// 裸整页段（无围栏）：<!doctype …</html>
+		stash.push(text.slice(hit.start, hit.end));
+		out += token;
+		cursor = hit.end;
+	}
+	// 2. 裸整页段（无围栏）：<!doctype …</html>
 	out = out.replace(/<!doctype\s+html[\s\S]*?<\/html\s*>/gi, (m) => {
 		const token = skinDivToken(stash.length);
 		stash.push(m);
 		return token;
 	});
-	// 裸整页段：直接 `<html>` 开头、没写 doctype（社区卡很常见，本仓库实测的那张开场白就是）。
-	// 上一条只认 doctype 打头，这种整份文档过不了保护、被标签策略撕碎。
-	// 顺序在后：doctype 打头的那种已被上一条换成占位符，不会重复命中。
+	// 3. 裸整页段：直接 `<html>` 开头、没写 doctype
 	out = out.replace(/<html[\s>][\s\S]*?<\/html\s*>/gi, (m) => {
 		const token = skinDivToken(stash.length);
 		stash.push(m);
 		return token;
+	});
+	// 4. 省壳裸文档：`<head>...</body>` 或 `<body>...</body>`（如无围栏远程加载器）
+	out = out.replace(/(?:^|\n)([ \t]*<(?:head|body)(?=[\s>])[\s\S]*?<\/body\s*>)/gi, (whole, body: string) => {
+		const lead = whole.slice(0, whole.length - body.length);
+		const token = skinDivToken(stash.length);
+		stash.push(body);
+		return `${lead}${token}`;
 	});
 	return { text: out, stash };
 }

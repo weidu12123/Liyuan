@@ -126,3 +126,39 @@ test("panelData 随账本往返不丢（applyPatch / 存盘读回）", () => {
 	assert.ok(rejected.warnings.some((w) => w.includes("未知字段")));
 	assert.equal(rejected.state.panelData, undefined);
 });
+
+test("Issue #18：applyPatch 支持 mvu_patch / mvu_delete / mvu / panel_vars 且保留 MVU 二元组说明", () => {
+	const s0 = {
+		...defaultState(),
+		mvu: {
+			任务栏: {
+				初入罗玛利亚: {
+					伪装名: ["进城补给", "对外伪装名称"],
+					状态: ["进行中", "进行中/已完成/已失败"],
+				},
+				临时委托: { 状态: "待接取" },
+			},
+			好感: { 蒂娅: [45, "0~100"] },
+		},
+	};
+
+	const r1 = applyPatch(s0, {
+		mvu_patch: {
+			"任务栏.初入罗玛利亚.状态": "已完成",
+			"好感.蒂娅": 60,
+		},
+		mvu_delete: ["任务栏.临时委托", "任务栏.不存在的键"],
+		panel_vars: { 冒险笔记: { "冒险者等级": "白银级" } },
+	});
+	assert.deepEqual((r1.state.mvu as any).任务栏.初入罗玛利亚.状态, ["已完成", "进行中/已完成/已失败"]);
+	assert.deepEqual((r1.state.mvu as any).好感.蒂娅, [60, "0~100"]);
+	assert.equal("临时委托" in (r1.state.mvu as any).任务栏, false);
+	assert.equal(r1.state.panelData?.冒险笔记?.冒险者等级, "白银级");
+	assert.ok(r1.applied.some((a) => a.includes("mvu.任务栏.初入罗玛利亚.状态")));
+	assert.ok(r1.warnings.some((w) => w.includes("不存在的键")));
+
+	// 整树 mvu 写回（兼容 EJS 模板变量同步）
+	const r2 = applyPatch(defaultState(), { mvu: { 金币: 500 } });
+	assert.deepEqual(r2.state.mvu, { 金币: 500 });
+	assert.equal(r2.warnings.length, 0);
+});

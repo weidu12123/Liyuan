@@ -37,7 +37,7 @@ import { cardDirOfChatDir, chatDataPath, chatDirOfSessionDir, chatModeOfSessionD
 import { changeChatMemory, listChatMemory, readChatMemory, searchChatMemory, writeChatMemoryDoc } from "../card-memory-tools.ts";
 import { applySkinKeepingBody } from "../cardSkin.ts";
 import { classifyTag, cleanAssistantText, scanTaggedBlocks } from "../postprocess.ts";
-import { formatRosterIndex, formatState, saveState } from "../state.ts";
+import { applyPatch, formatRosterIndex, formatState, saveState, type PatchResult } from "../state.ts";
 import type { LorebookEntry, WorldState } from "../types.ts";
 import {
 	applyHistoryInjections,
@@ -291,6 +291,10 @@ export interface StageEngineDeps {
 	getThinking?: () => string | undefined;
 	/** 账本磁盘缓存路径（.liyuan-state/<sessionId>.json）；给出则场记落盘（fs.watch → state 帧） */
 	getStateFile?: (sessionId: string) => string | undefined;
+	/** 宿主权威世界状态读取（含分支回落 + 磁盘 + MVU 初始树补齐）；未注入时回落引擎分支读取 */
+	getCurrentState?: () => WorldState;
+	/** 宿主权威世界状态写入（供协作侧 world_state_update 落盘 + 落会话树 + 广播刷新）；扮演主模型不使用 */
+	applyStatePatch?: (patch: Record<string, unknown>) => Promise<PatchResult> | PatchResult;
 	/** 剧情库检索（memory_search 工具用）；未注入 = 该工具恒返回无命中 */
 	searchMemory?: (sessionId: string, query: string) => Promise<MemoryHitLike[] | MemorySearchResult>;
 	readMemory?: (sessionId: string, ref: string) => MemoryDocument | undefined;
@@ -841,7 +845,15 @@ export class StageEngine {
 		const { config, card } = materials;
 		const cardDir = (chatDir ? cardDirOfChatDir(chatDir) : null) ?? resolveCardSpace(cwd, config.card)?.dir ?? null;
 		const branch = sm.getBranch() as BranchEntryLike[];
-		const state = stateFromBranch(branch);
+		const state = this.#deps.getCurrentState
+			? this.#deps.getCurrentState()
+			: (seedMvuIfNeeded(
+					stateFromBranch(branch),
+					materials.allLoreEntries ?? materials.card.book,
+					config.userName,
+					card.name,
+					materials.cardAuthorScripts,
+				) as WorldState);
 		const { history, summary: branchSummary } = rebuildHistory(branch, materials.promptRules, {
 			charName: card.name,
 			userName: config.userName,
@@ -907,7 +919,12 @@ export class StageEngine {
 			...authoringTools(config.language, cardDeps),
 		];
 		const nativeNames = config.backendControl === false && !config.turboMode ? [] : [...AUTHORING_NATIVE_TOOLS];
-		const readNames = new Set([...unifiedStageToolNames(readDeps), "world_state_get", "skill_read"]);
+		const readNames = new Set([
+			...unifiedStageToolNames(readDeps),
+			"world_state_get",
+			...(readDeps.updateState ? ["world_state_update"] : []),
+			"skill_read",
+		]);
 		const mcpNames = mcpStageToolNames(this.#deps.mcp);
 		const mediaNames = this.#deps.media ? mediaStageToolNames(mediaOpts) : new Set<string>();
 		return {
@@ -1274,7 +1291,12 @@ export class StageEngine {
 		let userStopped = false;
 		let finished = false;
 		let endInfo: StageTurnEndInfo | undefined;
-		const readNames = new Set([...unifiedStageToolNames(readDeps), "world_state_get", "skill_read"]);
+		const readNames = new Set([
+			...unifiedStageToolNames(readDeps),
+			"world_state_get",
+			...(readDeps.updateState ? ["world_state_update"] : []),
+			"skill_read",
+		]);
 		const mcpNames = mcpStageToolNames(this.#deps.mcp);
 		const mediaNames = this.#deps.media ? mediaStageToolNames(mediaOpts) : new Set<string>();
 		const publish = () => ev.onWorkspace?.(structuredClone(ws));
@@ -2456,6 +2478,22 @@ export class StageEngine {
 		const sm = this.#deps.getSession().sessionManager;
 		const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
 		const lh = this.#deps.loreHost;
+		const readCurrentState = (): WorldState => {
+			if (this.#deps.getCurrentState) return this.#deps.getCurrentState();
+			const raw = stateFromBranch(sm.getBranch() as BranchEntryLike[]);
+			try {
+				const m = loadStageMaterials(cwd);
+				return seedMvuIfNeeded(
+					raw,
+					m.allLoreEntries ?? m.card.book,
+					m.config.userName,
+					m.card.name,
+					m.cardAuthorScripts,
+				) as WorldState;
+			} catch {
+				return raw;
+			}
+		};
 		return {
 			searchLore: async (query, limit) => {
 				const m = loadStageMaterials(cwd);
@@ -2623,8 +2661,23 @@ export class StageEngine {
 						},
 					}
 				: {}),
-			getState: () => stateFromBranch(sm.getBranch() as BranchEntryLike[]),
+			getState: () => readCurrentState(),
 			formatState,
+			...(side === "collaborator" && (this.#deps.applyStatePatch || this.#deps.getStateFile)
+				? {
+						updateState: async (patch: Record<string, unknown>): Promise<PatchResult> => {
+							if (this.#deps.applyStatePatch) {
+								return await this.#deps.applyStatePatch(patch);
+							}
+							const r = applyPatch(readCurrentState(), patch);
+							const file = this.#deps.getStateFile?.(sm.getSessionId());
+							if (file) saveState(file, r.state);
+							sm.appendCustomEntry(STATE_ENTRY_TYPE, r.state);
+							sm.flush();
+							return r;
+						},
+					}
+				: {}),
 			getSkill: (name, file, start, end) => {
 				// {{可用skill}} 动态表格随「skill指导」（8/19 拆循环时删除）一并退役——
 				// 标准形态下这张表就是 skill_read 的工具描述本身，不再由某条 skill 正文转发。

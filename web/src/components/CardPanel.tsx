@@ -22,6 +22,7 @@ import {
 } from "../api.ts";
 import {
 	IconChevronDown,
+	IconChevronLeft,
 	IconChevronRight,
 	IconClose,
 	IconDownload,
@@ -1310,6 +1311,9 @@ export function CardHistoryPane({
 		<aside className="rc-lore-picker conn-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title">
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconSessions size={15} />
 					<span>{headerTitle}</span>
 				</span>

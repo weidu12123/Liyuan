@@ -88,7 +88,9 @@ export function ChatOutlineDrawer({
 	};
 
 	return (
-		<aside className="chat-toc-drawer" aria-label={t("对话目录")}>
+		<>
+			<div className="chat-toc-backdrop" onClick={onClose} aria-hidden="true" />
+			<aside className="chat-toc-drawer" aria-label={t("对话目录")}>
 			<div className="chat-toc-head">
 				<span className="chat-toc-head-title">
 					<IconList size={14} />
@@ -207,5 +209,6 @@ export function ChatOutlineDrawer({
 				)}
 			</div>
 		</aside>
+		</>
 	);
 }

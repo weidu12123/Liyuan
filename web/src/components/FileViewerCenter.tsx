@@ -227,6 +227,11 @@ export function FileViewerCenter({
 				{/* 顶部统一面包屑栏 */}
 				<div className="fs-crumb-bar">
 					<div className="fs-crumbs">
+						{embedded && (
+							<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+								<IconChevronLeft size={16} />
+							</button>
+						)}
 						<button
 							type="button"
 							className={`fs-crumb ${!selection.relPath ? "cur" : ""}`}
@@ -263,7 +268,7 @@ export function FileViewerCenter({
 						</button>
 						<button
 							type="button"
-							className="icon-act"
+							className="icon-act fs-open-os-btn"
 							title={t("在系统文件管理器中打开")}
 							aria-label={t("在系统文件管理器中打开")}
 							onClick={() => void openInOs(selection.relPath || undefined)}

@@ -8,6 +8,7 @@
  * 4. 一键拼接多格式导出（整本或选定章节导出为 .txt 纯文本、带目录单文件离线 .html、.md、分章 .zip 及完整项目 .zip）。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { t } from "../i18n/index.ts";
 import type { WireCheckpoint, WireStoryFile } from "../wire.ts";
@@ -945,7 +946,8 @@ export function StoryPane({
 			{/* 顶部控制栏（38px 与右侧讨论栏顶标行平齐） */}
 			<div className="story-head">
 				<button type="button" className="story-back" onClick={onBack} aria-label={t("回到讨论")}>
-					{t("讨论")}
+					<IconChevronLeft size={13} />
+					<span>{t("讨论")}</span>
 				</button>
 
 				<button
@@ -953,6 +955,7 @@ export function StoryPane({
 					className={`story-toc-trigger ${prefs.tocOpen ? "active" : ""}`}
 					onClick={() => {
 						if (tab !== "text") setTab("text");
+						setPrefsOpen(false);
 						updatePrefs({ tocOpen: !prefs.tocOpen });
 					}}
 					aria-expanded={prefs.tocOpen}
@@ -975,7 +978,7 @@ export function StoryPane({
 
 				<div className="story-head-tools">
 					{tab === "text" && files && files.length > 0 && (
-						<span className="story-seg" role="group" aria-label={t("阅读模式")}>
+						<span className="story-seg story-head-mode-seg" role="group" aria-label={t("阅读模式")}>
 							<button
 								type="button"
 								className={`story-seg-btn ${prefs.mode === "paged" ? "active" : ""}`}
@@ -1009,6 +1012,25 @@ export function StoryPane({
 								<>
 									<div className="tb-new-backdrop" onClick={() => setPrefsOpen(false)} />
 									<div className="story-prefs-pop" role="dialog" aria-label={t("阅读设置")}>
+										<div className="story-pref-row story-pref-mode-row">
+											<span className="story-pref-lbl">{t("阅读模式")}</span>
+											<div className="story-seg">
+												<button
+													type="button"
+													className={`story-seg-btn ${prefs.mode === "paged" ? "active" : ""}`}
+													onClick={() => updatePrefs({ mode: "paged" })}
+												>
+													{t("分章")}
+												</button>
+												<button
+													type="button"
+													className={`story-seg-btn ${prefs.mode === "scroll" ? "active" : ""}`}
+													onClick={() => updatePrefs({ mode: "scroll" })}
+												>
+													{t("连读")}
+												</button>
+											</div>
+										</div>
 										<div className="story-pref-row">
 											<span className="story-pref-lbl">{t("字号")}</span>
 											<div className="story-seg">
@@ -1105,7 +1127,10 @@ export function StoryPane({
 						type="button"
 						className="story-tool-btn"
 						disabled={busy}
-						onClick={() => setImportOpen(true)}
+						onClick={() => {
+							setPrefsOpen(false);
+							setImportOpen(true);
+						}}
 						title={t("导入外部 .txt / .md 章节，或替换删除旧章")}
 					>
 						<IconUpload size={13} />
@@ -1116,7 +1141,10 @@ export function StoryPane({
 						type="button"
 						className="story-tool-btn"
 						disabled={!files || files.length === 0}
-						onClick={() => setExportOpen(true)}
+						onClick={() => {
+							setPrefsOpen(false);
+							setExportOpen(true);
+						}}
 						title={t("一键拼接导出整本小说（TXT / 离线 HTML / MD / ZIP）")}
 					>
 						<IconDownload size={13} />
@@ -1472,25 +1500,29 @@ export function StoryPane({
 				</div>
 			)}
 
-			{exportOpen && files && (
-				<ExportNovelModal
-					files={files}
-					activeFile={currentFile?.name ?? null}
-					defaultBookTitle={bookTitle || t("未命名作品")}
-					chatId={chatId}
-					onClose={() => setExportOpen(false)}
-				/>
-			)}
+			{exportOpen && files && typeof document !== "undefined" &&
+				createPortal(
+					<ExportNovelModal
+						files={files}
+						activeFile={currentFile?.name ?? null}
+						defaultBookTitle={bookTitle || t("未命名作品")}
+						chatId={chatId}
+						onClose={() => setExportOpen(false)}
+					/>,
+					document.body,
+				)}
 
-			{importOpen && (
-				<ImportChaptersModal
-					existingFiles={files ?? []}
-					activeFile={currentFile?.name ?? null}
-					busy={busy}
-					onSubmit={onBatch}
-					onClose={() => setImportOpen(false)}
-				/>
-			)}
+			{importOpen && typeof document !== "undefined" &&
+				createPortal(
+					<ImportChaptersModal
+						existingFiles={files ?? []}
+						activeFile={currentFile?.name ?? null}
+						busy={busy}
+						onSubmit={onBatch}
+						onClose={() => setImportOpen(false)}
+					/>,
+					document.body,
+				)}
 		</div>
 	);
 }

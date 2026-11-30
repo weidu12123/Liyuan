@@ -89,7 +89,6 @@ import {
 	IconNewChat,
 	IconPanelLeft,
 	IconPersona,
-	IconMore,
 	IconPreset,
 	IconPuzzle,
 	IconRefresh,
@@ -236,8 +235,6 @@ const agentId = (name: string): AgentPanelId => `agent:${name}`;
  * 下段为混合式资产库（用户角色 / 助手 / 角色卡 / 世界书 / 资料），主题 / 设置 / 关于沉底。
  */
 const PRIMARY_NAV_SECTIONS: PanelId[] = ["connect", "preset", "presets", "powers", "project"];
-const MOBILE_PRIMARY_TABS: PanelId[] = ["connect", "preset", "presets"];
-const MOBILE_MORE_TABS: PanelId[] = ["powers", "project", "roles", "lorebook", "uploads", "theme"];
 const PANEL_KIND_LABEL: Record<string, string> = { markdown: "文档", svg: "图形", html: "网页" }; // i18n-ignore：用时经 t() 翻
 const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, "roles", "persona", "btw", "lorebook", "uploads", "theme", "powers"];
 /** 抽屉可开全集＝功能区 + 文件浏览器可打开的面板 + 底栏设置与关于 */
@@ -341,7 +338,6 @@ export default function App() {
 	const [storyFiles, setStoryFiles] = useState<StoryFileView[] | null>(null);
 	/** 手机：稿子与讨论是左右两页，横滑切换；这个值是当前停在哪一页 */
 	const [storyTab, setStoryTab] = useState<"story" | "chat">("chat");
-	const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 	/** 桌面：稿子占分栏的比例（可拖）与讨论栏是否收起，都记在本浏览器 */
 	const [storyFrac, setStoryFrac] = useState(() => {
 		try {
@@ -469,13 +465,15 @@ export default function App() {
 	/** 悬浮窗「刷新」用：+1 强制重挂载窗内面板（与侧栏 manualTick 同机制） */
 	const [floatTick, setFloatTick] = useState(0);
 	// 手机（≤999px，与 CSS 抽屉断点一致）：左右栏是全屏抽屉，同时只能开一个。
-	// 用 ref 避免把它塞进每个 setter 的依赖；开一侧时若在手机上，先关另一侧。
+	// 用 ref 避免把它塞进每个 setter 的依赖；另配 isMobileView 驱动 JSX 条件渲染同步刷新。
 	const mobileRef = useRef(typeof matchMedia !== "undefined" && matchMedia("(max-width: 999px)").matches);
+	const [isMobileView, setIsMobileView] = useState(() => mobileRef.current);
 	useEffect(() => {
 		if (typeof matchMedia === "undefined") return;
 		const mq = matchMedia("(max-width: 999px)");
 		const sync = () => {
 			mobileRef.current = mq.matches;
+			setIsMobileView(mq.matches);
 			if (mq.matches) {
 				setSidebarOpen(false);
 				setRightPanel((r) => (r && leftPanelRef.current ? null : r));
@@ -503,7 +501,6 @@ export default function App() {
 	const openLeft = useCallback((next: PanelId | AgentPanelId | null) => {
 		setCenterChatAsset(null);
 		setFsSelection(null);
-		setMobileMoreOpen(false);
 		if (next !== "roles") {
 			setCardEditorTarget(null);
 			setCardDirectMode(false);
@@ -537,6 +534,7 @@ export default function App() {
 			setRightPanel(null);
 			if (mobileRef.current) {
 				setSidebarOpen(false);
+				setChatTocOpen(false);
 			}
 		}
 		setLeftPanel(next);
@@ -2398,7 +2396,6 @@ export default function App() {
 	 * 顶栏左键：开合左侧栏（上导航＋下会话树）。
 	 */
 	const toggleDrawer = () => {
-		setMobileMoreOpen(false);
 		setSidebarOpen((v) => !v);
 	};
 
@@ -3642,7 +3639,7 @@ export default function App() {
 						) : (
 							<span className="tb-sub-mode-tag">{t("扮演模式")}</span>
 						)}
-						{(!coarse || busy || conn !== "open") && (
+						{((!coarse && !isMobileView) || busy || conn !== "open") && (
 							<>
 								<span className="tb-sub-sep" aria-hidden="true">
 									·
@@ -3691,7 +3688,7 @@ export default function App() {
 				</div>
 				{/* 右侧：扮演对话目录导航 + 当前用户角色（Persona）快速选择气泡 */}
 				<div className="tb-side tb-side-right">
-					{!welcome && !agentSplit && messages.length > 0 && (
+					{!welcome && !agentSplit && (!isMobileView || !middleOpen) && messages.length > 0 && (
 						<button
 							type="button"
 							className={`tb-btn ${chatTocOpen ? "active" : ""}`}
@@ -3905,7 +3902,7 @@ export default function App() {
 								/>
 							</aside>
 						)}
-						{leftPanel === "lorebook" && centerLoreDetail && !mobileRef.current && (
+						{leftPanel === "lorebook" && centerLoreDetail && !isMobileView && (
 							<LoreDetailCenter
 								entry={centerLoreDetail.entry}
 								scopePath={centerLoreDetail.scopePath}
@@ -4058,7 +4055,7 @@ export default function App() {
 											</div>
 											<div className="empty-hint">
 													{conn === "open"
-														? (agentSplit && mobileRef.current ? (
+														? (agentSplit && isMobileView ? (
 															<button
 																type="button"
 																className="empty-hint-action"
@@ -4502,6 +4499,7 @@ export default function App() {
 							chatId={currentSession?.chatId ?? null}
 							onClose={() => setChatTocOpen(false)}
 							onJump={(floor) => {
+								if (mobileRef.current) setChatTocOpen(false);
 								const el = listRef.current?.querySelector(`[data-floor="${floor}"]`) as HTMLElement | null;
 								if (el) {
 									el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -4567,8 +4565,13 @@ export default function App() {
 								</div>
 							</aside>
 						);
-						// agent 模式：面板盖在中间的稿子栏上，不占讨论栏的位置
-						const host = agentSplit ? pagesRef.current?.querySelector(".story-pane") : null;
+						// 手机端：直接挂到 .app 顶层全屏覆盖，彻底脱离 .agent-pages / .center 层叠上下文；
+						// 桌面 agent 模式：面板盖在中间稿子栏上，不占讨论栏
+						const host = isMobileView
+							? document.querySelector(".app")
+							: agentSplit
+								? pagesRef.current?.querySelector(".story-pane")
+								: null;
 						return host ? createPortal(pane, host) : pane;
 					})()}
 					</div>
@@ -5008,91 +5011,6 @@ export default function App() {
 					</button>
 				)}
 			</div>
-			{/* 手机端底部四格导航栏（对话界面是主界面不占按钮；再次点击当前按钮或点 ✕ 自然回到对话） */}
-			{mobileMoreOpen && (
-				<>
-					<div className="wb-mobile-more-backdrop" onClick={() => setMobileMoreOpen(false)} />
-					<div className="wb-mobile-more-sheet" role="menu" aria-label={t("更多")}>
-						{MOBILE_MORE_TABS.map((sid) => {
-							const Ic = PANEL_ICON[sid];
-							const active = leftPanel === sid && !sidebarOpen;
-							return (
-								<button
-									key={sid}
-									type="button"
-									role="menuitem"
-									className={`wb-mobile-more-item ${active ? "active" : ""}`}
-									onClick={() => {
-										setMobileMoreOpen(false);
-										setSidebarOpen(false);
-										openLeft(leftPanel === sid ? null : sid);
-									}}
-								>
-									<span className="wb-mobile-more-item-icon">
-										<Ic size={18} />
-									</span>
-									<span className="wb-mobile-more-item-label">{panelLabel(sid)}</span>
-								</button>
-							);
-						})}
-					</div>
-				</>
-			)}
-			<nav className="wb-mobile-tabbar" aria-label={t("板块")}>
-				{MOBILE_PRIMARY_TABS.map((sid) => {
-					const Ic = PANEL_ICON[sid];
-					const active = leftPanel === sid && !sidebarOpen;
-					return (
-						<button
-							key={sid}
-							type="button"
-							className={`wb-mobile-tab ${active ? "active" : ""}`}
-							aria-current={active}
-							onClick={() => {
-								setMobileMoreOpen(false);
-								setSidebarOpen(false);
-								openLeft(leftPanel === sid ? null : sid);
-							}}
-						>
-							<span className="wb-mobile-tab-icon">
-								<Ic size={19} />
-							</span>
-							<span className="wb-mobile-tab-label">{panelLabel(sid)}</span>
-						</button>
-					);
-				})}
-				{(() => {
-					const activeMoreId =
-						leftPanel != null && MOBILE_MORE_TABS.includes(leftPanel as PanelId)
-							? (leftPanel as PanelId)
-							: null;
-					const ActiveMoreIcon = activeMoreId ? PANEL_ICON[activeMoreId] : IconMore;
-					const moreActive = (activeMoreId !== null || mobileMoreOpen) && !sidebarOpen;
-					return (
-						<button
-							type="button"
-							className={`wb-mobile-tab ${moreActive ? "active" : ""}`}
-							aria-expanded={mobileMoreOpen}
-							onClick={() => {
-								setSidebarOpen(false);
-								if (activeMoreId) {
-									openLeft(null);
-									setMobileMoreOpen(false);
-								} else {
-									setMobileMoreOpen((v) => !v);
-								}
-							}}
-						>
-							<span className="wb-mobile-tab-icon">
-								<ActiveMoreIcon size={19} />
-							</span>
-							<span className="wb-mobile-tab-label">
-								{activeMoreId ? panelLabel(activeMoreId) : t("更多")}
-							</span>
-						</button>
-					);
-				})()}
-			</nav>
 			</div>
 			<PreviewRunner request={previewRequest} onClose={() => setPreviewRequest(null)} />
 			{floatPanel &&
@@ -5142,7 +5060,7 @@ export default function App() {
 			  * 梨园自己的悬浮球：常驻的面板启动器（世界线 / 登场名录 / agent 自建面板）。
 			  * 顶栏与底栏的老入口都留着——它是多一条路，不是替换掉肌肉记忆。
 			  */}
-			{!studioOpen && !welcome && (
+			{!studioOpen && !welcome && (!isMobileView || (!middleOpen && !rightPanel && !chatTocOpen && !composerTools && !sidebarOpen && !namingProject && !storeOpen)) && (
 				<PanelOrb
 					entries={[
 					{

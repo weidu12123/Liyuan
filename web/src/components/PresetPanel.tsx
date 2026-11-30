@@ -34,7 +34,7 @@ import {
 	type RulesSaveResponse,
 } from "../api.ts";
 import { renderMarkdown } from "./ArtifactPanel.tsx";
-import { IconClose, IconPreset } from "./icons.tsx";
+import { IconChevronLeft, IconClose, IconPreset } from "./icons.tsx";
 import { bumpWatchPanels, ConfirmButton, PanelStatus, SliderField, Toggle, useAction, usePanelData } from "./kit.tsx";
 import { sortAssetItems, useAssetSort } from "../assetSort.ts";
 import { t } from "../i18n/index.ts";
@@ -1393,6 +1393,9 @@ function PresetBlockEditorSubPane({
 		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title" title={headerTitle}>
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconPreset size={15} />
 					<span>{headerTitle}</span>
 				</span>
@@ -1540,6 +1543,9 @@ function PresetSamplersSubPane({
 		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title" title={headerTitle}>
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconPreset size={15} />
 					<span>{headerTitle}</span>
 				</span>
@@ -1764,6 +1770,9 @@ function PromptSlotEditorSubPane({
 		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title" title={headerTitle}>
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconPreset size={15} />
 					<span>{headerTitle}</span>
 				</span>

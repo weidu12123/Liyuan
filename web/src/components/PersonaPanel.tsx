@@ -18,7 +18,7 @@ import {
 	type PersonasResponse,
 	type RpConfigView,
 } from "../api.ts";
-import { IconBot, IconCheck, IconClose, IconPersona, IconPlus, IconSearch, IconTrash } from "./icons.tsx";
+import { IconBot, IconCheck, IconChevronLeft, IconClose, IconPersona, IconPlus, IconSearch, IconTrash } from "./icons.tsx";
 import { AvatarCropModal } from "./AvatarCropModal.tsx";
 import { bumpAvatarBust, bumpWatchPanels, ConfirmButton, PanelStatus, Toggle, useAction, useAvatarBust, usePanelData } from "./kit.tsx";
 import { sortAssetItems, useAssetSort } from "../assetSort.ts";
@@ -668,6 +668,9 @@ export function PersonaEditorPane({
 		<aside className="rc-lore-picker conn-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title">
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconPersona size={15} />
 					<span>{headerTitle}</span>
 				</span>
@@ -1687,6 +1690,9 @@ export function BtwEditorPane({
 		<aside className="rc-lore-picker conn-editor-sub" aria-label={headerTitle}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title">
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconBot size={15} />
 					<span>{headerTitle}</span>
 				</span>

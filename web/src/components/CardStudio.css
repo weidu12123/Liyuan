@@ -166,13 +166,13 @@
 	background: var(--surface-dim);
 }
 .cs-nav-toggle-btn {
-	display: none !important;
+	display: none;
 }
 .cs-nav-close-btn {
-	display: none !important;
+	display: none;
 }
 .cs-sidebar-backdrop {
-	display: none !important;
+	display: none;
 }
 
 /* 标准梨园操作按钮 */
@@ -769,11 +769,11 @@
 	font-weight: 600;
 }
 
-/* 响应式适配 */
-@media (max-width: 900px) {
+/* 响应式适配（与全局手机端 999px 断点保持一致） */
+@media (max-width: 999px) {
 	/* 移动端顶栏紧凑排布与卡名空间保护 */
 	.cs-nav-toggle-btn {
-		display: inline-flex;
+		display: inline-flex !important;
 		align-items: center;
 		gap: 4px;
 		padding: 2px 7px;
@@ -800,31 +800,37 @@
 		border-radius: 4px;
 		color: var(--accent-strong);
 	}
-	.cs-header-title {
+	.cs-header-title,
+	.cs-header-sep {
 		display: none !important;
 	}
 	.cs-header-card-name {
-		max-width: 7em !important;
+		max-width: 6.5em !important;
 	}
 	.cs-header-badge-count {
 		display: none !important;
 	}
 	.cs-header {
-		padding: 0 10px;
-		gap: 6px;
+		padding: 0 8px;
+		padding-top: env(safe-area-inset-top, 0px);
+		height: calc(40px + env(safe-area-inset-top, 0px));
+		gap: 5px;
+	}
+	.cs-header-left {
+		gap: 5px;
 	}
 	.cs-header-right {
 		gap: 3px;
 	}
 	.cs-btn-micro {
-		padding: 2px 6px;
+		padding: 3px 6px;
 		font-size: 11px;
 	}
 
 	/* 侧栏转为全高滑出抽屉，不再强行侵占编辑区横向宽度 */
 	.cs-sidebar-left {
 		position: fixed !important;
-		top: 38px !important;
+		top: calc(40px + env(safe-area-inset-top, 0px)) !important;
 		left: 0 !important;
 		bottom: 0 !important;
 		width: min(280px, 82vw) !important;
@@ -850,7 +856,7 @@
 		display: block !important;
 		position: fixed !important;
 		inset: 0 !important;
-		top: 38px !important;
+		top: calc(40px + env(safe-area-inset-top, 0px)) !important;
 		background: rgb(0 0 0 / 40%) !important;
 		z-index: 150 !important;
 		backdrop-filter: blur(2px) !important;
@@ -912,6 +918,15 @@
 		height: auto;
 		overflow-y: visible;
 		padding: 14px 14px 20px;
+	}
+}
+
+@media (max-width: 520px) {
+	.cs-back-btn span {
+		display: none;
+	}
+	.cs-back-btn {
+		padding: 3px 6px;
 	}
 }
 

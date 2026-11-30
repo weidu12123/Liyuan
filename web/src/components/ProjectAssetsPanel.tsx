@@ -926,7 +926,7 @@ export function ProjectAssetsPanel({
 							)}
 							<button
 								type="button"
-								className="proj-act-icon-btn"
+								className="proj-act-icon-btn fs-open-os-btn"
 								title={t("在系统文件管理器中打开")}
 								aria-label={t("在系统文件管理器中打开")}
 								onClick={() => void openInOs()}

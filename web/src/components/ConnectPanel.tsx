@@ -1367,6 +1367,9 @@ export function ConnectEditorPane({
 			<aside className="rc-lore-picker conn-editor-sub" aria-label={key}>
 				<div className="panel-head rc-lore-picker-head">
 					<span className="panel-head-title">
+						<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+							<IconChevronLeft size={16} />
+						</button>
 						<IconModel size={15} />
 						<span>{key}</span>
 					</span>
@@ -1400,6 +1403,9 @@ export function ConnectEditorPane({
 			<aside className="rc-lore-picker conn-editor-sub" aria-label={t("配置文件")}>
 				<div className="panel-head rc-lore-picker-head">
 					<span className="panel-head-title">
+						<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+							<IconChevronLeft size={16} />
+						</button>
 						<IconModel size={15} />
 						<span>{t("配置文件")}</span>
 					</span>
@@ -1452,6 +1458,9 @@ export function ConnectEditorPane({
 		<aside className="rc-lore-picker conn-editor-sub" aria-label={isGen ? t("添加新渠道") : t("修改渠道配置")}>
 			<div className="panel-head rc-lore-picker-head">
 				<span className="panel-head-title">
+					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
+						<IconChevronLeft size={16} />
+					</button>
 					<IconModel size={15} />
 					<span>{isGen ? t("添加新渠道") : `${t("修改渠道配置")} · ${target.id}`}</span>
 				</span>

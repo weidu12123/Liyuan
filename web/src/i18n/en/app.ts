@@ -40,7 +40,7 @@ export const app: Record<string, string> = {
 	"板块": "Panels",
 	"侧栏": "Sidebar",
 	"收起 / 展开侧栏": "Toggle sidebar",
-	"更多": "More",
+	"返回": "Back",
 	"返回对话": "Back to chat",
 	"用户角色：{name}": "Persona: {name}",
 	"用户角色：{name}（点击查看或切换）": "Persona: {name} (click to view or switch)",

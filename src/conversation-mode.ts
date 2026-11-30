@@ -2,6 +2,8 @@
  * One session tree; modes select views of it, never separate conversations.
  * `agent`（docs/PLAN-AGENT-MODE.md）是子项目属性而非树上开关：正文住章文件，树上只有讨论与数据条目。
  */
+import { getUiLocale } from "./i18n/index.ts";
+
 export type ConversationMode = "roleplay" | "authoring" | "agent";
 export const CONVERSATION_MODE_TYPE = "liyuan-mode";
 export const CONVERSATION_PROCESS_TYPE = "liyuan-process";
@@ -128,6 +130,26 @@ export function authoringHistory(branch: ConversationEntry[]): ContextMessage[] 
 		if (e.type === "custom_message") {
 			if (e.customType === "rp-greeting" || e.customType === "rp-edited-reply") messages.push(asAssistant(contextText(e.content)));
 			else if (e.customType === "rp-import") messages.push(asUser(contextText(e.content)));
+		}
+		// 用户在两轮之间对 正文/ 章节执行的增删改导或检查点恢复：作为客观事实事件回放进讨论历史，使 agent 知晓用户做过的章节操作
+		if (e.type === "custom" && e.customType === "liyuan-story-checkpoint") {
+			const cp = e.data as {
+				author?: string;
+				message?: string;
+				changed?: { added?: string[]; modified?: string[]; renamed?: Array<[string, string]>; removed?: string[] };
+			} | undefined;
+			if (cp?.author === "user" && typeof cp.message === "string") {
+				const en = getUiLocale() === "en";
+				const c = cp.changed;
+				const parts: string[] = [];
+				if (c?.added?.length) parts.push(en ? `added: ${c.added.join(", ")}` : `新增 ${c.added.join("、")}`);
+				if (c?.modified?.length) parts.push(en ? `modified: ${c.modified.join(", ")}` : `修改 ${c.modified.join("、")}`);
+				if (c?.renamed?.length) parts.push(en ? `renamed: ${c.renamed.map(([a, b]) => `${a}->${b}`).join(", ")}` : `改名 ${c.renamed.map(([a, b]) => `${a}→${b}`).join("、")}`);
+				if (c?.removed?.length) parts.push(en ? `deleted: ${c.removed.join(", ")}` : `删除 ${c.removed.join("、")}`);
+				const detail = parts.length ? (en ? ` (${parts.join("; ")})` : `（${parts.join("；")}）`) : "";
+				messages.push(asUser(en ? `[User Manuscript Action] ${cp.message}${detail}` : `【用户正文操作】${cp.message}${detail}`));
+				continue;
+			}
 		}
 		// Old diagnostics are textual records, not fabricated native tool exchanges.
 		if (!hasRecords && e.type === "custom" && e.customType === "rp-text-debug") {

@@ -357,6 +357,17 @@ export interface RestHost {
 	storyDiff(checkpointId: string): { files: FileDiff[] };
 	/** 用户直接改稿：写文件（text 为 null＝删除）并立即落检查点（来源 user） */
 	editStoryFile(input: { name: string; text: string | null }): Promise<{ checkpointId?: string }>;
+	/** 用户批量操作正文章节（新建/导入覆盖/重命名/删除旧章）并合并落单条检查点 */
+	applyStoryBatch?(input: {
+		upserts?: Array<{ name: string; text: string }>;
+		renames?: Array<{ from: string; to: string }>;
+		deletes?: string[];
+		message?: string;
+	}): Promise<{ checkpointId?: string; files: string[] }>;
+	/** 一键拼接多格式导出当前写作项目章节 */
+	exportStory?(opts: { format: "txt" | "md" | "html" | "zip"; files?: string[]; title?: string }): import("../src/novel-export.ts").ExportArtifact;
+	/** 导出当前对话记录（带楼层目录离线 HTML / TXT / MD） */
+	exportSession?(opts: { format: "html" | "txt" | "md"; title?: string }): import("../src/novel-export.ts").ExportArtifact;
 	/** 当前活跃子项目是否为写作（agent）模式 */
 	isCurrentChatAgent?(): boolean;
 	/** 当前活跃会话文件绝对路径（防文件浏览器误删） */
@@ -2400,6 +2411,58 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				sendJson(res, 200, { ok: true, ...(await host.editStoryFile({ name, text: body.text })) });
 				return true;
 			}
+			case "POST /api/story/batch": {
+				if (refuseWhileStreaming()) return true;
+				if (!host.applyStoryBatch) throw new Error(t("当前环境不支持章节批处理"));
+				const body = JSON.parse(await readBody(req)) as {
+					upserts?: Array<{ name?: string; text?: string }>;
+					renames?: Array<{ from?: string; to?: string }>;
+					deletes?: string[];
+					message?: string;
+				};
+				const upserts = Array.isArray(body.upserts)
+					? body.upserts
+							.filter((u) => typeof u?.name === "string" && typeof u?.text === "string")
+							.map((u) => ({ name: u.name!.trim(), text: u.text! }))
+					: undefined;
+				const renames = Array.isArray(body.renames)
+					? body.renames
+							.filter((r) => typeof r?.from === "string" && typeof r?.to === "string")
+							.map((r) => ({ from: r.from!.trim(), to: r.to!.trim() }))
+					: undefined;
+				const deletes = Array.isArray(body.deletes)
+					? body.deletes.filter((d): d is string => typeof d === "string" && d.trim().length > 0).map((d) => d.trim())
+					: undefined;
+				const message = typeof body.message === "string" ? body.message.trim() : undefined;
+				sendJson(res, 200, { ok: true, ...(await host.applyStoryBatch({ upserts, renames, deletes, message })) });
+				return true;
+			}
+			case "GET /api/story/export": {
+				if (!host.exportStory) throw new Error(t("当前环境不支持正文导出"));
+				const rawFmt = (query.get("format") ?? "txt").trim().toLowerCase();
+				const format = (rawFmt === "md" || rawFmt === "html" || rawFmt === "zip" ? rawFmt : "txt") as "txt" | "md" | "html" | "zip";
+				const filesRaw = (query.get("files") ?? "").trim();
+				const files = filesRaw ? filesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+				const title = (query.get("title") ?? "").trim() || undefined;
+				const out = host.exportStory({ format, files, title });
+				writeMaybeGzip(res, 200, out.data, {
+					"content-type": out.mime,
+					"content-disposition": `attachment; filename="story.${out.ext}"; filename*=UTF-8''${encodeURIComponent(out.fileName)}`,
+				});
+				return true;
+			}
+			case "GET /api/session/export": {
+				if (!host.exportSession) throw new Error(t("当前环境不支持对话导出"));
+				const rawFmt = (query.get("format") ?? "html").trim().toLowerCase();
+				const format = (rawFmt === "txt" || rawFmt === "md" ? rawFmt : "html") as "html" | "txt" | "md";
+				const title = (query.get("title") ?? "").trim() || undefined;
+				const out = host.exportSession({ format, title });
+				writeMaybeGzip(res, 200, out.data, {
+					"content-type": out.mime,
+					"content-disposition": `attachment; filename="transcript.${out.ext}"; filename*=UTF-8''${encodeURIComponent(out.fileName)}`,
+				});
+				return true;
+			}
 
 			// ---- 世界线（存档时间线） ----
 			case "GET /api/worldline": {
@@ -3126,13 +3189,16 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				});
 				return true;
 			}
-			// 导入子项目包：落成新的 对话/<新id>/（不覆盖现有），会话重绑定到当前卡
+			// 导入子项目包：落成新的 对话/<新id>/（不覆盖现有），会话重绑定到目标卡（支持 ?card= 指定目标卡）
 			case "POST /api/chats/import": {
-				const space = resolveCardSpace(host.cwd, loadConfig(host.cwd).card);
+				const cardParam = (query.get("card") ?? "").trim();
+				const cardRef = cardParam ? (cardParam.startsWith("cards/") ? cardParam : `cards/${cardParam}`) : loadConfig(host.cwd).card;
+				const space = resolveCardSpace(host.cwd, cardRef);
 				if (!space) throw new Error(t("当前卡不在 cards/（老布局没有对话层）"));
 				const body = await readBodyRaw(req, MAX_UPLOAD);
 				if (!body.length) throw new Error(t("缺少包体（.zip）"));
-				const r = importChatZip(space.dir, body, loadConfig(host.cwd).card);
+				const r = importChatZip(space.dir, body, space.cardRef);
+				await host.refreshSessionsBroadcast?.();
 				sendJson(res, 200, { ok: true, ...r });
 				return true;
 			}

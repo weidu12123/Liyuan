@@ -12,6 +12,7 @@ import {
 	apiGet,
 	apiGetCacheClear,
 	apiPost,
+	apiPostFile,
 	fsCardChats,
 	importCard,
 	type CardLibItem,
@@ -23,6 +24,7 @@ import {
 	IconChevronDown,
 	IconChevronRight,
 	IconClose,
+	IconDownload,
 	IconEdit,
 	IconFolder,
 	IconGrid,
@@ -32,6 +34,7 @@ import {
 	IconSessions,
 	IconStar,
 	IconTrash,
+	IconUpload,
 	IconUploads,
 } from "./icons.tsx";
 import {
@@ -796,6 +799,7 @@ export function CardHistoryPane({
 	const [newDesc, setNewDesc] = useState("");
 	const [importing, setImporting] = useState(false);
 	const importRef = useRef<HTMLInputElement>(null);
+	const chatZipInputRef = useRef<HTMLInputElement>(null);
 	const canCreateCard = newCardName.trim().length > 0 && newFirstMes.trim().length > 0;
 
 	// 卡元数据
@@ -1001,6 +1005,17 @@ export function CardHistoryPane({
 											{proj.name}
 										</span>
 										<span className="ch-count-pill">{proj.sessions.length}</span>
+										{folder && (
+											<a
+												className="story-icon-btn ch-proj-exp"
+												href={`/api/chats/export?chatId=${encodeURIComponent(proj.id)}&card=${encodeURIComponent(folder)}`}
+												download
+												title={t("导出此项目 (.zip)")}
+												onClick={(e) => e.stopPropagation()}
+											>
+												<IconDownload size={12} />
+											</a>
+										)}
 										<button
 											type="button"
 											className="up-pick-btn ch-proj-add"
@@ -1164,12 +1179,44 @@ export function CardHistoryPane({
 										<IconEdit size={12} />
 										<span>{t("写卡平台")}</span>
 									</button>
+									{folder && (
+										<button
+											type="button"
+											className="rc-btn ch-import-zip-btn"
+											disabled={busy}
+											title={t("导入导出的梨园项目包 (.zip)")}
+											onClick={() => chatZipInputRef.current?.click()}
+										>
+											<IconUpload size={12} />
+											<span>{t("导入项目")}</span>
+										</button>
+									)}
 								</div>
 							</div>
 						</div>
 
 						{/* 主新建动作条 */}
 						<div className="ch-new-bar">
+							<input
+								ref={chatZipInputRef}
+								type="file"
+								accept=".zip,application/zip"
+								hidden
+								onChange={(e) => {
+									const f = e.target.files?.[0];
+									e.target.value = "";
+									if (!f || !folder) return;
+									void run(async () => {
+										const r = await apiPostFile<{ chatId: string; fileCount: number }>(
+											`/api/chats/import?card=${encodeURIComponent(folder)}`,
+											f,
+										);
+										await loadCardChats();
+										onCardLibraryChanged?.();
+										toast("info", t("已导入项目（{n} 个会话）", { n: r.fileCount }));
+									});
+								}}
+							/>
 							<button
 								type="button"
 								className="rc-btn rc-btn-primary ch-new-btn"

@@ -80,6 +80,7 @@ import {
 	IconDock,
 	IconDownload,
 	IconFolder,
+	IconList,
 	IconPencil,
 	IconLorebook,
 	IconLibrary,
@@ -157,7 +158,8 @@ import { ThemePanel } from "./components/ThemePanel.tsx";
 import { SessionStatsBar, StatusStrip } from "./components/StatusStrip.tsx";
 import { UploadsPanel } from "./components/UploadsPanel.tsx";
 import { StoreModal, WorldlinePanel } from "./components/WorldlinePanel.tsx";
-import { StoryPane, type StoryDiffFile, type StoryFileView } from "./components/StoryPane.tsx";
+import { StoryPane, type StoryBatchPayload, type StoryDiffFile, type StoryFileView } from "./components/StoryPane.tsx";
+import { ChatOutlineDrawer, extractOutlineFloors } from "./components/ChatOutlineDrawer.tsx";
 import { captureStoryPng } from "./captureStory.ts";
 import { useWire, type ConnState } from "./ws.ts";
 import type {
@@ -354,6 +356,7 @@ export default function App() {
 	const storyDragRef = useRef(false);
 	/** 讨论区检查点卡片点击 → 稿子视图历史里展开它 */
 	const [storyFocus, setStoryFocus] = useState<{ file?: string; checkpointId?: string; tick: number } | null>(null);
+	const [chatTocOpen, setChatTocOpen] = useState(false);
 	const [toolNote, setToolNote] = useState<string | null>(null);
 	/** 压缩进行中（引擎 compaction 帧驱动）：常驻到结束，含开始时刻做计时 */
 	const [compacting, setCompacting] = useState<{ detail: string; since: number } | null>(null);
@@ -3686,8 +3689,20 @@ export default function App() {
 						</div>
 					)}
 				</div>
-				{/* 右侧：当前用户角色（Persona）快速选择气泡 */}
+				{/* 右侧：扮演对话目录导航 + 当前用户角色（Persona）快速选择气泡 */}
 				<div className="tb-side tb-side-right">
+					{!welcome && !agentSplit && messages.length > 0 && (
+						<button
+							type="button"
+							className={`tb-btn ${chatTocOpen ? "active" : ""}`}
+							onClick={() => setChatTocOpen((v) => !v)}
+							aria-expanded={chatTocOpen}
+							aria-label={t("对话目录与导出")}
+							title={t("对话楼层目录与离线导出")}
+						>
+							<IconList size={17} />
+						</button>
+					)}
 					<div className="tb-persona-wrap">
 						<button
 							type="button"
@@ -3948,6 +3963,13 @@ export default function App() {
 								skin={cardSkin}
 								focus={storyFocus}
 								busy={busy}
+								bookTitle={
+									chats?.find((c) => c.id === currentSession?.chatId)?.name ||
+									currentSession?.name ||
+									charName ||
+									undefined
+								}
+								chatId={currentSession?.chatId ?? null}
 								onBack={() => setStoryTab("chat")}
 								chatCollapsed={chatCollapsed}
 								onToggleChat={() => setChatCollapsed((v) => !v)}
@@ -3956,6 +3978,16 @@ export default function App() {
 										await apiPost("/api/story/edit", { name: f.name, text });
 									} catch (e) {
 										pushToast("error", t("保存失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
+										throw e;
+									}
+								}}
+								onBatch={async (payload: StoryBatchPayload) => {
+									try {
+										await apiPost("/api/story/batch", payload);
+										const refreshed = await apiGet<{ files: StoryFileView[] }>("/api/story", { bypassCache: true });
+										setStoryFiles(refreshed.files);
+									} catch (e) {
+										pushToast("error", t("操作失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
 										throw e;
 									}
 								}}
@@ -4464,6 +4496,23 @@ export default function App() {
 						</button>
 					)}
 					</div>
+					{!welcome && !agentSplit && chatTocOpen && (
+						<ChatOutlineDrawer
+							floors={extractOutlineFloors(blocks, charName, userName)}
+							chatId={currentSession?.chatId ?? null}
+							onClose={() => setChatTocOpen(false)}
+							onJump={(floor) => {
+								const el = listRef.current?.querySelector(`[data-floor="${floor}"]`) as HTMLElement | null;
+								if (el) {
+									el.scrollIntoView({ behavior: "smooth", block: "center" });
+									el.classList.remove("msg-floor-flash");
+									void el.offsetWidth;
+									el.classList.add("msg-floor-flash");
+									window.setTimeout(() => el.classList.remove("msg-floor-flash"), 1400);
+								}
+							}}
+						/>
+					)}
 					{rightPanel && (() => {
 						const pane = (
 							<aside className="stage-col stage-col-right" aria-label={panelLabel(rightPanel) || t("状态栏")}>

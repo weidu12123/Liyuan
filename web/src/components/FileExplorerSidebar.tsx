@@ -15,6 +15,7 @@ import {
 	apiGet,
 	apiGetCacheClear,
 	apiPost,
+	apiPostFile,
 	apiPut,
 	formatFsBytes,
 	formatFsDiskPath,
@@ -285,8 +286,10 @@ export function FileExplorerSidebar({
 	const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 	const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
 	const [uploadTarget, setUploadTarget] = useState<{ scope: FsScope; dir: string } | null>(null);
+	const [importChatZipFolder, setImportChatZipFolder] = useState<string | null>(null);
 
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
+	const chatZipInputRef = useRef<HTMLInputElement | null>(null);
 	const menuRef = useRef<HTMLDivElement | null>(null);
 	const renameInputRef = useRef<HTMLInputElement | null>(null);
 	const renameSubmittingRef = useRef(false);
@@ -1460,6 +1463,32 @@ export function FileExplorerSidebar({
 					e.target.value = "";
 				}}
 			/>
+			<input
+				ref={chatZipInputRef}
+				type="file"
+				accept=".zip,application/zip"
+				hidden
+				onChange={(e) => {
+					const f = e.target.files?.[0];
+					const folderTarget = importChatZipFolder;
+					e.target.value = "";
+					setImportChatZipFolder(null);
+					if (!f || !folderTarget) return;
+					void (async () => {
+						try {
+							const r = await apiPostFile<{ chatId: string; fileCount: number }>(
+								`/api/chats/import?card=${encodeURIComponent(folderTarget)}`,
+								f,
+							);
+							await loadCardChats(folderTarget);
+							onFsChanged();
+							toast("info", t("已导入项目（{n} 个会话）", { n: r.fileCount }));
+						} catch (err) {
+							toast("error", err instanceof Error ? err.message : String(err));
+						}
+					})();
+				}}
+			/>
 
 			{/* 排序方式切换条（位于 MCP 与 用户角色 之间，统一作用于左栏与各资产列表） */}
 			<div className="fe-sort-bar" role="group" aria-label={t("列表排序方式")}>
@@ -2489,6 +2518,18 @@ export function FileExplorerSidebar({
 								}}
 							>
 								<IconPlus size={13} /> <span>{t("新建写作项目")}</span>
+							</button>
+							<button
+								type="button"
+								className="fe-ctx-item"
+								onClick={() => {
+									const f = contextMenu.folder;
+									setContextMenu(null);
+									setImportChatZipFolder(f);
+									chatZipInputRef.current?.click();
+								}}
+							>
+								<IconUpload size={13} /> <span>{t("导入项目 (zip)")}</span>
 							</button>
 							<div className="fe-ctx-sep" />
 							<button

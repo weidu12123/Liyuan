@@ -161,6 +161,13 @@ export const RP_COMMANDS: CommandMeta[] = [
 		mode: "roleplay",
 	},
 	{
+		name: "export",
+		usage: "/export [txt / md / html / zip]", // i18n-ignore：localizedCommands 用时翻译
+		description: "导出当前小说正文（一键拼接 txt/md/离线目录 html/分章 zip）或当前扮演对话记录", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
 		name: "rp",
 		usage: "/rp",
 		description: "切换角色扮演模式（关闭后恢复 coding 工具）", // i18n-ignore：localizedCommands 用时翻译

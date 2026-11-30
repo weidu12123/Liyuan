@@ -11,7 +11,7 @@
  *   --new 开新会话；默认续接最近会话。同一会话勿同时开 TUI（无文件锁）。
  */
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
@@ -161,8 +161,9 @@ import {
 	type WireCheckpoint,
 } from "./wire.ts";
 import { chapterTitle, listStoryFiles, STORY_CHECKPOINT_TYPE, StoryHistory, storyDirectory, type Checkpoint } from "../src/stage/story-history.ts";
+import { exportChatTranscript, exportNovelManuscript, normalizeChapterFileName } from "../src/novel-export.ts";
 import { DISCUSSION_SUMMARY_TYPE } from "../src/stage/discussion.ts";
-import { chatDirOf, chatSessionsDirOf, insidePath, sameCardPath } from "../src/paths.ts";
+import { CHAT_META_FILE, chatDirOf, chatSessionsDirOf, insidePath, sameCardPath } from "../src/paths.ts";
 import { readSessionCardInfo } from "../src/session-scan.ts";
 import { getUiLocale, t } from "../src/i18n/index.ts";
 import { cardFileIn, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isInternalChatWorkspacePath, listChatMarkdownAssets, listCardSpaces, loadCardConfig, mergeCardConfig, migrateLegacyCardChats, resolveCardSpace } from "../src/cardspace.ts";
@@ -2152,6 +2153,121 @@ const restHost: RestHost = {
 		}
 		resyncAll();
 		return { checkpointId: cp?.id };
+	},
+	async applyStoryBatch(input) {
+		const chatDir = agentChatDir();
+		if (!chatDir) throw new Error(t("当前不是 agent 子项目"));
+		if (stage.isStreaming) throw new Error(t("模型正在写，稍后再改"));
+		const dir = storyDirectory(chatDir);
+		mkdirSync(dir, { recursive: true });
+		const renames = input.renames ?? [];
+		const deletes = input.deletes ?? [];
+		const upserts = input.upserts ?? [];
+		const validName = (n: string): string => {
+			const normalized = n.toLowerCase().endsWith(".md") ? n.trim() : normalizeChapterFileName(n);
+			if (!STORY_FILE_NAME_RE.test(normalized) || normalized.startsWith(".")) {
+				throw new Error(t("文件名须是稿子目录下的 .md 文件"));
+			}
+			return normalized;
+		};
+		const actionSummaryParts: string[] = [];
+		for (const r of renames) {
+			const from = validName(r.from);
+			const to = validName(r.to);
+			if (from === to) continue;
+			const fromAbs = join(dir, from);
+			const toAbs = join(dir, to);
+			if (!existsSync(fromAbs)) throw new Error(t("章节不存在：{name}", { name: from }));
+			if (existsSync(toAbs)) throw new Error(t("目标章节名已存在：{name}", { name: to }));
+			renameSync(fromAbs, toAbs);
+			actionSummaryParts.push(t("重命名 {from} → {to}", { from, to }));
+		}
+		for (const rawDel of deletes) {
+			const delName = validName(rawDel);
+			const abs = join(dir, delName);
+			if (existsSync(abs)) {
+				rmSync(abs);
+				actionSummaryParts.push(t("删除旧章 {name}", { name: delName }));
+			}
+		}
+		for (const u of upserts) {
+			const targetName = validName(u.name);
+			const abs = join(dir, targetName);
+			const existed = existsSync(abs);
+			writeFileSync(abs, u.text, "utf8");
+			actionSummaryParts.push(existed ? t("更新章节 {name}", { name: targetName }) : t("导入/新建章节 {name}", { name: targetName }));
+		}
+		const autoMsg = actionSummaryParts.join(t("；")) || t("整理章节");
+		const message = input.message?.trim() || autoMsg;
+		const cp = new StoryHistory(chatDir).commit({ author: "user", message });
+		if (cp) {
+			const { files: _files, ...lite } = cp;
+			session.sessionManager.appendCustomEntry(STORY_CHECKPOINT_TYPE, lite);
+			session.sessionManager.flush();
+		}
+		resyncAll();
+		return {
+			checkpointId: cp?.id,
+			files: listStoryFiles(dir).map((f) => f.name),
+		};
+	},
+	exportStory(opts) {
+		const chatDir = agentChatDir();
+		if (!chatDir) throw new Error(t("当前不是 agent 子项目"));
+		const view = restHost.storyView();
+		const filterSet = opts.files?.length ? new Set(opts.files) : null;
+		const chapters = view.files
+			.filter((f) => !filterSet || filterSet.has(f.name))
+			.map((f) => ({ name: f.name, title: f.title, text: f.text, display: f.display, mtime: f.mtime }));
+		let defaultTitle = names.charName || t("未命名作品");
+		try {
+			const rawMeta = JSON.parse(readFileSync(join(chatDir, CHAT_META_FILE), "utf8")) as { name?: string };
+			if (typeof rawMeta?.name === "string" && rawMeta.name.trim()) defaultTitle = rawMeta.name.trim();
+		} catch {
+			/* ignore */
+		}
+		return exportNovelManuscript({
+			bookTitle: opts.title?.trim() || defaultTitle,
+			author: names.charName || undefined,
+			chapters,
+			format: opts.format,
+		});
+	},
+	exportSession(opts) {
+		const msgs = annotateSwipes(toWireHistory(branchMessages(), names, { skin: null }));
+		const turns: Array<{ floor: number; role: "user" | "assistant"; speaker: string; text: string }> = [];
+		let floor = 0;
+		for (const m of msgs) {
+			if (m.channel === "backstage") continue;
+			if (m.role !== "user" && m.role !== "assistant") continue;
+			const text = (m.text ?? "").trim();
+			if (!text) continue;
+			floor += 1;
+			turns.push({
+				floor,
+				role: m.role,
+				speaker: m.name?.trim() || (m.role === "user" ? names.userName || t("你") : names.charName || "AI"),
+				text,
+			});
+		}
+		const curChatDir = chatDirOfSessionDir(session.sessionManager.getSessionDir?.());
+		let defaultTitle = session.sessionManager.getSessionName?.()?.trim() || "";
+		if (!defaultTitle && curChatDir) {
+			try {
+				const rawMeta = JSON.parse(readFileSync(join(curChatDir, CHAT_META_FILE), "utf8")) as { name?: string };
+				if (typeof rawMeta?.name === "string" && rawMeta.name.trim()) defaultTitle = rawMeta.name.trim();
+			} catch {
+				/* ignore */
+			}
+		}
+		if (!defaultTitle) defaultTitle = names.charName || t("剧情对话记录");
+		return exportChatTranscript({
+			title: opts.title?.trim() || defaultTitle,
+			charName: names.charName || "AI",
+			userName: names.userName || t("你"),
+			turns,
+			format: opts.format,
+		});
 	},
 	isCurrentChatAgent: () => agentChatDir() !== null,
 	currentSessionFile: () => session.sessionFile,
@@ -4344,6 +4460,33 @@ const handlePrompt = async (text: string) => {
 			broadcast({ type: "notify", level: "info", text: t("已恢复文件并回到「{name}」之前", { name: target.message }) });
 			return;
 		}
+	}
+
+	const exportMatch = /^\/export(?:\s+(.*))?$/i.exec(trimmed);
+	if (exportMatch) {
+		const arg = (exportMatch[1] ?? "").trim().toLowerCase();
+		try {
+			const isAgent = stage?.mode === "agent" && !!agentChatDir();
+			const out = isAgent
+				? restHost.exportStory!({
+						format: (arg === "md" || arg === "html" || arg === "zip" || arg === "txt" ? arg : "txt") as "txt" | "md" | "html" | "zip",
+					})
+				: restHost.exportSession!({
+						format: (arg === "txt" || arg === "md" || arg === "html" ? arg : "html") as "html" | "txt" | "md",
+					});
+			const curChatDir = chatDirOfSessionDir(session.sessionManager.getSessionDir?.()) ?? cwd;
+			const outDir = join(curChatDir, "导出"); // i18n-ignore：固定导出磁盘子目录名
+			mkdirSync(outDir, { recursive: true });
+			const outPath = join(outDir, out.fileName);
+			writeFileSync(outPath, out.data);
+			const rel = relative(cwd, outPath).replace(/\\/g, "/");
+			if (cliMode) console.log(`[liyuan] exported -> ${outPath}`); // i18n-ignore：终端日志
+			broadcast({ type: "notify", level: "info", text: t("已导出至 {path}", { path: rel }) });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			broadcast({ type: "notify", level: "error", text: t("导出失败：{error}", { error: msg }) });
+		}
+		return;
 	}
 
 	// 只有已注册的命令可走命令通道。路径、// 与未知斜杠文本仍是当前模式的用户输入，

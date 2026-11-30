@@ -205,4 +205,7 @@ export const rest: Record<string, string> = {
 	"新建 {name}": "Created {name}",
 	"重命名 {from} → {to}": "Renamed {from} → {to}",
 	"导入 {name}": "Imported {name}",
+	"当前环境不支持章节批处理": "Chapter batch operations are not supported in this environment",
+	"当前环境不支持正文导出": "Manuscript export is not supported in this environment",
+	"当前环境不支持对话导出": "Transcript export is not supported in this environment",
 };

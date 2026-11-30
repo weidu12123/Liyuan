@@ -337,7 +337,7 @@ export function importChatZip(cardDir: string, zip: Buffer, currentCardRef: stri
 		let chatId = newChatId();
 		while (resolveExistingChatDir(cardDir, chatId)) chatId = newChatId();
 		const dest = join(targetRoot, chatId);
-		renameSync(root, dest);
+		copyPathSafe(root, dest);
 		mkdirSync(join(dest, CHAT_SESSIONS_DIR), { recursive: true }); // 空项目包没有会话目录：补上
 		rmSync(join(dest, "chat-manifest.json"), { force: true }); // 包元数据不进项目目录
 		let fileCount = 0;

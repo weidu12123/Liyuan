@@ -785,7 +785,7 @@ export function Bubble({
 	if (msg.channel === "authoring") {
 		const hasActions = !!(onReroll || onEdit || onRewind || onDelete || onCopy || onStore);
 		return (
-			<div className="msg msg-authoring">
+			<div className="msg msg-authoring" data-floor={floor !== undefined ? String(floor) : undefined}>
 				<div className="msg-head">
 					<span className="msg-name">{msg.mode === "agent" ? "agent" : t("工作")}</span>
 					{msg.unfinished && <span className="chip chip-unfinished">{t("已停止")}</span>}
@@ -882,6 +882,7 @@ export function Bubble({
 	return (
 		<div
 			className={`msg mes ${isUser ? "msg-user" : "msg-char"} ${isUser && msg.backstage ? "msg-user-backstage" : ""} ${editing ? "msg-editing" : ""} ${stage ? "msg-stage" : ""}`}
+			data-floor={floor !== undefined ? String(floor) : undefined}
 			data-mesid={msgIndex !== undefined ? String(msgIndex) : undefined}
 			data-message-id={msgIndex}
 			{...(msgIndex !== undefined ? ({ mesid: String(msgIndex) } as Record<string, string>) : {})}

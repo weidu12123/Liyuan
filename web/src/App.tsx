@@ -3057,25 +3057,7 @@ export default function App() {
 						<span>{t("关于")}</span>
 					</button>
 				</div>
-				<div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-					<LocaleSwitch compact onError={(msg) => pushToast("error", msg)} />
-					<button
-						type="button"
-						className="wb-foot-icon"
-						onClick={() => {
-							const curDark = getTheme() === "dark";
-							const next = curDark ? "light" : "dark";
-							setTheme(next);
-							setDark(next === "dark");
-							pushToast("info", next === "dark" ? t("已切换到黑夜模式") : t("已切换到白昼模式"));
-						}}
-						aria-label={dark ? t("切换到白天") : t("切换到黑夜")}
-						aria-pressed={dark}
-						title={dark ? t("白天") : t("黑夜")}
-					>
-						{dark ? <IconSun size={15.5} /> : <IconMoon size={15.5} />}
-					</button>
-				</div>
+				<LocaleSwitch compact onError={(msg) => pushToast("error", msg)} />
 			</div>
 		</aside>
 	);
@@ -3811,6 +3793,22 @@ export default function App() {
 							</>
 						)}
 					</div>
+					<button
+						type="button"
+						className="wb-foot-icon"
+						onClick={() => {
+							const curDark = getTheme() === "dark";
+							const next = curDark ? "light" : "dark";
+							setTheme(next);
+							setDark(next === "dark");
+							pushToast("info", next === "dark" ? t("已切换到黑夜模式") : t("已切换到白昼模式"));
+						}}
+						aria-label={dark ? t("切换到白天") : t("切换到黑夜")}
+						aria-pressed={dark}
+						title={dark ? t("白天") : t("黑夜")}
+					>
+						{dark ? <IconSun size={15.5} /> : <IconMoon size={15.5} />}
+					</button>
 				</div>
 			</header>
 

@@ -229,6 +229,7 @@ const mustAbsent = [
 	".liyuan-state",
 	".liyuan-uploads",
 	"assets/personas",
+	"downloads",
 	"CLAUDE.md",
 	"AGENTS.md",
 	"start.bat",

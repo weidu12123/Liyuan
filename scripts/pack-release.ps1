@@ -181,7 +181,7 @@ function Stage-Clean {
     ".rp-media", ".rp-uploads",
     ".playwright-mcp",
     ".superpowers", "superpowers",
-    "scratch", "summaries", "output", "persist", "artifacts",
+    "scratch", "summaries", "output", "persist", "artifacts", "downloads",
     "ab-test", "import-test", "liyuan-profiles",
     "data",
     # 桌面版为独立 Electron 封装（构建产物 app/dist/node_modules），源码包不包含
@@ -428,7 +428,7 @@ if catalogs[0] != catalogs[1]:
 forbidden_dirs = ['.liyuan-memory/', '.liyuan-state/', '.liyuan-uploads/', '.liyuan-lore/',
                   '.liyuan-codex/', '.liyuan-assistant/', '.liyuan-worldline/', '.liyuan-media/',
                   '.liyuan-audio/', '.liyuan-cache/', '.superpowers/', 'scratch/', 'summaries/',
-                  'output/', 'persist/', 'artifacts/', 'test/', 'assets/presets/', 'assets/personas/',
+                  'output/', 'persist/', 'artifacts/', 'downloads/', 'test/', 'assets/presets/', 'assets/personas/',
                   'assets/.vault/', 'assets/.回收站/']
 for d in forbidden_dirs:
     hits = [n for n in names if ('/' + d) in n]

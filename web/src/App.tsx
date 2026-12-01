@@ -155,6 +155,7 @@ import { ThemePanel } from "./components/ThemePanel.tsx";
 import { SessionStatsBar, StatusStrip } from "./components/StatusStrip.tsx";
 import { UploadsPanel } from "./components/UploadsPanel.tsx";
 import { StoreModal, WorldlinePanel } from "./components/WorldlinePanel.tsx";
+import { LocaleSwitch } from "./components/LocaleSwitch.tsx";
 import { StoryPane, type StoryBatchPayload, type StoryDiffFile, type StoryFileView } from "./components/StoryPane.tsx";
 import { ChatOutlineDrawer, extractOutlineFloors } from "./components/ChatOutlineDrawer.tsx";
 import { captureStoryPng } from "./captureStory.ts";
@@ -3056,22 +3057,25 @@ export default function App() {
 						<span>{t("关于")}</span>
 					</button>
 				</div>
-				<button
-					type="button"
-					className="wb-foot-icon"
-					onClick={() => {
-						const curDark = getTheme() === "dark";
-						const next = curDark ? "light" : "dark";
-						setTheme(next);
-						setDark(next === "dark");
-						pushToast("info", next === "dark" ? t("已切换到黑夜模式") : t("已切换到白昼模式"));
-					}}
-					aria-label={dark ? t("切换到白天") : t("切换到黑夜")}
-					aria-pressed={dark}
-					title={dark ? t("白天") : t("黑夜")}
-				>
-					{dark ? <IconSun size={15.5} /> : <IconMoon size={15.5} />}
-				</button>
+				<div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+					<LocaleSwitch compact onError={(msg) => pushToast("error", msg)} />
+					<button
+						type="button"
+						className="wb-foot-icon"
+						onClick={() => {
+							const curDark = getTheme() === "dark";
+							const next = curDark ? "light" : "dark";
+							setTheme(next);
+							setDark(next === "dark");
+							pushToast("info", next === "dark" ? t("已切换到黑夜模式") : t("已切换到白昼模式"));
+						}}
+						aria-label={dark ? t("切换到白天") : t("切换到黑夜")}
+						aria-pressed={dark}
+						title={dark ? t("白天") : t("黑夜")}
+					>
+						{dark ? <IconSun size={15.5} /> : <IconMoon size={15.5} />}
+					</button>
+				</div>
 			</div>
 		</aside>
 	);

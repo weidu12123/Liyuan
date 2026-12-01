@@ -9,7 +9,6 @@ export const core: Record<string, string> = {
 	"进入": "Enter",
 	"保存失败": "Save failed",
 	"界面语言": "Interface language",
-	"只换界面文案；模型用什么语言写正文由角色与提示词决定。": "Changes the interface text only; the language the model writes in is set by the character and the prompts.",
 
 	// 首页
 	"刚刚": "just now",

@@ -384,6 +384,8 @@ export interface RestHost {
 	deleteWorldlineSave(saveId: string): void;
 	/** 重命名世界线（自动名可改） */
 	renameWorldline(worldlineId: string, name: string): void;
+	/** 跳转到会话树任意节点（世界线 V2 画布） */
+	jumpWorldline?(entryId: string): Promise<void>;
 	/** 文生音并写入会话（气泡「配音」/ REST） */
 	ttsSpeak(text: string, caption?: string): Promise<{ src: string; bytes: number }>;
 	/** 向量记忆作用域：当前角色卡 + 当前对话（换卡/新对话 = 独立库） */
@@ -2484,6 +2486,16 @@ async function routeApiRequest(req: IncomingMessage, res: ServerResponse, host: 
 				const name = (body.name ?? "").trim();
 				if (!worldlineId || !name) throw new Error(t("需要 worldlineId 与 name"));
 				host.renameWorldline(worldlineId, name);
+				sendJson(res, 200, { ok: true, view: host.worldlineView() });
+				return true;
+			}
+			case "POST /api/worldline/jump": {
+				if (refuseWhileStreaming()) return true;
+				if (!host.jumpWorldline) throw new Error(t("当前环境不支持世界线跳转"));
+				const body = JSON.parse(await readBody(req)) as { entryId?: string };
+				const entryId = (body.entryId ?? "").trim();
+				if (!entryId) throw new Error(t("缺少 entryId"));
+				await host.jumpWorldline(entryId);
 				sendJson(res, 200, { ok: true, view: host.worldlineView() });
 				return true;
 			}

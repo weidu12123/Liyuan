@@ -8035,108 +8035,279 @@ label.drawer-btn {
 	accent-color: var(--accent);
 }
 
-/* 世界线分叉图 */
-.wl-canvas-wrap {
-	overflow: auto;
-	max-width: 100%;
-	margin: 0 -4px 8px;
-	padding: 4px;
-	border-radius: var(--radius);
+/* 世界线 V2：可拖拽/缩放节点画布 */
+.worldline-panel {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 0;
+	gap: 8px;
+}
+.wl-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	flex-shrink: 0;
+}
+.wl-toolbar-left,
+.wl-toolbar-right {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.wl-toolbar .drawer-btn {
+	white-space: nowrap;
+}
+.wl-stats {
+	font-size: 11px;
+	color: var(--text-soft);
 	background: var(--surface-dim);
 	border: 1px solid var(--hairline);
+	border-radius: 999px;
+	padding: 2px 8px;
+	white-space: nowrap;
 }
-.wl-tree {
-	display: block;
+.wl-zoom-group {
+	display: inline-flex;
+	align-items: center;
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius);
+	background: var(--surface);
+	overflow: hidden;
 }
-/*
- * 分叉图要原尺寸 + 横向滚动，不许缩放到「塞得下」。
- * 必须写成 `.panel-body svg.wl-tree` 才生效：通用规则 `.panel-body svg { max-width: 100% }`
- * 特异度更高，一直在静默盖掉这里裸写的 `max-width: none`——图因此从来没滚过，
- * 只会随存档变多越缩越小（实测 23 个存档在旧侧栏里缩到 0.25 倍，节点直径 9.5px、
- * 标签等效 2.75px，等于看不清）。缩放丢的是可读性，滚动只是多划一下。
- */
-.panel-body svg.wl-tree {
+.wl-zoom-btn,
+.wl-zoom-pct {
+	background: transparent;
+	border: 0;
+	color: var(--text-soft);
+	font-size: 11px;
+	padding: 3px 6px;
+	cursor: pointer;
+	line-height: 1.2;
+}
+.wl-zoom-btn:hover,
+.wl-zoom-pct:hover {
+	background: var(--surface-dim);
+	color: var(--text-strong);
+}
+.wl-zoom-pct {
+	min-width: 38px;
+	text-align: center;
+	border-left: 1px solid var(--hairline);
+	border-right: 1px solid var(--hairline);
+}
+.wl-stage {
+	position: relative;
+	flex: 1;
+	min-height: 260px;
+	overflow: hidden;
+	border-radius: var(--radius);
+	border: 1px solid var(--hairline);
+	background-color: var(--surface-dim);
+	background-image: radial-gradient(var(--hairline-strong) 1px, transparent 1px);
+	background-size: 18px 18px;
+	cursor: grab;
+	user-select: none;
+	touch-action: none;
+}
+.wl-stage.dragging {
+	cursor: grabbing;
+}
+.wl-world {
+	position: absolute;
+	top: 0;
+	left: 0;
+	transform-origin: 0 0;
+}
+.panel-body svg.wl-edges-svg {
+	position: absolute;
+	top: 0;
+	left: 0;
 	max-width: none;
+	overflow: visible;
+	pointer-events: none;
 }
 .wl-edge {
 	stroke: var(--hairline-strong);
-	stroke-width: 2;
+	stroke-width: 1.8;
 	stroke-linecap: round;
-	stroke-linejoin: round;
+	stroke-dasharray: 4 3;
+	opacity: 0.75;
 }
 .wl-edge.on-branch {
 	stroke: var(--accent);
-	stroke-width: 2.5;
+	stroke-width: 2.4;
+	stroke-dasharray: none;
+	opacity: 1;
 }
-.wl-node .wl-hit {
-	fill: transparent;
-}
-.wl-node .wl-disk {
-	fill: var(--surface);
-	stroke: var(--hairline-strong);
-	stroke-width: 2;
-}
-.wl-node.on-branch .wl-disk {
-	stroke: var(--accent);
-	fill: var(--accent-wash);
-}
-.wl-node.current .wl-disk {
-	fill: var(--accent);
-	stroke: var(--accent-strong);
-}
-.wl-node .wl-ring {
-	fill: none;
-	stroke: var(--accent);
-	stroke-width: 1.5;
-	opacity: 0.55;
-}
-.wl-node-name {
-	font-size: 11px;
-	fill: var(--text-soft);
-	pointer-events: none;
-}
-.wl-node.current .wl-node-name,
-.wl-node.on-branch .wl-node-name {
-	fill: var(--text-strong);
-	font-weight: 600;
-}
-.wl-node:hover .wl-disk {
-	stroke-width: 2.5;
-}
-.wl-svg-label {
-	font-size: 11px;
-	fill: var(--accent-strong);
-	font-weight: 600;
-}
-.wl-svg-label:hover {
-	fill: var(--accent);
-	text-decoration: underline;
-}
-.wl-legend {
+.wl-card {
+	position: absolute;
 	display: flex;
-	flex-wrap: wrap;
-	gap: 12px;
-	font-size: 11px;
-	color: var(--text-faint);
-	margin-bottom: 8px;
+	flex-direction: column;
+	gap: 4px;
+	padding: 8px 10px;
+	text-align: left;
+	background: var(--surface);
+	border: 1px solid var(--hairline-strong);
+	border-radius: var(--radius);
+	box-shadow: var(--shadow-1);
+	color: var(--text-soft);
+	cursor: pointer;
+	opacity: 0.76;
+	transition: border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease, transform 0.14s ease;
 }
-.wl-leg-dot {
-	display: inline-block;
-	width: 8px;
-	height: 8px;
-	border-radius: 50%;
-	margin-right: 4px;
-	vertical-align: middle;
-	border: 1.5px solid var(--hairline-strong);
+.wl-card:hover {
+	opacity: 1;
+	border-color: var(--accent);
+	box-shadow: var(--shadow-2);
+}
+.wl-card.on-branch {
+	opacity: 1;
+	border-color: var(--accent);
 	background: var(--surface);
 }
-.wl-leg-dot.current {
-	background: var(--accent);
-	border-color: var(--accent-strong);
-}
-.wl-leg-dot.on {
-	background: var(--accent-wash);
+.wl-card.current {
+	opacity: 1;
 	border-color: var(--accent);
+	box-shadow: 0 0 0 2px var(--accent-wash-strong), var(--shadow-2);
+}
+.wl-card.selected {
+	opacity: 1;
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+.wl-card-head {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	font-size: 11px;
+	line-height: 1.2;
+}
+.wl-card-floor {
+	font-weight: 700;
+	color: var(--text-strong);
+	background: var(--surface-dim);
+	border: 1px solid var(--hairline);
+	border-radius: 4px;
+	padding: 1px 5px;
+	flex-shrink: 0;
+}
+.wl-card.current .wl-card-floor {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: #fff;
+}
+.wl-card-bm {
+	font-size: 10px;
+	color: #b45309;
+	background: rgba(245, 158, 11, 0.14);
+	border: 1px solid rgba(245, 158, 11, 0.35);
+	border-radius: 4px;
+	padding: 1px 5px;
+	max-width: 84px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+[data-theme="dark"] .wl-card-bm {
+	color: #fbbf24;
+	background: rgba(245, 158, 11, 0.18);
+}
+.wl-card-time {
+	margin-left: auto;
+	font-size: 10px;
+	color: var(--text-faint);
+	flex-shrink: 0;
+}
+.wl-card-cur {
+	font-size: 10px;
+	font-weight: 600;
+	color: var(--accent-strong);
+	background: var(--accent-wash);
+	border-radius: 4px;
+	padding: 1px 5px;
+	flex-shrink: 0;
+}
+.wl-card-user {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-strong);
+	line-height: 1.35;
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	word-break: break-word;
+}
+.wl-card-reply {
+	font-size: 11px;
+	color: var(--text-faint);
+	line-height: 1.35;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.wl-inspector {
+	flex-shrink: 0;
+	background: var(--surface);
+	border: 1px solid var(--hairline-strong);
+	border-radius: var(--radius);
+	padding: 10px 12px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	box-shadow: var(--shadow-1);
+}
+.wl-inspector-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.wl-inspector-title {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.wl-inspector-time {
+	font-size: 11px;
+	color: var(--text-faint);
+}
+.wl-inspector-close {
+	background: transparent;
+	border: 0;
+	color: var(--text-faint);
+	font-size: 16px;
+	line-height: 1;
+	cursor: pointer;
+	padding: 2px 6px;
+	border-radius: 4px;
+}
+.wl-inspector-close:hover {
+	background: var(--surface-dim);
+	color: var(--text-strong);
+}
+.wl-inspector-body {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--text-strong);
+	max-height: 92px;
+	overflow-y: auto;
+}
+.wl-inspector-line.muted {
+	color: var(--text-soft);
+}
+.wl-inspector-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
 }
 .wl-menu-backdrop {
 	position: fixed;

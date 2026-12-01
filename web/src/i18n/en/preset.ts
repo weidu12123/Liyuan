@@ -121,5 +121,4 @@ export const preset: Record<string, string> = {
 	"输入搬运": "Context Packing",
 	"自动重试": "Auto Retry",
 	"工具打包": "Tool Pack",
-	"兼容网关附带 Gemini 安全放行": "Send Gemini safety_settings on OpenAI relay",
 };

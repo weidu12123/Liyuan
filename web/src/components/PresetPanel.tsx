@@ -994,16 +994,6 @@ export function PresetPanel({
 								</button>
 							</div>
 						</div>
-						<div className="preset-chan-head" style={{ marginTop: 8 }}>
-							<label className="preset-chan-toggle" style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-								<input
-									type="checkbox"
-									checked={relayPolicy.googleSafetyOnOpenAi === true}
-									onChange={(e) => updateRelayPolicy({ googleSafetyOnOpenAi: e.target.checked })}
-								/>
-								<span>{t("兼容网关附带 Gemini 安全放行")}</span>
-							</label>
-						</div>
 					</section>
 					<section className="sp-section">
 						<div className="preset-chan-head">

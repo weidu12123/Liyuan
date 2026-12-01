@@ -98,6 +98,8 @@ export const server: Record<string, string> = {
 	"手改 {name}": "Manual edit {name}",
 	"已删除存档节点（软删除，会话树原文保留）": "Save node deleted (soft delete; the session tree keeps the original)",
 	"世界线已改名「{name}」": "Worldline renamed to “{name}”",
+	"未找到目标节点：{id}": "Target node not found: {id}",
+	"已切换世界线节点": "Switched to worldline node",
 	"不能删除当前打开的会话（先切到其他会话再删）": "Cannot delete the open session (switch to another session first)",
 	"卡档案已同步世界书常驻条目：{n} 条": "Card handbook synced to constant lorebook entries: {n}",
 	"预设「{preset}」声明失败（{pending} 段先按保守方式全部保留）：{error}": "Preset “{preset}” declaration failed ({pending} sections kept conservatively for now): {error}",

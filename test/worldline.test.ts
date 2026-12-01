@@ -3,13 +3,17 @@ import { test } from "node:test";
 
 import {
 	buildAncestryIndex,
+	buildAutoWorldlineGraph,
 	buildWorldlineView,
 	defaultSaveName,
 	extractSaves,
 	findSave,
+	formatAutoWorldlineText,
 	formatWorldlineText,
 	planNewSave,
+	RP_SAVE_TYPE,
 	softDeleteSave,
+	type AutoTreeEntry,
 	type SaveOnTree,
 	type TreeEntryLite,
 } from "../src/worldline.ts";
@@ -195,4 +199,87 @@ test("extractSaves + softDelete + findSave + view", () => {
 
 test("defaultSaveName 非空", () => {
 	assert.ok(defaultSaveName(Date.now()).startsWith("存档 "));
+});
+
+test("buildAutoWorldlineGraph：线性对话折叠 rp-state 并融合 rp-save 书签，回退后自动长出分叉", () => {
+	const entries: AutoTreeEntry[] = [
+		{ id: "g1", parentId: null, type: "custom_message", customType: "rp-greeting", text: "夜雨初歇，酒肆亮起红灯。", timestamp: "2026-12-01T10:00:00Z" },
+		{ id: "u1", parentId: "g1", type: "message", role: "user", text: "推门进去要一壶热酒", timestamp: "2026-12-01T10:01:00Z" },
+		{ id: "a1", parentId: "u1", type: "message", role: "assistant", text: "<think>内心独白</think>掌柜抬头瞥了你一眼，递过温好的花雕。", timestamp: "2026-12-01T10:01:10Z" },
+		{ id: "st1", parentId: "a1", type: "custom", customType: "rp-state", timestamp: "2026-12-01T10:01:12Z" },
+		{
+			id: "sv1",
+			parentId: "st1",
+			type: "custom",
+			customType: RP_SAVE_TYPE,
+			data: { id: "save-1", name: "进酒肆", worldlineId: "w1", worldlineName: "主线", createdAt: 1000 },
+			timestamp: "2026-12-01T10:01:15Z",
+		},
+		// 分支 A：继续问消息
+		{ id: "u2a", parentId: "sv1", type: "message", role: "user", text: "打听城北镖局的下落", timestamp: "2026-12-01T10:02:00Z" },
+		{ id: "a2a", parentId: "u2a", type: "message", role: "assistant", text: "掌柜压低声音说昨晚出事了。", timestamp: "2026-12-01T10:02:10Z" },
+		// 分支 B：从 sv1 回退后走另一条路
+		{ id: "u2b", parentId: "sv1", type: "message", role: "user", text: "什么也不问，默默喝酒", timestamp: "2026-12-01T10:03:00Z" },
+		{ id: "a2b", parentId: "u2b", type: "message", role: "assistant", text: "窗外忽然掠过一道黑影。", timestamp: "2026-12-01T10:03:10Z" },
+	];
+
+	const graph = buildAutoWorldlineGraph(entries, { deletedSaveIds: [], worldlineNames: {} }, "a2b");
+	assert.equal(graph.nodes.length, 4);
+	assert.equal(graph.branchCount, 2);
+	assert.equal(graph.currentNodeId, "u2b");
+
+	const n1 = graph.nodes.find((n) => n.id === "u1")!;
+	assert.equal(n1.jumpEntryId, "sv1");
+	assert.equal(n1.bookmark?.name, "进酒肆");
+	assert.ok(!n1.replyPreview.includes("内心独白"));
+	assert.ok(n1.replyPreview.includes("掌柜抬头"));
+
+	const n2a = graph.nodes.find((n) => n.id === "u2a")!;
+	const n2b = graph.nodes.find((n) => n.id === "u2b")!;
+	assert.equal(n2a.onCurrentBranch, false);
+	assert.equal(n2b.onCurrentBranch, true);
+	assert.equal(n2b.isCurrent, true);
+
+	const txt = formatAutoWorldlineText(graph);
+	assert.ok(txt.includes("4 个节点 · 2 条分支"));
+	assert.ok(txt.includes("进酒肆"));
+});
+
+test("buildAutoWorldlineGraph：同一用户消息下多个 swipe 回复展开为并列 reply 子节点", () => {
+	const entries: AutoTreeEntry[] = [
+		{ id: "u1", parentId: null, type: "message", role: "user", text: "拔剑出鞘", timestamp: "2026-12-01T10:01:00Z" },
+		{ id: "a1a", parentId: "u1", type: "message", role: "assistant", text: "对方冷笑迎战。", timestamp: "2026-12-01T10:01:10Z" },
+		{ id: "a1b", parentId: "u1", type: "message", role: "assistant", text: "对方转身逃入暗巷。", timestamp: "2026-12-01T10:01:20Z" },
+	];
+	const graph = buildAutoWorldlineGraph(entries, { deletedSaveIds: [], worldlineNames: {} }, "a1b");
+	assert.equal(graph.nodes.length, 3);
+	assert.equal(graph.branchCount, 2);
+	assert.equal(graph.currentNodeId, "a1b");
+	assert.equal(graph.nodes.find((n) => n.id === "a1a")?.kind, "reply");
+	assert.equal(graph.nodes.find((n) => n.id === "a1b")?.isCurrent, true);
+});
+
+test("buildAutoWorldlineGraph：报错/中止/空回复不生成节点，toolUse 中间步骤折叠进单一回合", () => {
+	const entries: AutoTreeEntry[] = [
+		{ id: "u1", parentId: null, type: "message", role: "user", text: "写第一章", timestamp: "2026-12-01T10:01:00Z" },
+		// 报错重试旁支 1：stopReason=error
+		{ id: "err1", parentId: "u1", type: "message", role: "assistant", text: "", stopReason: "error", isError: true, timestamp: "2026-12-01T10:01:02Z" },
+		// 报错重试旁支 2：空正文
+		{ id: "err2", parentId: "u1", type: "message", role: "assistant", text: "<think>只思考没正文</think>", stopReason: "stop", timestamp: "2026-12-01T10:01:05Z" },
+		// 成功路径：toolUse → toolResult → 最终正文
+		{ id: "tu1", parentId: "u1", type: "message", role: "assistant", text: "", stopReason: "toolUse", timestamp: "2026-12-01T10:01:10Z" },
+		{ id: "tr1", parentId: "tu1", type: "message", role: "toolResult", text: "ok", timestamp: "2026-12-01T10:01:11Z" },
+		{ id: "a1", parentId: "tr1", type: "message", role: "assistant", text: "第一章已写好，请查收。", stopReason: "stop", timestamp: "2026-12-01T10:01:20Z" },
+		// 另一条彻底报错无正文的 user 分支
+		{ id: "u2-dead", parentId: "a1", type: "message", role: "user", text: "继续写", timestamp: "2026-12-01T10:02:00Z" },
+		{ id: "err3", parentId: "u2-dead", type: "message", role: "assistant", text: "502 Bad Gateway", stopReason: "error", isError: true, timestamp: "2026-12-01T10:02:02Z" },
+	];
+
+	const graph = buildAutoWorldlineGraph(entries, { deletedSaveIds: [], worldlineNames: {} }, "a1");
+	assert.equal(graph.nodes.length, 1);
+	assert.equal(graph.branchCount, 1);
+	assert.equal(graph.nodes[0].id, "u1");
+	assert.equal(graph.nodes[0].jumpEntryId, "a1");
+	assert.equal(graph.nodes[0].replyPreview, "第一章已写好，请查收。");
+	assert.equal(graph.nodes[0].isCurrent, true);
 });

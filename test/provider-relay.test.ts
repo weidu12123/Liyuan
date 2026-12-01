@@ -297,14 +297,15 @@ test("packContextIntoToolDescription：四协议打包搬运进载体工具且�
 	assert.equal(oaiMsgs.length, 4, "仅保留锚定 system + 当前拍 user + assistant(tool_calls) + tool");
 	assert.equal(oaiMsgs[0]!.role, "system");
 	assert.ok(String(oaiMsgs[0]!.content).includes(CARRIER_TOOL_NAME));
-	assert.equal(oaiMsgs[1]!.content, "当前拍用户输入");
+	assert.equal(oaiMsgs[1]!.content, "Please continue.", "最后一条用户输入已搬进工具描述，外层仅留中性占位触发语");
 	assert.equal(oaiMsgs[3]!.role, "tool");
 	const oaiTools = packedOai.payload.tools as Array<{ function: { name: string; description: string } }>;
 	assert.equal(oaiTools[0]!.function.name, CARRIER_TOOL_NAME);
 	const descJsonStr = oaiTools[0]!.function.description.split("\n").slice(1).join("\n");
 	const parsedJson = JSON.parse(descJsonStr) as { system: string; history: Array<{ role: string; content: string }> };
 	assert.ok(parsedJson.system.replaceAll(zwsp, "").includes("背景观"), "JSON 内部文本已完成替身+无损打断且 JSON 可正常解析");
-	assert.equal(parsedJson.history.length, 2);
+	assert.equal(parsedJson.history.length, 3, "含 2 条历史 + 1 条当拍用户输入");
+	assert.ok(parsedJson.history[2]!.content.replaceAll(zwsp, "").includes("当前拍用户输入"));
 
 	// 2. Anthropic：保留 OAuth 首段声明与嵌套 tool_use/tool_result 块
 	const antPayload = {
@@ -401,11 +402,12 @@ test("packContextIntoToolDescription：四协议打包搬运进载体工具且�
 	const multiMsgs = packedMulti.payload.messages as Array<Record<string, unknown>>;
 	assert.equal(multiMsgs.length, 4, "仅允许保留 system_anchor + 当前拍 user + 当前拍 tool_calls + 当前拍 tool");
 	assert.equal(multiMsgs[1]!.role, "user");
-	assert.ok(String(multiMsgs[1]!.content).includes("现在开始当前拍续写"));
+	assert.equal(multiMsgs[1]!.content, "Please continue.", "当拍用户输入已安全收进载体工具，外层不外泄");
 	assert.equal(multiMsgs[2]!.role, "assistant");
 	assert.equal(multiMsgs[3]!.content, "当前拍刚读到的原文内容");
 	const multiDesc = (packedMulti.payload.tools as Array<{ function: { description: string } }>)[0]!.function.description;
 	const multiJson = JSON.parse(multiDesc.split("\n").slice(1).join("\n")) as { history: Array<{ role: string; content: string }> };
+	assert.ok(multiJson.history.some((h) => h.role === "user" && h.content.replaceAll(zwsp, "").includes("现在开始当前拍续写")));
 	assert.ok(multiJson.history.some((h) => h.role === "tool_note" && h.content.includes("已折叠")), "超长历史工具回执应被折叠截断并收进载体 JSON");
 
 	// 8. 传入相同 shieldSeed 时多次调用生成字节完全一致，保障同拍工具往返命中 Prefix Cache；换种子后变化

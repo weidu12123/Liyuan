@@ -67,8 +67,6 @@ import { syncLocaleFromConfig, t, useLocale } from "./i18n/index.ts";
 import {
 	IconAttach,
 	IconPlus,
-	IconPin,
-	IconUndo,
 	IconPalette,
 	IconBell,
 	IconBot,
@@ -4797,17 +4795,29 @@ export default function App() {
 								}}
 							/>
 							<div className="composer-bar">
-								{/* 手机端：左侧三钮收进「＋」，展开为输入框上方一行；桌面端 CSS 隐藏此钮、工具常驻 */}
-								<button
-									type="button"
-									className={`dock-btn composer-more ${composerTools ? "active" : ""}`}
-									title={t("更多工具")}
-									aria-label={t("更多工具")}
-									aria-expanded={composerTools}
-									onClick={() => setComposerTools((v) => !v)}
-								>
-									<IconPlus size={18} />
-								</button>
+								{/* 手机端：写作模式仅剩上传钮，直接作为上传入口；扮演模式收进「＋」展开为输入框上方一行；桌面端 CSS 隐藏此钮、工具常驻 */}
+								{conversationMode === "agent" ? (
+									<button
+										type="button"
+										className="dock-btn composer-more"
+										title={t("上传图片/文件（也可拖入或粘贴）")}
+										aria-label={t("上传图片或文件")}
+										onClick={() => uploadInputRef.current?.click()}
+									>
+										<IconAttach size={18} />
+									</button>
+								) : (
+									<button
+										type="button"
+										className={`dock-btn composer-more ${composerTools ? "active" : ""}`}
+										title={t("更多工具")}
+										aria-label={t("更多工具")}
+										aria-expanded={composerTools}
+										onClick={() => setComposerTools((v) => !v)}
+									>
+										<IconPlus size={18} />
+									</button>
+								)}
 								{composerTools && (
 										<div
 											className="composer-tools-backdrop"
@@ -4817,32 +4827,6 @@ export default function App() {
 									<div className={`composer-tools ${composerTools ? "open" : ""}`}>
 									{conversationMode === "agent" ? (
 										<>
-											<button
-												type="button"
-												className="dock-btn"
-												title={t("为当前正文与讨论保存一个检查点快照")}
-												aria-label={t("保存检查点")}
-												onClick={() => {
-													saveAgentCheckpoint();
-													setComposerTools(false);
-												}}
-											>
-												<IconPin size={18} />
-												<span className="composer-tool-label">{t("存档")}</span>
-											</button>
-											<button
-												type="button"
-												className="dock-btn"
-												title={t("文件和讨论一起回退到上一轮输入之前")}
-												aria-label={t("回退本轮")}
-												onClick={() => {
-													rewindAgentTurn();
-													setComposerTools(false);
-												}}
-											>
-												<IconUndo size={18} />
-												<span className="composer-tool-label">{t("回退")}</span>
-											</button>
 											<button
 												type="button"
 												className="dock-btn"

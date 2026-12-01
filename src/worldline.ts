@@ -69,6 +69,59 @@ export interface WorldlineView {
 	/** 当前分支上最近的存档 id */
 	currentSaveId: string | null;
 	leafEntryId: string | null;
+	/** 自动投影的会话回合树（V2 画布用；可选以保持旧单测/旧调用兼容） */
+	graph?: AutoWorldlineGraph;
+}
+
+export interface AutoTreeEntry extends TreeEntryLite {
+	/** message 条目的 role（user / assistant / custom / toolResult 等） */
+	role?: string;
+	/** 提取好的纯文本摘要（用户输入或角色回复） */
+	text?: string;
+	/** assistant 条目的 stopReason（stop / length / toolUse / error / aborted） */
+	stopReason?: string;
+	/** 是否为报错/中止条目（不计入成功正文节点） */
+	isError?: boolean;
+}
+
+export interface AutoWorldlineBookmark {
+	id: string;
+	name: string;
+	worldlineId: string;
+	worldlineName: string;
+}
+
+export interface AutoWorldlineNode {
+	/** 节点稳定 id（等于代表条目的 entryId） */
+	id: string;
+	/** 父节点 id（无则为根） */
+	parentId: string | null;
+	/** 节点类型：开场白 / 完整回合（用户输入+可选回复） / 并列回复变体（swipe 分叉） */
+	kind: "greeting" | "turn" | "reply";
+	/** 跳转目标 entryId（落在回合末尾的 rp-state / rp-save / assistant 上，确保状态对齐） */
+	jumpEntryId: string;
+	/** 1-based 楼层/深度（开场白为 0） */
+	floor: number;
+	/** 用户输入预览 */
+	userPreview: string;
+	/** 角色回复预览 */
+	replyPreview: string;
+	/** 创建时间戳（ms） */
+	createdAt: number;
+	/** 是否在当前叶到根的路径上 */
+	onCurrentBranch: boolean;
+	/** 是否为当前叶所在的最深节点 */
+	isCurrent: boolean;
+	/** 若该节点区间内有未软删的手动 /store 存档，附带书签信息 */
+	bookmark?: AutoWorldlineBookmark;
+}
+
+export interface AutoWorldlineGraph {
+	nodes: AutoWorldlineNode[];
+	currentNodeId: string | null;
+	/** 叶子分支总数（世界线条数） */
+	branchCount: number;
+	leafEntryId: string | null;
 }
 
 export interface TreeEntryLite {
@@ -382,4 +435,353 @@ export function formatWorldlineText(view: WorldlineView): string {
 	}
 	lines.push("提示：/back <存档名> 回档；/store [名] 存档。");
 	return lines.join("\n").trimEnd();
+}
+
+/* ==================== V2 自动会话树投影 ==================== */
+
+const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi;
+const FENCE_BLOCK_RE = /```[\s\S]*?```/g;
+
+function cleanPreview(raw: string | undefined, maxLen: number): string {
+	if (!raw) return "";
+	const s = raw
+		.replace(THINK_BLOCK_RE, " ")
+		.replace(FENCE_BLOCK_RE, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!s) return "";
+	return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+function parseEntryTime(ts: string | undefined): number {
+	if (!ts) return 0;
+	const n = Date.parse(ts);
+	return Number.isFinite(n) ? n : 0;
+}
+
+function isUserEntry(e: AutoTreeEntry): boolean {
+	return e.type === "message" && e.role === "user";
+}
+
+function isGreetingEntry(e: AutoTreeEntry): boolean {
+	return (
+		(e.type === "custom_message" && e.customType === "rp-greeting") ||
+		(e.type === "message" && e.role === "custom" && e.customType === "rp-greeting")
+	);
+}
+
+function isSuccessfulReplyEntry(e: AutoTreeEntry): boolean {
+	if (e.isError) return false;
+	if (e.stopReason === "error" || e.stopReason === "aborted" || e.stopReason === "toolUse") return false;
+	const isRoleMatch =
+		(e.type === "message" && e.role === "assistant") ||
+		(e.type === "message" && e.role === "custom" && e.customType === "rp-edited-reply") ||
+		(e.type === "custom_message" && e.customType === "rp-edited-reply");
+	if (!isRoleMatch) return false;
+	return cleanPreview(e.text, 56).length > 0;
+}
+
+/**
+ * 从完整会话树自动投影出「回合节点树」（世界线 V2 画布数据）。
+ *
+ * 规则：
+ * - 每条 `user` 消息起一个 `turn` 节点；开场白起一个 `greeting` 节点。
+ * - 若一条 `user` 消息下只有一条回复链（无 swipe 分叉），把紧随的回复与 trailing metadata
+ *   （`rp-state` / `rp-save` / `liyuan-story-checkpoint` 等）折叠进同一个 `turn` 节点，
+ *   `jumpEntryId` 指向该回合最末的对齐条目。
+ * - 若一条 `user` 消息下存在多个并列回复分支（swipe / reroll），`user` 节点本身作为分叉点，
+ *   每个并列回复分支生成 `reply` 子节点。
+ * - 手动 `/store`（`rp-save`）自动融合为对应节点上的 `bookmark` 书签。
+ */
+export function buildAutoWorldlineGraph(
+	entries: AutoTreeEntry[],
+	meta: WorldlineMeta = emptyMeta(),
+	leafEntryId: string | null = null,
+): AutoWorldlineGraph {
+	if (entries.length === 0) {
+		return { nodes: [], currentNodeId: null, branchCount: 0, leafEntryId };
+	}
+
+	const byId = new Map<string, AutoTreeEntry>();
+	const children = new Map<string | null, AutoTreeEntry[]>();
+	for (const e of entries) {
+		byId.set(e.id, e);
+		const pid = e.parentId && byId.has(e.parentId) ? e.parentId : e.parentId;
+		const list = children.get(pid ?? null) ?? [];
+		list.push(e);
+		children.set(pid ?? null, list);
+	}
+	// 修正乱序 parent：如果 parentId 不在 byId 中，视为根
+	const roots: AutoTreeEntry[] = [];
+	for (const e of entries) {
+		if (!e.parentId || !byId.has(e.parentId)) {
+			roots.push(e);
+		}
+	}
+
+	// 建立 rp-save 查找表（entryId → bookmark）
+	const saves = extractSaves(entries, meta);
+	const saveByEntryId = new Map<string, AutoWorldlineBookmark>();
+	for (const s of saves) {
+		const wlName = meta.worldlineNames[s.worldlineId] || s.worldlineName || "世界线";
+		saveByEntryId.set(s.entryId, {
+			id: s.id,
+			name: s.name,
+			worldlineId: s.worldlineId,
+			worldlineName: wlName,
+		});
+	}
+
+	const { branchIdsFromLeaf } = buildAncestryIndex(entries);
+	const branchIds = branchIdsFromLeaf(leafEntryId);
+
+	const nodes: AutoWorldlineNode[] = [];
+	/** 记录每个折叠节点吞并的 raw entry ids，用于判定 onCurrentBranch */
+	const nodeEntries = new Map<string, string[]>();
+
+	const getKids = (id: string): AutoTreeEntry[] => children.get(id) ?? [];
+
+	/**
+	 * 沿单链向下吞并 trailing 非 user、非 greeting、非成功正文回复的元数据/工具条目，
+	 * 返回最终停靠的 entry、吞并过的书签、以及下一步要递归的子节点列表。
+	 */
+	const absorbTail = (
+		start: AutoTreeEntry,
+		covered: string[],
+		bookmarkRef: { bm?: AutoWorldlineBookmark },
+	): { tail: AutoTreeEntry; nextChildren: AutoTreeEntry[] } => {
+		let cur = start;
+		while (true) {
+			const bm = saveByEntryId.get(cur.id);
+			if (bm) bookmarkRef.bm = bm;
+			const kids = getKids(cur.id);
+			if (kids.length === 1 && !isUserEntry(kids[0]) && !isGreetingEntry(kids[0]) && !isSuccessfulReplyEntry(kids[0])) {
+				cur = kids[0];
+				covered.push(cur.id);
+				continue;
+			}
+			return { tail: cur, nextChildren: kids };
+		}
+	};
+
+	/**
+	 * 从某个 user 条目出发，穿透中间工具调用（toolUse / toolResult / rp-process）与报错重试，
+	 * 收集在遇到下一条 user 之前所有「成功返回正文」的回复条目及其覆盖的中间路径。
+	 */
+	const collectSuccessfulReplies = (
+		userEntry: AutoTreeEntry,
+	): Array<{ reply: AutoTreeEntry; pathIds: string[]; bookmark?: AutoWorldlineBookmark }> => {
+		const results: Array<{ reply: AutoTreeEntry; pathIds: string[]; bookmark?: AutoWorldlineBookmark }> = [];
+		const dfs = (cur: AutoTreeEntry, pathIds: string[], bm?: AutoWorldlineBookmark) => {
+			for (const k of getKids(cur.id)) {
+				if (isUserEntry(k) || isGreetingEntry(k)) continue;
+				const nextBm = saveByEntryId.get(k.id) ?? bm;
+				if (isSuccessfulReplyEntry(k)) {
+					results.push({ reply: k, pathIds: [...pathIds, k.id], bookmark: nextBm });
+					continue;
+				}
+				// 报错/中止条目若无有效后续，直接剪枝；若有后续（极少见）继续穿透
+				dfs(k, [...pathIds, k.id], nextBm);
+			}
+		};
+		dfs(userEntry, [userEntry.id], saveByEntryId.get(userEntry.id));
+		return results;
+	};
+
+	const walk = (entry: AutoTreeEntry, parentNodeId: string | null, depth: number): void => {
+		if (isGreetingEntry(entry)) {
+			const covered = [entry.id];
+			const bmRef: { bm?: AutoWorldlineBookmark } = {};
+			const { tail, nextChildren } = absorbTail(entry, covered, bmRef);
+			const node: AutoWorldlineNode = {
+				id: entry.id,
+				parentId: parentNodeId,
+				kind: "greeting",
+				jumpEntryId: tail.id,
+				floor: 0,
+				userPreview: "",
+				replyPreview: cleanPreview(entry.text, 56),
+				createdAt: parseEntryTime(entry.timestamp),
+				onCurrentBranch: false,
+				isCurrent: false,
+				...(bmRef.bm ? { bookmark: bmRef.bm } : {}),
+			};
+			nodes.push(node);
+			nodeEntries.set(node.id, covered);
+			for (const c of nextChildren) walk(c, node.id, 1);
+			return;
+		}
+
+		if (isUserEntry(entry)) {
+			const replies = collectSuccessfulReplies(entry);
+			// 未成功返回正文（例如报错、中止、空回复）：不生成世界线节点，直接剪枝
+			if (replies.length === 0) return;
+
+			// 情况 A：只有 1 条成功回复 → 折叠成单个 turn 节点
+			if (replies.length === 1) {
+				const { reply, pathIds, bookmark } = replies[0];
+				const covered = [...pathIds];
+				const bmRef: { bm?: AutoWorldlineBookmark } = { bm: bookmark };
+				const { tail, nextChildren } = absorbTail(reply, covered, bmRef);
+				const node: AutoWorldlineNode = {
+					id: entry.id,
+					parentId: parentNodeId,
+					kind: "turn",
+					jumpEntryId: tail.id,
+					floor: depth,
+					userPreview: cleanPreview(entry.text, 44),
+					replyPreview: cleanPreview(reply.text, 56),
+					createdAt: parseEntryTime(entry.timestamp) || parseEntryTime(reply.timestamp),
+					onCurrentBranch: false,
+					isCurrent: false,
+					...(bmRef.bm ? { bookmark: bmRef.bm } : {}),
+				};
+				nodes.push(node);
+				nodeEntries.set(node.id, covered);
+				for (const c of nextChildren) walk(c, node.id, depth + 1);
+				return;
+			}
+
+			// 情况 B：存在多条成功回复（swipe / reroll）→ user 成主节点，每条成功回复各自成 reply 子节点
+			const userBm = saveByEntryId.get(entry.id);
+			const userNode: AutoWorldlineNode = {
+				id: entry.id,
+				parentId: parentNodeId,
+				kind: "turn",
+				jumpEntryId: entry.id,
+				floor: depth,
+				userPreview: cleanPreview(entry.text, 44),
+				replyPreview: "",
+				createdAt: parseEntryTime(entry.timestamp),
+				onCurrentBranch: false,
+				isCurrent: false,
+				...(userBm ? { bookmark: userBm } : {}),
+			};
+			nodes.push(userNode);
+			nodeEntries.set(userNode.id, [entry.id]);
+
+			for (const { reply, pathIds, bookmark } of replies) {
+				const covered = pathIds.filter((id) => id !== entry.id);
+				const bmRef: { bm?: AutoWorldlineBookmark } = { bm: bookmark };
+				const { tail, nextChildren } = absorbTail(reply, covered, bmRef);
+				const replyNode: AutoWorldlineNode = {
+					id: reply.id,
+					parentId: userNode.id,
+					kind: "reply",
+					jumpEntryId: tail.id,
+					floor: depth + 1,
+					userPreview: "",
+					replyPreview: cleanPreview(reply.text, 56),
+					createdAt: parseEntryTime(reply.timestamp),
+					onCurrentBranch: false,
+					isCurrent: false,
+					...(bmRef.bm ? { bookmark: bmRef.bm } : {}),
+				};
+				nodes.push(replyNode);
+				nodeEntries.set(replyNode.id, covered);
+				for (const c of nextChildren) walk(c, replyNode.id, depth + 2);
+			}
+			return;
+		}
+
+		if (isSuccessfulReplyEntry(entry)) {
+			const covered = [entry.id];
+			const bmRef: { bm?: AutoWorldlineBookmark } = {};
+			const { tail, nextChildren } = absorbTail(entry, covered, bmRef);
+			const node: AutoWorldlineNode = {
+				id: entry.id,
+				parentId: parentNodeId,
+				kind: "reply",
+				jumpEntryId: tail.id,
+				floor: depth,
+				userPreview: "",
+				replyPreview: cleanPreview(entry.text, 56),
+				createdAt: parseEntryTime(entry.timestamp),
+				onCurrentBranch: false,
+				isCurrent: false,
+				...(bmRef.bm ? { bookmark: bmRef.bm } : {}),
+			};
+			nodes.push(node);
+			nodeEntries.set(node.id, covered);
+			for (const c of nextChildren) walk(c, node.id, depth + 1);
+			return;
+		}
+
+		// 其他引擎内部根/中间条目（rp-card / model_change / compaction / 报错残留）：透明穿透
+		for (const c of getKids(entry.id)) {
+			walk(c, parentNodeId, depth);
+		}
+	};
+
+	for (const r of roots) {
+		walk(r, null, 1);
+	}
+
+	// 计算 onCurrentBranch 与 isCurrent
+	const hasChildren = new Set<string>();
+	for (const n of nodes) {
+		if (n.parentId) hasChildren.add(n.parentId);
+	}
+
+	let currentNodeId: string | null = null;
+	let currentDepth = -1;
+	for (const n of nodes) {
+		const covered = nodeEntries.get(n.id) ?? [n.id, n.jumpEntryId];
+		n.onCurrentBranch = covered.some((id) => branchIds.has(id));
+		if (n.onCurrentBranch && n.floor >= currentDepth) {
+			currentDepth = n.floor;
+			currentNodeId = n.id;
+		}
+	}
+	if (currentNodeId) {
+		const cur = nodes.find((n) => n.id === currentNodeId);
+		if (cur) cur.isCurrent = true;
+	}
+
+	const leafNodes = nodes.filter((n) => !hasChildren.has(n.id));
+	return {
+		nodes,
+		currentNodeId,
+		branchCount: leafNodes.length,
+		leafEntryId,
+	};
+}
+
+/** CLI / 通知用的自动世界线树纯文本视图 */
+export function formatAutoWorldlineText(graph: AutoWorldlineGraph): string {
+	if (graph.nodes.length === 0) {
+		return "尚无对话节点。发送第一条消息后，世界线会自动生长。";
+	}
+	const children = new Map<string | null, AutoWorldlineNode[]>();
+	for (const n of graph.nodes) {
+		const list = children.get(n.parentId) ?? [];
+		list.push(n);
+		children.set(n.parentId, list);
+	}
+	for (const list of children.values()) {
+		list.sort((a, b) => {
+			if (a.onCurrentBranch !== b.onCurrentBranch) return a.onCurrentBranch ? -1 : 1;
+			return a.createdAt - b.createdAt;
+		});
+	}
+
+	const out: string[] = [`世界线（${graph.nodes.length} 个节点 · ${graph.branchCount} 条分支）：`, ""];
+	const render = (node: AutoWorldlineNode, prefix: string, isLast: boolean, isRoot: boolean) => {
+		const branch = isRoot ? "" : isLast ? "└─ " : "├─ ";
+		const mark = node.isCurrent ? "●" : node.onCurrentBranch ? "○" : "·";
+		const tag = node.kind === "greeting" ? "开场" : node.kind === "reply" ? "变体" : `#${node.floor}`;
+		const title = node.userPreview || node.replyPreview || "（空）";
+		const bm = node.bookmark ? ` [★ ${node.bookmark.name}]` : "";
+		const cur = node.isCurrent ? " ← 当前" : "";
+		out.push(`${prefix}${branch}${mark} ${tag} ${title}${bm} (${node.jumpEntryId.slice(0, 8)})${cur}`);
+		const kids = children.get(node.id) ?? [];
+		const nextPrefix = isRoot ? "" : prefix + (isLast ? "   " : "│  ");
+		kids.forEach((k, i) => render(k, nextPrefix, i === kids.length - 1, false));
+	};
+
+	const roots = children.get(null) ?? [];
+	roots.forEach((r, i) => render(r, "", i === roots.length - 1, true));
+	out.push("");
+	out.push("提示：/back <节点ID前缀或存档名> 跳转到任意节点。");
+	return out.join("\n").trimEnd();
 }

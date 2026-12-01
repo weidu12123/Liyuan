@@ -80,15 +80,17 @@ import { chatDataPath, chatModeOfSessionDir } from "../../src/cardspace.ts";
 import { DEFAULT_CONFIG, type CharacterCard, type LorebookEntry, type RpConfig, type WorldState } from "../../src/types.ts";
 import {
 	buildAncestryIndex,
+	buildAutoWorldlineGraph,
 	buildWorldlineView,
 	defaultSaveName,
 	extractSaves,
 	findSave,
-	formatWorldlineText,
+	formatAutoWorldlineText,
 	latestSaveOnBranch,
 	loadWorldlineMeta,
 	planNewSave,
 	RP_SAVE_TYPE,
+	type AutoTreeEntry,
 	type TreeEntryLite,
 } from "../../src/worldline.ts";
 
@@ -1644,20 +1646,25 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				getSessionId: () => string;
 			};
 			const { saves, branchIds } = worldlineSnapshot(sm);
-			if (saves.length === 0) {
-				notify(ctx, "还没有存档。先用 /store 钉一个点。", "error");
-				return;
-			}
 			const q = (args ?? "").trim();
 			const target = q ? findSave(saves, q) : latestSaveOnBranch(saves, branchIds) ?? saves.sort((a, b) => b.createdAt - a.createdAt)[0];
-			if (!target) {
-				notify(ctx, q ? `找不到存档「${q}」。用 /line 查看列表。` : "找不到可回退的存档。", "error");
+			if (target) {
+				const result = await ctx.navigateTree(target.entryId, { summarize: false });
+				if (!result.cancelled) {
+					notify(ctx, `已回到存档「${target.name}」（${target.worldlineName}）。`);
+				}
 				return;
 			}
-			const result = await ctx.navigateTree(target.entryId, { summarize: false });
-			if (!result.cancelled) {
-				notify(ctx, `已回到存档「${target.name}」（${target.worldlineName}）。从这里继续会走出当前线的后续；若与旧后续不同，再 /store 时会自动分出新世界线。`);
+			// 回退兜底：允许直接按 /line 显示的节点 ID 前缀跳转
+			if (q.length >= 6) {
+				const hit = sm.getEntries().find((e) => String(e.id) === q || String(e.id).startsWith(q));
+				if (hit) {
+					const result = await ctx.navigateTree(String(hit.id), { summarize: false });
+					if (!result.cancelled) notify(ctx, `已跳转到节点 ${String(hit.id).slice(0, 8)}。`);
+					return;
+				}
 			}
+			notify(ctx, q ? `找不到存档或节点「${q}」。用 /line 查看世界线。` : "尚无存档。用 /line 查看节点，或 /back <节点ID> 跳转。", "error");
 		},
 	});
 
@@ -1669,9 +1676,38 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				getBranch: () => Array<{ id: string }>;
 				getLeafId: () => string | null;
 				getSessionId: () => string;
+				getSessionDir?: () => string;
 			};
-			const { view } = worldlineSnapshot(sm);
-			notify(ctx, formatWorldlineText(view));
+			const sid = sm.getSessionId();
+			const meta = loadWorldlineMeta(chatDataPath(appCwd, sm.getSessionDir?.(), sid, "worldline"));
+			const extractText = (c: unknown): string =>
+				typeof c === "string"
+					? c
+					: Array.isArray(c)
+						? c.map((p) => (p && typeof p === "object" && (p as { type?: string }).type === "text" ? String((p as { text?: string }).text ?? "") : "")).filter(Boolean).join(" ")
+						: "";
+			const autoEntries: AutoTreeEntry[] = sm.getEntries().map((e) => {
+				const msg = e.message as { role?: string; customType?: string; content?: unknown; stopReason?: string; errorMessage?: string } | undefined;
+				const role = e.type === "message" && typeof msg?.role === "string" ? msg.role : undefined;
+				const customType = typeof e.customType === "string" ? e.customType : typeof msg?.customType === "string" ? msg.customType : undefined;
+				const text = e.type === "message" ? extractText(msg?.content) : e.type === "custom_message" ? extractText(e.content) : undefined;
+				const stopReason = typeof msg?.stopReason === "string" ? msg.stopReason : undefined;
+				const isError = Boolean(msg?.errorMessage || stopReason === "error" || stopReason === "aborted");
+				return {
+					id: String(e.id),
+					parentId: (e.parentId as string | null) ?? null,
+					type: String(e.type),
+					...(role ? { role } : {}),
+					...(customType ? { customType } : {}),
+					...(e.data !== undefined ? { data: e.data } : {}),
+					...(text ? { text } : {}),
+					...(stopReason ? { stopReason } : {}),
+					...(isError ? { isError: true } : {}),
+					...(typeof e.timestamp === "string" ? { timestamp: e.timestamp } : {}),
+				};
+			});
+			const graph = buildAutoWorldlineGraph(autoEntries, meta, sm.getLeafId());
+			notify(ctx, formatAutoWorldlineText(graph));
 		},
 	});
 

@@ -92,6 +92,7 @@ import {
 } from "../src/tts.ts";
 import {
 	buildAncestryIndex,
+	buildAutoWorldlineGraph,
 	buildWorldlineView,
 	extractSaves,
 	flattenWorldlineSaves,
@@ -102,6 +103,7 @@ import {
 	RP_SAVE_TYPE,
 	saveWorldlineMeta,
 	softDeleteSave,
+	type AutoTreeEntry,
 	type TreeEntryLite,
 } from "../src/worldline.ts";
 import {
@@ -2304,25 +2306,92 @@ const restHost: RestHost = {
 		}
 		resyncAll();
 	},
-	// ---- 世界线视图 / 软删除 / 线名 ----
+	// ---- 世界线视图 / 跳转 / 软删除 / 线名 ----
 	worldlineView() {
 		const sm = session.sessionManager;
 		const sid = session.sessionId;
 		const meta = loadWorldlineMeta(worldlineFileOf(sid));
-		const entries: TreeEntryLite[] = sm.getEntries().map((e) => ({
-			id: e.id,
-			parentId: e.parentId,
-			type: e.type,
-			...("customType" in e && typeof (e as { customType?: string }).customType === "string"
-				? { customType: (e as { customType: string }).customType }
-				: {}),
-			...("data" in e ? { data: (e as { data?: unknown }).data } : {}),
-			...(typeof e.timestamp === "string" ? { timestamp: e.timestamp } : {}),
-		}));
+		const extractContentText = (content: unknown): string => {
+			if (typeof content === "string") return content;
+			if (Array.isArray(content)) {
+				return content
+					.map((p) => (p && typeof p === "object" && (p as { type?: string }).type === "text" && typeof (p as { text?: string }).text === "string" ? (p as { text: string }).text : ""))
+					.filter(Boolean)
+					.join(" ");
+			}
+			return "";
+		};
+		const entries: AutoTreeEntry[] = sm.getEntries().map((e) => {
+			const raw = e as unknown as Record<string, unknown>;
+			const msg = raw.message as { role?: string; customType?: string; content?: unknown; stopReason?: string; errorMessage?: string } | undefined;
+			const role = e.type === "message" && typeof msg?.role === "string" ? msg.role : undefined;
+			const customType =
+				typeof raw.customType === "string"
+					? raw.customType
+					: typeof msg?.customType === "string"
+						? msg.customType
+						: undefined;
+			const text =
+				e.type === "message"
+					? extractContentText(msg?.content)
+					: e.type === "custom_message"
+						? extractContentText(raw.content)
+						: undefined;
+			const stopReason = typeof msg?.stopReason === "string" ? msg.stopReason : undefined;
+			const isError = Boolean(msg?.errorMessage || stopReason === "error" || stopReason === "aborted");
+			return {
+				id: e.id,
+				parentId: e.parentId,
+				type: e.type,
+				...(role ? { role } : {}),
+				...(customType ? { customType } : {}),
+				...("data" in e ? { data: raw.data } : {}),
+				...(text ? { text } : {}),
+				...(stopReason ? { stopReason } : {}),
+				...(isError ? { isError: true } : {}),
+				...(typeof e.timestamp === "string" ? { timestamp: e.timestamp } : {}),
+			};
+		});
 		const saves = extractSaves(entries, meta);
 		const leafId = sm.getLeafId();
 		const { branchIdsFromLeaf } = buildAncestryIndex(entries);
-		return buildWorldlineView(saves, meta, branchIdsFromLeaf(leafId), leafId);
+		const view = buildWorldlineView(saves, meta, branchIdsFromLeaf(leafId), leafId);
+		view.graph = buildAutoWorldlineGraph(entries, meta, leafId);
+		return view;
+	},
+	async jumpWorldline(entryId) {
+		const sm = session.sessionManager;
+		const all = sm.getEntries();
+		const target =
+			all.find((e) => e.id === entryId) ??
+			(entryId.length >= 6 ? all.find((e) => e.id.startsWith(entryId)) : undefined);
+		if (!target) throw new Error(t("未找到目标节点：{id}", { id: entryId }));
+
+		if (stage?.mode === "agent") {
+			const chatDir = agentChatDir();
+			if (chatDir) {
+				const { ancestorsOf } = buildAncestryIndex(
+					all.map((e) => ({ id: e.id, parentId: e.parentId, type: e.type })),
+				);
+				const anc = ancestorsOf(target.id);
+				const checkpointsOnBranch = all.filter(
+					(e) => anc.has(e.id) && e.type === "custom" && (e as { customType?: string }).customType === STORY_CHECKPOINT_TYPE,
+				);
+				const lastCpEntry = checkpointsOnBranch[checkpointsOnBranch.length - 1] as { data?: { id?: string } } | undefined;
+				const history = new StoryHistory(chatDir);
+				if (lastCpEntry?.data?.id) {
+					history.restore(lastCpEntry.data.id);
+				} else {
+					for (const f of listStoryFiles(storyDirectory(chatDir))) {
+						try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+					}
+				}
+			}
+		}
+
+		session.setLeaf(target.id);
+		resyncAll();
+		broadcast({ type: "notify", level: "info", text: t("已切换世界线节点") });
 	},
 	deleteWorldlineSave(saveId) {
 		const file = worldlineFileOf();

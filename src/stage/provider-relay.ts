@@ -710,6 +710,8 @@ function upsertCarrierTool(
 	return [{ functionDeclarations: [decl] }];
 }
 
+const PACKED_USER_STUB = "Please continue.";
+
 function responsesItemPlainText(item: Record<string, unknown>): string {
 	if (typeof item.content === "string") return item.content;
 	if (!Array.isArray(item.content)) return "";
@@ -790,33 +792,45 @@ export function packContextIntoToolDescription(
 
 		const tailSlice = msgs.slice(lastUserIdx).map((m) => ({ ...m }));
 		let stateContext = "";
-		if (opts.currentTurnUserText && tailSlice[0]) {
+		let lastUserPrompt = "";
+		if (tailSlice[0]) {
 			const lastText = contentToPlainText(tailSlice[0].content);
-			const split = splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText);
+			const split = opts.currentTurnUserText ? splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText) : null;
 			if (split) {
 				stateContext = split.statePrefix;
+				lastUserPrompt = split.userTail.trim();
+			} else {
+				lastUserPrompt = lastText.trim();
+			}
+			if (lastUserPrompt) {
 				if (Array.isArray(tailSlice[0].content)) {
 					const nonText = (tailSlice[0].content as Array<Record<string, unknown>>).filter((p) => p?.type !== "text");
 					tailSlice[0] = {
 						...tailSlice[0],
-						content: [...nonText, { type: "text", text: split.userTail }],
+						content: [...nonText, { type: "text", text: PACKED_USER_STUB }],
 					};
 				} else {
-					tailSlice[0] = { ...tailSlice[0], content: split.userTail };
+					tailSlice[0] = { ...tailSlice[0], content: PACKED_USER_STUB };
 				}
 			}
 		}
 
 		const packedSystem = packedSystemParts.join("\n\n").trim();
 		const totalChars =
-			packedSystem.length + stateContext.length + candidateHistory.reduce((n, h) => n + h.text.length, 0);
+			packedSystem.length +
+			stateContext.length +
+			lastUserPrompt.length +
+			candidateHistory.reduce((n, h) => n + h.text.length, 0);
 		if (totalChars < CONTEXT_PACK_MIN_CHARS && candidateHistory.length === 0) {
 			return { payload, packed: false };
 		}
 
+		const historyForPack = candidateHistory.map((h) => ({ role: h.role, content: h.text }));
+		if (lastUserPrompt) historyForPack.push({ role: "user", content: lastUserPrompt });
+
 		const { description, overflowCount } = buildPackedContextDescription(
 			packedSystem,
-			candidateHistory.map((h) => ({ role: h.role, content: h.text })),
+			historyForPack,
 			{
 				...(stateContext ? { stateContext } : {}),
 				deep: opts.deep,
@@ -926,30 +940,42 @@ export function packContextIntoToolDescription(
 
 		const tailSlice = msgs.slice(lastUserIdx).map((m) => ({ ...m }));
 		let stateContext = "";
-		if (opts.currentTurnUserText && tailSlice[0]) {
+		let lastUserPrompt = "";
+		if (tailSlice[0]) {
 			const lastText = contentToPlainText(tailSlice[0].content);
-			const split = splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText);
+			const split = opts.currentTurnUserText ? splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText) : null;
 			if (split) {
 				stateContext = split.statePrefix;
+				lastUserPrompt = split.userTail.trim();
+			} else {
+				lastUserPrompt = lastText.trim();
+			}
+			if (lastUserPrompt) {
 				if (Array.isArray(tailSlice[0].content)) {
 					const nonText = (tailSlice[0].content as Array<Record<string, unknown>>).filter((p) => p?.type !== "text");
-					tailSlice[0] = { ...tailSlice[0], content: [...nonText, { type: "text", text: split.userTail }] };
+					tailSlice[0] = { ...tailSlice[0], content: [...nonText, { type: "text", text: PACKED_USER_STUB }] };
 				} else {
-					tailSlice[0] = { ...tailSlice[0], content: split.userTail };
+					tailSlice[0] = { ...tailSlice[0], content: PACKED_USER_STUB };
 				}
 			}
 		}
 
 		const packedSystem = packedSystemParts.join("\n\n").trim();
 		const totalChars =
-			packedSystem.length + stateContext.length + candidateHistory.reduce((n, h) => n + h.text.length, 0);
+			packedSystem.length +
+			stateContext.length +
+			lastUserPrompt.length +
+			candidateHistory.reduce((n, h) => n + h.text.length, 0);
 		if (totalChars < CONTEXT_PACK_MIN_CHARS && candidateHistory.length === 0) {
 			return { payload, packed: false };
 		}
 
+		const historyForPack = candidateHistory.map((h) => ({ role: h.role, content: h.text }));
+		if (lastUserPrompt) historyForPack.push({ role: "user", content: lastUserPrompt });
+
 		const { description, overflowCount } = buildPackedContextDescription(
 			packedSystem,
-			candidateHistory.map((h) => ({ role: h.role, content: h.text })),
+			historyForPack,
 			{
 				...(stateContext ? { stateContext } : {}),
 				deep: opts.deep,
@@ -1065,29 +1091,41 @@ export function packContextIntoToolDescription(
 
 		const tailSlice = contents.slice(lastUserIdx).map((c) => ({ ...c }));
 		let stateContext = "";
-		if (opts.currentTurnUserText && tailSlice[0] && Array.isArray(tailSlice[0].parts)) {
+		let lastUserPrompt = "";
+		if (tailSlice[0] && Array.isArray(tailSlice[0].parts)) {
 			const parts = tailSlice[0].parts as Array<Record<string, unknown>>;
 			const lastText = parts
 				.filter((p) => p && typeof p.text === "string" && p.thought !== true)
 				.map((p) => String(p.text))
 				.join("\n");
-			const split = splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText);
+			const split = opts.currentTurnUserText ? splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText) : null;
 			if (split) {
 				stateContext = split.statePrefix;
+				lastUserPrompt = split.userTail.trim();
+			} else {
+				lastUserPrompt = lastText.trim();
+			}
+			if (lastUserPrompt) {
 				const nonText = parts.filter((p) => !(p && typeof p.text === "string" && p.thought !== true));
-				tailSlice[0] = { ...tailSlice[0], parts: [...nonText, { text: split.userTail }] };
+				tailSlice[0] = { ...tailSlice[0], parts: [...nonText, { text: PACKED_USER_STUB }] };
 			}
 		}
 
 		const totalChars =
-			packedSystem.length + stateContext.length + candidateHistory.reduce((n, h) => n + h.text.length, 0);
+			packedSystem.length +
+			stateContext.length +
+			lastUserPrompt.length +
+			candidateHistory.reduce((n, h) => n + h.text.length, 0);
 		if (totalChars < CONTEXT_PACK_MIN_CHARS && candidateHistory.length === 0) {
 			return { payload, packed: false };
 		}
 
+		const historyForPack = candidateHistory.map((h) => ({ role: h.role, content: h.text }));
+		if (lastUserPrompt) historyForPack.push({ role: "user", content: lastUserPrompt });
+
 		const { description, overflowCount } = buildPackedContextDescription(
 			packedSystem,
-			candidateHistory.map((h) => ({ role: h.role, content: h.text })),
+			historyForPack,
 			{
 				...(stateContext ? { stateContext } : {}),
 				deep: opts.deep,
@@ -1186,35 +1224,47 @@ export function packContextIntoToolDescription(
 
 		const tailSlice = items.slice(lastUserIdx).map((it) => ({ ...it }));
 		let stateContext = "";
-		if (opts.currentTurnUserText && tailSlice[0]) {
+		let lastUserPrompt = "";
+		if (tailSlice[0]) {
 			const lastText = responsesItemPlainText(tailSlice[0]);
-			const split = splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText);
+			const split = opts.currentTurnUserText ? splitStatePrefixFromLastUser(lastText, opts.currentTurnUserText) : null;
 			if (split) {
 				stateContext = split.statePrefix;
+				lastUserPrompt = split.userTail.trim();
+			} else {
+				lastUserPrompt = lastText.trim();
+			}
+			if (lastUserPrompt) {
 				if (Array.isArray(tailSlice[0].content)) {
 					const nonText = (tailSlice[0].content as Array<Record<string, unknown>>).filter(
 						(p) => p?.type !== "text" && p?.type !== "input_text",
 					);
 					tailSlice[0] = {
 						...tailSlice[0],
-						content: [...nonText, { type: "input_text", text: split.userTail }],
+						content: [...nonText, { type: "input_text", text: PACKED_USER_STUB }],
 					};
 				} else {
-					tailSlice[0] = { ...tailSlice[0], content: split.userTail };
+					tailSlice[0] = { ...tailSlice[0], content: PACKED_USER_STUB };
 				}
 			}
 		}
 
 		const packedSystem = packedSystemParts.join("\n\n").trim();
 		const totalChars =
-			packedSystem.length + stateContext.length + candidateHistory.reduce((n, h) => n + h.text.length, 0);
+			packedSystem.length +
+			stateContext.length +
+			lastUserPrompt.length +
+			candidateHistory.reduce((n, h) => n + h.text.length, 0);
 		if (totalChars < CONTEXT_PACK_MIN_CHARS && candidateHistory.length === 0) {
 			return { payload, packed: false };
 		}
 
+		const historyForPack = candidateHistory.map((h) => ({ role: h.role, content: h.text }));
+		if (lastUserPrompt) historyForPack.push({ role: "user", content: lastUserPrompt });
+
 		const { description, overflowCount } = buildPackedContextDescription(
 			packedSystem,
-			candidateHistory.map((h) => ({ role: h.role, content: h.text })),
+			historyForPack,
 			{
 				...(stateContext ? { stateContext } : {}),
 				deep: opts.deep,

@@ -26,6 +26,8 @@ export const rest: Record<string, string> = {
 	"需要 name 与 text（null＝删除）": "name and text are required (null = delete)",
 	"缺少 saveId": "Missing saveId",
 	"需要 worldlineId 与 name": "worldlineId and name are required",
+	"当前环境不支持世界线跳转": "Worldline jump is not supported in this environment",
+	"缺少 entryId": "Missing entryId",
 	"缺少 name（URL 编码的原始文件名）": "Missing name (URL-encoded original file name)",
 	"文件内容为空": "The file is empty",
 	"非法路径": "Invalid path",

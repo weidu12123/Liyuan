@@ -51,12 +51,15 @@ function gitShowOrNull(spec: string): string | null {
 	}
 }
 
-test("v1.7.2→v1.8.0：未手改旧默认 APPEND_SYSTEM / AGENT_APPEND_SYSTEM（中英文）自动平滑升级且零漏灌执笔层，手改版绝不覆盖", () => {
-	const v172AppendZh = gitShowOrNull("master:assets/APPEND_SYSTEM.md");
-	const v172AppendEn = gitShowOrNull("master:assets/APPEND_SYSTEM.en.md");
-	const v172AgentZh = gitShowOrNull("master:assets/AGENT_APPEND_SYSTEM.md");
-	const v172AgentEn = gitShowOrNull("master:assets/AGENT_APPEND_SYSTEM.en.md");
-	assert.ok(v172AppendZh && v172AppendEn && v172AgentZh && v172AgentEn, "应能从 master 读取 v1.7.2 默认提示词");
+test("v1.7.2→v1.8.0：未手改旧默认 APPEND_SYSTEM / AGENT_APPEND_SYSTEM（中英文）自动平滑升级且零漏灌执笔层，手改版绝不覆盖", (t) => {
+	const v172AppendZh = gitShowOrNull("v1.7.2:assets/APPEND_SYSTEM.md");
+	const v172AppendEn = gitShowOrNull("v1.7.2:assets/APPEND_SYSTEM.en.md");
+	const v172AgentZh = gitShowOrNull("v1.7.2:assets/AGENT_APPEND_SYSTEM.md");
+	const v172AgentEn = gitShowOrNull("v1.7.2:assets/AGENT_APPEND_SYSTEM.en.md");
+	if (!v172AppendZh || !v172AppendEn || !v172AgentZh || !v172AgentEn) {
+		t.skip("shallow clone without v1.7.2 tag");
+		return;
+	}
 
 	// 验证 isShippedSlotDefault 与防执笔层漏灌
 	assert.equal(isShippedSlotDefault("APPEND_SYSTEM.md", v172AppendZh), true);
@@ -98,7 +101,7 @@ test("v1.7.2→v1.8.0：未手改旧默认 APPEND_SYSTEM / AGENT_APPEND_SYSTEM�
 	}
 });
 
-test("v1.7.2→v1.8.0：旧一键更新器漏拷 assets/skills/ 时从内置 bundle 自动自愈，且平滑升级旧 card-authoring 并保留开关", () => {
+test("v1.7.2→v1.8.0：旧一键更新器漏拷 assets/skills/ 时从内置 bundle 自动自愈，且平滑升级旧 card-authoring 并保留开关", (t) => {
 	// 1. 强断言 src/builtin-skills-bundle.json 与 assets/skills/ 全量字节一致
 	const bundle = JSON.parse(
 		readFileSync(join(REPO_ROOT, "src", "builtin-skills-bundle.json"), "utf8"),
@@ -123,8 +126,11 @@ test("v1.7.2→v1.8.0：旧一键更新器漏拷 assets/skills/ 时从内置 bun
 	}
 
 	// 2. 模拟被 v1.7.2 旧版 apply-update.mjs 覆盖后的源码包现场：assets/skills/ 与 skills/ 均只有旧版 card-authoring
-	const oldCardAuthoring = gitShowOrNull("master:assets/skills/card-authoring/SKILL.md");
-	assert.ok(oldCardAuthoring, "应能从 master 读取 v1.7.2 card-authoring/SKILL.md");
+	const oldCardAuthoring = gitShowOrNull("v1.7.2:assets/skills/card-authoring/SKILL.md");
+	if (!oldCardAuthoring) {
+		t.skip("shallow clone without v1.7.2 tag (builtin-skills-bundle parity already verified)");
+		return;
+	}
 
 	const fakeInstall = mkdtempSync(join(tmpdir(), "liyuan-upg-updater-"));
 	try {

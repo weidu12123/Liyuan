@@ -48,14 +48,22 @@ jobs:
         node: [22]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
 
       - name: Install
         run: npm install
+
+      - name: Install frontend deps
+        run: npm --prefix web ci
 
       - name: Domain unit tests
         run: npm test
@@ -70,6 +78,8 @@ jobs:
         node: [22]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -104,6 +114,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: start.sh / start.command are executable text
         run: |
@@ -124,6 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: entrypoint is LF-only bash
         run: |

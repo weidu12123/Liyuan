@@ -16,11 +16,12 @@
 import {
 	type AssemblyEntry,
 	type PieceRole,
+	normalizeRpPreset,
 	pickPromptOrderIndex,
 	rpEntries,
+	SAMPLER_KEYS,
 	stEntries,
 } from "./preset-assemble.ts";
-import { normalizeRpPreset, SAMPLER_KEYS } from "./preset.ts";
 
 type PresetKind = "st" | "rp";
 

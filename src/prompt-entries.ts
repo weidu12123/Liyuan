@@ -52,10 +52,32 @@ export function parseEntrySource(name: string): { title: string; source?: EntryS
 	return { title, source: m[1] ? { kind: "lorebook", book: m[1] } : { kind: "preset" } };
 }
 
+/** 条目解析与定点手术选项：默认 maxLevel=6 兼容旧文档；传 maxLevel=2 时仅以 `#`/`##` 分条，保留 `###` 子节在条目正文内 */
+export interface PromptEntryOptions {
+	maxLevel?: number;
+}
+
 const COMMENT_OPEN = "<!--";
 const COMMENT_CLOSE = "-->";
+/** 历史旧盘可能遗留的 `<!-- mode: roleplay|agent -->` 单行注释（送模只读静默剥除，不再按模式过滤或写入） */
+const LEGACY_MODE_COMMENT_RE = /^<!--\s*mode:\s*(roleplay|agent)\s*-->$/i;
 /** 标题行：容忍 CRLF 行尾（. 不吃 \r，裸 $ 会把整行判死——Windows 换行的文件曾整份解析不成条目） */
 const HEADING_RE = /^(#{1,6})[ \t]+(.*)\r?$/;
+const FENCE_RE = /^[ \t]*(`{3,}|~{3,})/;
+
+function matchHeading(line: string, maxLevel = 6): RegExpExecArray | null {
+	const m = HEADING_RE.exec(line);
+	if (!m || m[1].length > maxLevel) return null;
+	return m;
+}
+
+function stripLegacyModeComments(rawContent: string): string {
+	return rawContent
+		.split("\n")
+		.filter((line) => !LEGACY_MODE_COMMENT_RE.test(line.trim()))
+		.join("\n")
+		.trim();
+}
 
 /** 行是否是独占一行的注释定界 */
 const isCommentLine = (line: string, token: string): boolean => line.trim() === token;
@@ -64,13 +86,35 @@ const isCommentLine = (line: string, token: string): boolean => line.trim() === 
  * 解析成条目列表。文件里第一个标题之前的正文（若有）作为一个无标题条目
  * （name=""）置顶；备注注释不进条目（它们活在原文里，由源码视图照看）。
  */
-export function parsePromptEntries(md: string): PromptEntry[] {
+export function parsePromptEntries(md: string, opts?: PromptEntryOptions): PromptEntry[] {
+	const maxLevel = opts?.maxLevel ?? 6;
 	const lines = md.split("\n");
 	const entries: PromptEntry[] = [];
 	let current: PromptEntry | null = null;
+	let activeFence: { ch: string; len: number } | null = null;
 	let i = 0;
 	while (i < lines.length) {
 		const line = lines[i];
+		const fenceMatch = FENCE_RE.exec(line);
+		if (fenceMatch) {
+			const marker = fenceMatch[1];
+			const ch = marker[0]!;
+			const len = marker.length;
+			if (!activeFence) activeFence = { ch, len };
+			else if (ch === activeFence.ch && len >= activeFence.len && line.trim().slice(len).trim() === "") {
+				activeFence = null;
+			}
+			if (current) current.content = current.content ? `${current.content}\n${line}` : line;
+			else current = mkEntry("", line, true, 0);
+			i++;
+			continue;
+		}
+		if (activeFence) {
+			if (current) current.content = current.content ? `${current.content}\n${line}` : line;
+			else current = mkEntry("", line, true, 0);
+			i++;
+			continue;
+		}
 		if (isCommentLine(line, COMMENT_OPEN)) {
 			// 收整段注释
 			const close = (() => {
@@ -80,7 +124,7 @@ export function parsePromptEntries(md: string): PromptEntry[] {
 			const end = close >= 0 ? close : lines.length - 1;
 			const inner = lines.slice(i + 1, close >= 0 ? close : lines.length);
 			const first = inner.find((l) => l.trim() !== "");
-			const m = first ? HEADING_RE.exec(first.trim()) : null;
+			const m = first ? matchHeading(first.trim(), maxLevel) : null;
 			if (m) {
 				// 注释掉的标题节 ＝ 关闭的条目（正文取标题后的所有行）
 				const body = inner.slice(inner.indexOf(first!) + 1);
@@ -91,7 +135,7 @@ export function parsePromptEntries(md: string): PromptEntry[] {
 			i = end + 1;
 			continue;
 		}
-		const m = HEADING_RE.exec(line);
+		const m = matchHeading(line, maxLevel);
 		if (m) {
 			flush(entries, current);
 			current = mkEntry(m[2].trim(), "", true, m[1].length);
@@ -104,7 +148,10 @@ export function parsePromptEntries(md: string): PromptEntry[] {
 		i++;
 	}
 	flush(entries, current);
-	return entries.map((e) => ({ ...e, content: e.content.trim() }));
+	return entries.map((e) => ({
+		...e,
+		content: stripLegacyModeComments(e.content),
+	}));
 }
 
 const mkEntry = (name: string, content: string, enabled: boolean, level: number): PromptEntry => {
@@ -123,25 +170,42 @@ const flush = (entries: PromptEntry[], current: PromptEntry | null): void => {
  * 引擎：解析 → 丢关闭条目、丢全部注释块 → 送模文本。
  * 空文件/全关 ⇒ 空串（用户的选择，装配层照实呈现）。
  */
-export function renderForModel(md: string): string {
-	const entries = parsePromptEntries(md);
+export function renderForModel(md: string, opts?: PromptEntryOptions): string {
+	const entries = parsePromptEntries(md, opts);
 	const out: string[] = [];
 	for (const e of entries) {
 		if (!e.enabled) continue;
+		if (!e.content.trim()) continue;
 		const heading = e.name ? `${"#".repeat(e.level)} ${e.name}` : "";
 		out.push([heading, e.content].filter((s) => s.trim()).join("\n"));
 	}
 	return out.join("\n\n").trim();
 }
 
+/**
+ * 节点 2 推演技能送模正文裁剪（按 `#`/`##` 分条，保留 `###` 子标题）：
+ * - 全开无注释条目时原字节返回（零格式扰动，100% 兼容任意 SKILL.md）；
+ * - 存在关闭条目时自动剔除关闭段，仅拼接开启条目送给模型。
+ */
+export function renderSkillBodyForModel(body: string): string {
+	const entries = parsePromptEntries(body, { maxLevel: 2 });
+	if (entries.every((e) => e.enabled)) return body;
+	return renderForModel(body, { maxLevel: 2 });
+}
+
 // ---------------- harness 生成条目的形态（预设/世界书镜像共用） ----------------
 
 /** 条目正文里的 markdown 标题行转全角＃：视觉不变，但不再被条目解析器当成新条目割裂 */
-export const escapeEntryText = (text: string): string => text.replace(/^(#{1,6})(\s)/gm, "＃$2");
+export const escapeEntryText = (text: string, opts?: PromptEntryOptions): string => {
+	const maxLevel = opts?.maxLevel ?? 6;
+	const re = new RegExp(`^(#{1,${maxLevel}})(\\s)`, "gm");
+	return text.replace(re, "＃$2");
+};
 
 /** 一条 `## 名字` 条目的原文；enabled=false ⇒ HTML 注释包裹的关闭条目 */
 export function formatEntry(name: string, content: string, enabled = true): string {
-	const body = `## ${name}\n\n${escapeEntryText(content.trim())}\n`;
+	const inner = escapeEntryText(content.trim());
+	const body = `## ${name}\n\n${inner}\n`;
 	return enabled ? body : `<!--\n${body}-->`;
 }
 
@@ -172,30 +236,64 @@ export function stripEntriesWhere(md: string, pred: (entry: PromptEntry) => bool
 // ---------------- 条目视图的定点手术（对原文，不重排） ----------------
 
 /** 找条目的原文行区间 [start, end)（含注释包裹行）；找不到返回 null */
-function entrySpan(lines: string[], name: string): [number, number] | null {
+function entrySpan(lines: string[], name: string, maxLevel = 6): [number, number] | null {
+	let activeFence: { ch: string; len: number } | null = null;
+	const stepFence = (line: string): boolean => {
+		const fm = FENCE_RE.exec(line);
+		if (fm) {
+			const marker = fm[1];
+			const ch = marker[0]!;
+			const len = marker.length;
+			if (!activeFence) activeFence = { ch, len };
+			else if (ch === activeFence.ch && len >= activeFence.len && line.trim().slice(len).trim() === "") {
+				activeFence = null;
+			}
+			return true;
+		}
+		return activeFence !== null;
+	};
 	let i = 0;
 	while (i < lines.length) {
+		if (stepFence(lines[i])) {
+			i++;
+			continue;
+		}
 		if (isCommentLine(lines[i], COMMENT_OPEN)) {
 			const close = findClose(lines, i);
 			const first = lines.slice(i + 1, close).find((l) => l.trim() !== "");
-			const m = first ? HEADING_RE.exec(first.trim()) : null;
+			const m = first ? matchHeading(first.trim(), maxLevel) : null;
 			if (m && m[2].trim() === name) return [i, close + 1];
 			i = close + 1;
 			continue;
 		}
-		const m = HEADING_RE.exec(lines[i]);
+		const m = matchHeading(lines[i], maxLevel);
 		if (m && m[2].trim() === name) {
-			// 到下一个条目边界（下一个标题或注释标题）为止
+			// 到下一个条目边界（下一个符合 maxLevel 的标题或注释标题）为止
+			let innerFence: string | null = null;
 			let j = i + 1;
 			while (j < lines.length) {
+				const fm = FENCE_RE.exec(lines[j]);
+				if (fm) {
+					const marker = fm[1];
+					if (!innerFence) innerFence = marker[0];
+					else if (marker[0] === innerFence && lines[j].trim().startsWith(marker) && lines[j].trim().replace(new RegExp(`^${innerFence}+`), "").trim() === "") {
+						innerFence = null;
+					}
+					j++;
+					continue;
+				}
+				if (innerFence) {
+					j++;
+					continue;
+				}
 				if (isCommentLine(lines[j], COMMENT_OPEN)) {
 					const c = findClose(lines, j);
 					const f = lines.slice(j + 1, c).find((l) => l.trim() !== "");
-					if (f && HEADING_RE.test(f.trim())) break;
+					if (f && matchHeading(f.trim(), maxLevel)) break;
 					j = c + 1;
 					continue;
 				}
-				if (HEADING_RE.test(lines[j])) break;
+				if (matchHeading(lines[j], maxLevel)) break;
 				j++;
 			}
 			// 吃掉节尾空行（留给段间分隔）
@@ -212,55 +310,83 @@ const findClose = (lines: string[], open: number): number => {
 	return lines.length; // 未闭合：按到文件尾处理
 };
 
-const withSpan = (md: string, name: string, fn: (lines: string[], start: number, end: number) => string[]): string | null => {
+const withSpan = (
+	md: string,
+	name: string,
+	fn: (lines: string[], start: number, end: number) => string[],
+	opts?: PromptEntryOptions,
+): string | null => {
 	const lines = md.split("\n");
-	const span = entrySpan(lines, name);
+	const span = entrySpan(lines, name, opts?.maxLevel ?? 6);
 	if (!span) return null;
 	return fn(lines, span[0], span[1]).join("\n");
 };
 
 /** 开关条目：关＝包注释，开＝去注释 */
-export function toggleEntry(md: string, name: string, enabled: boolean): string | null {
-	return withSpan(md, name, (lines, start, end) => {
-		const section = lines.slice(start, end);
-		if (enabled) {
-			// 去掉包裹（首行 <!-- 尾行 -->）
-			if (isCommentLine(section[0], COMMENT_OPEN) && isCommentLine(section[section.length - 1], COMMENT_CLOSE)) {
-				return [...lines.slice(0, start), ...section.slice(1, -1), ...lines.slice(end)];
+export function toggleEntry(md: string, name: string, enabled: boolean, opts?: PromptEntryOptions): string | null {
+	return withSpan(
+		md,
+		name,
+		(lines, start, end) => {
+			const section = lines.slice(start, end);
+			if (enabled) {
+				// 去掉包裹（首行 <!-- 尾行 -->）
+				if (isCommentLine(section[0], COMMENT_OPEN) && isCommentLine(section[section.length - 1], COMMENT_CLOSE)) {
+					return [...lines.slice(0, start), ...section.slice(1, -1), ...lines.slice(end)];
+				}
+				return lines;
 			}
-			return lines;
-		}
-		// 包上
-		if (isCommentLine(section[0], COMMENT_OPEN)) return lines;
-		return [...lines.slice(0, start), COMMENT_OPEN, ...section, COMMENT_CLOSE, ...lines.slice(end)];
-	});
+			// 包上
+			if (isCommentLine(section[0], COMMENT_OPEN)) return lines;
+			return [...lines.slice(0, start), COMMENT_OPEN, ...section, COMMENT_CLOSE, ...lines.slice(end)];
+		},
+		opts,
+	);
 }
 
-/** 改条目正文（保留标题行/注释包裹不动） */
-export function setEntryContent(md: string, name: string, content: string): string | null {
-	return withSpan(md, name, (lines, start, end) => {
-		const section = lines.slice(start, end);
-		const wrapped = isCommentLine(section[0], COMMENT_OPEN);
-		const bodyStart = start + (wrapped ? 2 : 1);
-		const bodyEnd = end - (wrapped ? 1 : 0);
-		const body = content.split("\n");
-		return [...lines.slice(0, bodyStart), ...body, ...lines.slice(bodyEnd)];
-	});
+/** 改条目正文（保留标题行/注释包裹） */
+export function setEntryContent(md: string, name: string, content: string, opts?: PromptEntryOptions): string | null {
+	const maxLevel = opts?.maxLevel ?? 6;
+	return withSpan(
+		md,
+		name,
+		(lines, start, end) => {
+			const section = lines.slice(start, end);
+			const wrapped = isCommentLine(section[0], COMMENT_OPEN);
+			const hasClose = wrapped && section.length > 1 && isCommentLine(section[section.length - 1], COMMENT_CLOSE);
+			let headingOffset = wrapped ? 1 : 0;
+			if (wrapped) {
+				const found = section.findIndex((l, idx) => idx > 0 && l.trim() !== "" && matchHeading(l.trim(), maxLevel) !== null);
+				if (found > 0) headingOffset = found;
+			}
+			const bodyStart = start + headingOffset + 1;
+			const bodyEnd = end - (hasClose ? 1 : 0);
+			const body = stripLegacyModeComments(content).split("\n");
+			return [...lines.slice(0, bodyStart), ...body, ...lines.slice(bodyEnd)];
+		},
+		opts,
+	);
 }
 
 /** 添加条目（追加到文件尾；重名返回 null） */
-export function appendEntry(md: string, name: string, content: string): string | null {
-	if (parsePromptEntries(md).some((e) => e.name === name)) return null;
+export function appendEntry(md: string, name: string, content: string, opts?: PromptEntryOptions): string | null {
+	if (parsePromptEntries(md, opts).some((e) => e.name === name)) return null;
 	const base = md.replace(/\s+$/, "");
-	const section = `## ${name}\n${content.trim()}`;
+	const body = stripLegacyModeComments(content);
+	const section = `## ${name}\n${body}`;
 	return base ? `${base}\n\n${section}\n` : `${section}\n`;
 }
 
 /** 删除条目（连同注释包裹） */
-export function deleteEntry(md: string, name: string): string | null {
-	return withSpan(md, name, (lines, start, end) => {
-		const out = [...lines.slice(0, start), ...lines.slice(end)];
-		// 段间双空行收一
-		return out.join("\n").replace(/\n{3,}/g, "\n\n").split("\n");
-	});
+export function deleteEntry(md: string, name: string, opts?: PromptEntryOptions): string | null {
+	return withSpan(
+		md,
+		name,
+		(lines, start, end) => {
+			const out = [...lines.slice(0, start), ...lines.slice(end)];
+			// 段间双空行收一
+			return out.join("\n").replace(/\n{3,}/g, "\n\n").split("\n");
+		},
+		opts,
+	);
 }

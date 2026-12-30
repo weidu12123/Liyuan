@@ -107,13 +107,13 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		writeFsFile(cwd, chatScope, "记忆/初见之约.md", "# 初见之约\n约定立秋再会");
 		assert.ok(readFileSync(join(agent.dir, "记忆", "MEMORY.md"), "utf8").includes("初见之约.md"));
 
-		// 4. 卡级树隐藏 扮演对话/写作对话 根容器（由项目树单独展示），真实露出 卡.json 与热注入 AGENTS.md
+		// 4. 卡级树隐藏 扮演对话/写作对话 根容器（由项目树单独展示），真实露出 卡.json 与普通文件 AGENTS.md（不再标热注入）
 		writeFileSync(join(cardDir, "卡.json"), "{}", "utf8");
 		const cardTree = scanFsScopeTree(cwd, cardScope);
 		assert.ok(!cardTree.some((n) => n.name === CHATS_RP_DIR || n.name === CHATS_AGENT_DIR));
 		assert.ok(cardTree.some((n) => n.name === "卡.json"));
 		const agentsNode = cardTree.find((n) => n.name === "AGENTS.md");
-		assert.equal(agentsNode?.hotInject, true);
+		assert.equal(Boolean(agentsNode?.hotInject), false);
 
 		// 5. 资料库支持上传与树扫描
 		const upGlobal = uploadFsBuffer(cwd, uploadsScope, "uploads", "备忘.txt", Buffer.from("hello", "utf8"));
@@ -154,6 +154,33 @@ test("workspace-fs：三域真实目录树扫描、文件增删改重命名上�
 		mkdirSync(join(cardDir, CHATS_RP_DIR, bareChatId, "会话"), { recursive: true });
 		renameChat(cardDir, bareChatId, "补回名字");
 		assert.ok(readFileSync(join(cardDir, CHATS_RP_DIR, bareChatId, "对话.json"), "utf8").includes("补回名字"));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("workspace-fs：全局共享仓库（cards/lorebooks/presets/skills）真实树与 diskPath", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "liyuan-fs-lib-"));
+	try {
+		mkdirSync(join(cwd, "assets", "presets", "default"), { recursive: true });
+		writeFileSync(join(cwd, "assets", "presets", "default", "preset.json"), '{"version":1,"name":"默认"}', "utf8");
+		writeFileSync(join(cwd, "assets", "presets", "raw-st.json"), '{"prompts":[]}', "utf8");
+		mkdirSync(join(cwd, "assets", "presets", ".hidden"), { recursive: true });
+		writeFileSync(join(cwd, "assets", "presets", ".hidden", "secret.json"), "{}", "utf8");
+		mkdirSync(join(cwd, "skills", "preset-authoring"), { recursive: true });
+		writeFileSync(join(cwd, "skills", "preset-authoring", "SKILL.md"), "# authoring\n", "utf8");
+
+		const presetsTree = scanFsScopeTree(cwd, { kind: "library", lib: "presets" });
+		assert.ok(presetsTree.some((n) => n.name === "default" && n.diskPath === "assets/presets/default"));
+		const rawSt = presetsTree.find((n) => n.name === "raw-st.json");
+		assert.equal(rawSt?.diskPath, "assets/presets/raw-st.json");
+		assert.ok(!presetsTree.some((n) => n.name === ".hidden"), "点目录应对文件树隐藏");
+
+		const skillsTree = scanFsScopeTree(cwd, { kind: "library", lib: "skills" });
+		const skillDir = skillsTree.find((n) => n.name === "preset-authoring");
+		assert.equal(skillDir?.diskPath, "skills/preset-authoring");
+		assert.equal(skillDir?.children?.[0]?.diskPath, "skills/preset-authoring/SKILL.md");
+		assert.equal(readFsFile(cwd, { kind: "library", lib: "skills" }, "preset-authoring/SKILL.md").content, "# authoring\n");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}

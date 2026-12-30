@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,16 +10,16 @@ import {
 	recordAssetUsage,
 	removeAssetUsage,
 	renameAssetUsage,
+	usageOrderPath,
 } from "../src/usage-order.ts";
 
-test("usage-order：记录、更新、补记与删除五类资产使用顺序", () => {
+test("usage-order：记录、更新、补记与删除四类资产使用顺序，并静默忽略旧盘 btw 字段", () => {
 	const dir = mkdtempSync(join(tmpdir(), "liyuan-usage-order-"));
 	try {
 		assert.deepEqual(loadUsageOrder(dir), {
 			cards: {},
 			lorebooks: {},
 			personas: {},
-			btw: {},
 			presets: {},
 		});
 
@@ -55,6 +55,16 @@ test("usage-order：记录、更新、补记与删除五类资产使用顺序", 
 		assert.equal(normalizeAssetSort("unknown"), "recent-used");
 		assert.equal(normalizeAssetSort("recent-modified"), "recent-modified");
 		assert.equal(normalizeAssetSort("name"), "name");
+
+		// 兼容老盘残留 btw 分类：静默忽略且不影响其余分类读取
+		writeFileSync(
+			usageOrderPath(dir),
+			JSON.stringify({ cards: { "cards/a/a.json": 42 }, btw: { sharp: 999 } }),
+			"utf8",
+		);
+		const compat = loadUsageOrder(dir);
+		assert.equal(compat.cards["cards/a/a.json"], 42);
+		assert.equal("btw" in compat, false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -1,4 +1,9 @@
-# 工作模式沙箱：卡目录为界，卡外申请
+# 沙箱机制：工作区为界，越界申请
+
+> **V3 现行状态更新（2026-12-27）**：本文初稿写于 V2 卡空间时期，底层判定原则（纯函数 `src/sandbox.ts` + 越界选择卡审批）延续至今，但目录边界与运行面已演进为当前 V3 双模式同构形态：
+> - **V3 工作区双模式统一沙箱（`roleplay` 与 `agent` 同权，已废除旧扮演只读限制）**：对当前 `cards/<wsId>/` 全部可见源码（`profile/`、`greetings/`、`lore/`、`story/`、`memory/`、`panels/`、`ui/`、`scripts/`、`skills/`、`card.json`）开放读写；硬拒 `.liyuan/` 内部托管运行态；共享库 `assets/*`、`skills/`、`.liyuan-uploads/` 默认只读、写申请；其他工作区与项目代码越界申请；命令白名单支持按前缀免问（`sandboxBashAllow`）与全局黑名单（`src/bash-denylist.ts`）。
+> - **无工作区独立全局会话（`.liyuan-global/`）**：专属自由草稿区 `.liyuan-global/workspace/` 开放读写，`assets/*` / `skills/` / `cards/` 默认只读，硬拒 `.liyuan-global/sessions/` 与各工作区 `.liyuan/`，越界写或 `bash` 走审批选择卡。
+> - 原 V2 `src/tools/gate.ts`（`creationMode` 写入门禁）、`创作/` 影子目录、`@助手 (/btw)` 通道、旧原生预设 `preset/` 及工作区根目录 `AGENTS.md`/`APPEND_SYSTEM.md` 注入均已退役，沙箱门禁统一由 `src/kernel/native-tools.ts` 调度执行。
 
 2026-09-12 用户提出并定案。后端已项目化（`cards/<卡>/` 一卡一工作空间），扮演不需要碰卡目录之外的东西；
 但也不能一刀切禁止——卡外访问改为**申请**。本文是实施依据，动手前先答铁律四的三问。

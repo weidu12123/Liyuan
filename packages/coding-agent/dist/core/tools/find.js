@@ -1,14 +1,109 @@
+import { readdir as fsReaddir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Text } from "@liyuan/tui";
 import { spawn } from "child_process";
 import path from "path";
 import { Type } from "typebox";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
-import { ensureTool } from "../../utils/tools-manager.js";
+import { getToolPath } from "../../utils/tools-manager.js";
 import { pathExists, resolveToCwd } from "./path-utils.js";
 import { getTextOutput, invalidArgText, shortenPath, str } from "./render-utils.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.js";
+/** 将 glob 模式编译为正则（支持 **、*、?、{a,b} 展开），纯 Node 零依赖回退用 */
+function compileGlobRegex(pattern) {
+    const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+    let re = "^";
+    let i = 0;
+    while (i < normalized.length) {
+        const ch = normalized[i];
+        if (ch === "*") {
+            if (normalized[i + 1] === "*") {
+                if (normalized[i + 2] === "/") {
+                    re += "(?:.*/)?";
+                    i += 3;
+                }
+                else {
+                    re += ".*";
+                    i += 2;
+                }
+            }
+            else {
+                re += "[^/]*";
+                i += 1;
+            }
+        }
+        else if (ch === "?") {
+            re += "[^/]";
+            i += 1;
+        }
+        else if (ch === "{") {
+            const close = normalized.indexOf("}", i + 1);
+            if (close > i + 1) {
+                const alts = normalized
+                    .slice(i + 1, close)
+                    .split(",")
+                    .map((s) => s.replace(/[.+^$|()[\]\\]/g, "\\$&"));
+                re += `(?:${alts.join("|")})`;
+                i = close + 1;
+            }
+            else {
+                re += "\\{";
+                i += 1;
+            }
+        }
+        else if (/[.+^$|()[\]\\]/.test(ch)) {
+            re += `\\${ch}`;
+            i += 1;
+        }
+        else {
+            re += ch;
+            i += 1;
+        }
+    }
+    re += "$";
+    return new RegExp(re, process.platform === "win32" ? "i" : "");
+}
+const NODE_FIND_IGNORED_DIRS = new Set([".git", "node_modules"]);
+/** 纯 Node 递归文件查找回退（环境无 fd 时 0ms 启动，不再阻塞联网下载或报错） */
+async function findFilesWithNode(searchPath, pattern, limit, signal) {
+    const matchFullPath = pattern.includes("/") || pattern.includes("\\");
+    const effectivePattern = matchFullPath && !pattern.startsWith("/") && !pattern.startsWith("**/") && pattern !== "**"
+        ? `**/${pattern}`
+        : pattern;
+    const matcher = compileGlobRegex(effectivePattern);
+    const results = [];
+    const walk = async (dir, relPrefix) => {
+        if (signal?.aborted || results.length >= limit)
+            return;
+        let entries;
+        try {
+            entries = await fsReaddir(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        entries.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        for (const ent of entries) {
+            if (signal?.aborted || results.length >= limit)
+                return;
+            if (ent.isDirectory() && NODE_FIND_IGNORED_DIRS.has(ent.name))
+                continue;
+            const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+            const target = matchFullPath ? rel : ent.name;
+            if (matcher.test(target)) {
+                results.push(ent.isDirectory() ? `${rel}/` : rel);
+                if (results.length >= limit)
+                    return;
+            }
+            if (ent.isDirectory()) {
+                await walk(path.join(dir, ent.name), rel);
+            }
+        }
+    };
+    await walk(searchPath, "");
+    return results;
+}
 /** Relativize a find result against the search root and normalize it to posix separators. */
 export function relativizeFindResultPath(resultPath, searchPath, pathModule = path) {
     const hadTrailingSeparator = resultPath.endsWith(pathModule.sep) || (pathModule.sep === "\\" && resultPath.endsWith("/"));
@@ -157,14 +252,50 @@ export function createFindToolDefinition(cwd, options) {
                             }));
                             return;
                         }
-                        // Default implementation uses fd.
-                        const fdPath = await ensureTool("fd");
+                        // Default implementation: prefer local fd if present, otherwise use pure-Node fallback immediately.
+                        const fdPath = getToolPath("fd");
                         if (signal?.aborted) {
                             settle(() => reject(new Error("Operation aborted")));
                             return;
                         }
                         if (!fdPath) {
-                            settle(() => reject(new Error("fd is not available and could not be downloaded")));
+                            if (!(await ops.exists(searchPath))) {
+                                settle(() => reject(new Error(`Path not found: ${searchPath}`)));
+                                return;
+                            }
+                            const found = await findFilesWithNode(searchPath, pattern, effectiveLimit, signal);
+                            if (signal?.aborted) {
+                                settle(() => reject(new Error("Operation aborted")));
+                                return;
+                            }
+                            if (found.length === 0) {
+                                settle(() => resolve({
+                                    content: [{ type: "text", text: "No files found matching pattern" }],
+                                    details: undefined,
+                                }));
+                                return;
+                            }
+                            const resultLimitReached = found.length >= effectiveLimit;
+                            const rawOutput = found.join("\n");
+                            const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+                            let resultOutput = truncation.content;
+                            const details = {};
+                            const notices = [];
+                            if (resultLimitReached) {
+                                notices.push(`${effectiveLimit} results limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
+                                details.resultLimitReached = effectiveLimit;
+                            }
+                            if (truncation.truncated) {
+                                notices.push(`${formatSize(DEFAULT_MAX_BYTES)} limit reached`);
+                                details.truncation = truncation;
+                            }
+                            if (notices.length > 0) {
+                                resultOutput += `\n\n[${notices.join(". ")}]`;
+                            }
+                            settle(() => resolve({
+                                content: [{ type: "text", text: resultOutput }],
+                                details: Object.keys(details).length > 0 ? details : undefined,
+                            }));
                             return;
                         }
                         const args = ["--glob", "--color=never", "--hidden"];

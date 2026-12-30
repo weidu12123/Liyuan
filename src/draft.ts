@@ -13,8 +13,6 @@
  * 本文件零 pi 依赖，纯函数可单测。
  */
 
-import { scanTaggedBlocks } from "./postprocess.ts";
-
 import { getUiLocale } from "./i18n/index.ts";
 
 /** 补丁隐藏消息的 customType（sendMessage display:false；wire 跳过、送模前移除） */
@@ -62,18 +60,6 @@ export interface DraftMsgLike {
 	customType?: string;
 	content?: unknown;
 }
-
-const textOfParts = (content: unknown): string => {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map((p) =>
-			p && typeof p === "object" && (p as { type?: unknown }).type === "text"
-				? String((p as { text?: unknown }).text ?? "")
-				: "",
-		)
-		.join("");
-};
 
 /** 在消息 content 里替换第一处 old（string 与 parts 两种形态）；未命中返回 null */
 function replaceInContent(content: unknown, op: DraftOp): unknown | null {
@@ -156,85 +142,6 @@ export function applyDraftOps<T extends DraftMsgLike>(messages: T[]): { messages
 		out.push(m);
 	}
 	return { messages: out, applied };
-}
-
-/**
- * 末端实质消息的角色——跳过稿纸工件（rp-draft / rp-draft-op）。
- * 工件直落树后可能贴在消息流末尾；续轮判定若拿"末条"当信号，末条=工件会被
- * 误判成新回合 → 全量脚手架重注 → 模型当成新拍开写（2026-08-02 实测事故）。
- */
-export function lastSubstantiveRole(messages: DraftMsgLike[]): string | undefined {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const m = messages[i];
-		if (m?.role === "custom" && (m.customType === DRAFT_DOC_TYPE || m.customType === DRAFT_OP_TYPE)) continue;
-		return m?.role;
-	}
-	return undefined;
-}
-
-/**
- * 当前回合（最后一条 user 之后）的有效草稿——先套补丁再取文。
- * 有稿纸工件（rp-draft）时以**最后一份稿纸**为准（draft_write 重写即换稿）；
- * 没有稿纸时回落到 assistant 文本拼接（模型不配合工件化时的 v1 行为）。
- */
-export function draftTurnText(messages: DraftMsgLike[]): string {
-	const { messages: patched } = applyDraftOps(messages);
-	let lastUser = -1;
-	for (let i = patched.length - 1; i >= 0; i--) {
-		if (patched[i]?.role === "user") {
-			lastUser = i;
-			break;
-		}
-	}
-	const asstParts: string[] = [];
-	let lastDraft: string | null = null;
-	for (let i = lastUser + 1; i < patched.length; i++) {
-		const m = patched[i];
-		if (m?.role === "custom" && m.customType === DRAFT_DOC_TYPE) {
-			const t = textOfParts(m.content).trim();
-			if (t) lastDraft = t;
-			continue;
-		}
-		if (m?.role !== "assistant") continue;
-		const t = textOfParts(m.content).trim();
-		if (t) asstParts.push(t);
-	}
-	return lastDraft ?? asstParts.join("\n\n");
-}
-
-/** draft_edit 定位校验（对给定草稿文本）：old 必须恰好出现一次 */
-function resolveDraftEditText(turn: string, old: string): { ok: true } | { ok: false; error: string } {
-	const en = getUiLocale() === "en";
-	if (!old || !old.trim()) return { ok: false, error: en ? "old cannot be empty." : "old 不能为空。" };
-	if (!turn) return { ok: false, error: en ? "No prose to revise yet in this turn — write the draft first." : "本回合还没有可修订的正文——先把草稿写出来。" };
-	let count = 0;
-	let idx = turn.indexOf(old);
-	while (idx !== -1 && count < 3) {
-		count++;
-		idx = turn.indexOf(old, idx + Math.max(1, old.length));
-	}
-	if (count === 0) {
-		return {
-			ok: false,
-			error: en
-				? "old was not found in this turn's written text — it must match verbatim including punctuation and whitespace. Quote accurately and retry."
-				: "old 在本回合已写文本中找不到——必须与原文逐字一致（含标点空白）。请重新精确引用。",
-		};
-	}
-	if (count > 1) {
-		return {
-			ok: false,
-			error: en
-				? "old appears multiple times in this turn's text — expand the quote to make it unique."
-				: "old 在本回合文本中出现多处——请扩大引用范围使其唯一。",
-		};
-	}
-	return { ok: true };
-}
-
-/** draft_edit 落笔前的定位校验：old 在当前回合文本中必须恰好出现一次 */
-export function resolveDraftEdit(messages: DraftMsgLike[], old: string): { ok: true } | { ok: false; error: string } {
-	return resolveDraftEditText(draftTurnText(messages), old);
 }
 
 // ---------------- draft_edit 定位阶梯与批量套用（M-B） ----------------
@@ -462,152 +369,5 @@ export function searchDraft(text: string, query: string, limit = 8): { hits: str
 export interface DraftRules {
 	/** 正文字数区间（不含标签模块）——目标数据，模型经预设原文持有；harness 不回传测量 */
 	wordRange?: { min: number; max: number };
-}
-
-export function emptyDraftRules(): DraftRules {
-	return {};
-}
-
-	/**
- * 「成文纪律」块判定（四阶段供料，2026-08-02 用户定案）：禁词表、禁八股、比喻原则、
- * 句式禁令等——全是对"已存在文字"做手术的规则。这类块**不进写作上下文**：
- * 初稿阶段只见文风/人称/字数/剧情类要求（写顺为先），纪律块全文随 draft_write
- * 的核验报告一起返还，作为精修阶段的靶子。写作时看不到细则=脑内验算无从发生；
- * 精修时才见=目标单一。带字数要求的块永远不算纪律块（写作时必须知道目标篇幅）。
- */
-export function isPoliceBlock(content: string): boolean {
-	if (!content) return false;
-	if (/字数|response_length|word_count/i.test(content)) return false;
-	// 供给特征优先：语料/词库类块（给写作供词的）即便夹带禁用词小节也留在写作台上——
-	// 扣走词库=先用错词再挨个补（2026-08-02 某预设瑟瑟语料实测误伤）
-	if (/(语料|词库|多种表达|称呼：|称呼:)/.test(content)) return false;
-	if (/(禁用词|词汇黑名单|厌恶的词汇|禁词表)/.test(content)) return true;
-	// 英文键名的纪律块（某预设「Claude 禁词表」形态：Forbidden_Expressions /
-	// Writing_Proscription / Forbidden_Syntax_Styles）——2026-08-03 分桶审查发现漏网
-	if (/(forbidden_(?:expressions?|syntax|words?)|writing_proscription|banned_(?:words?|phrases?))/i.test(content)) {
-		return true;
-	}
-	if (/比喻/.test(content) && /(频率|段落内|宁缺毋滥|比喻词不重复|只允许使用1次)/.test(content)) return true;
-	if (/(不是[…….]{1,3}是|先否定[再后]?肯定)/.test(content)) return true;
-	if (/(禁八股|anti.?clich)/i.test(content) && /(禁止|黑名单|自检|改写)/.test(content)) return true;
-	return false;
-}
-
-/**
- * 验算指令的句级特征（M4.5 慢因 B 残余，2026-08-03）。
- *
- * 块级分流（isPoliceBlock）只能整块留或整块撤，可**留在写作台上的文风块里仍夹带
- * 「每段写完自检 X」这类指令**——它们是脑内验算的直接燃料：模型会为每一条在思考里
- * 把正文逐句过一遍。这类验算无论谁做都是白烧墙钟
- *（8/10 起 harness 的程序化验收也整体退役——落笔之后 harness 不对稿件说话）。
- *
- * 判定对象是**单句/单行**，只摘「写完回头查」，留「怎么写」：
- *   摘：「每段写完后自检是否出现禁用句式」「输出前逐条核对上述要求」「检查完再输出」
- *   留：「以直接对白为主」「用具体感官细节」「段落之间联系紧密」
- */
-const AUDIT_VERBS = /(自检|自查|检查|核对|复核|检视|校验|排雷|审查|确认(?:一遍|无误|是否)|回头看|回读|重读|逐条|逐句|逐段)/;
-/**
- * 只认「已有文字再回头动手」这一类时机。**动笔前的一次性读题不算**——
- * 「每次回复前梳理要点写进 <draft_notes>」是预设自己的规划区，一轮一次，
- * 正是 harness 要的形态；摘掉它等于砸预设的规划结构（2026-08-03 语料实测）。
- * 贵的是粒度：逐句、逐段、写完再审，一轮里反复起草-复查。
- */
-const AUDIT_TIMING =
-	/(写完|写好|输出后|完成后|结束后|回复后|每段|每一段|每句|每一句|收笔|定稿|再输出|然后输出|才能输出|才可输出|方可输出|才能结束)/;
-
-/**
- * 「读题遵循」不算验算：`$(检查并遵循<user_def>内的要求)`、`确保输出语言为…` 这类是
- * **动笔前**的读题与合规声明，摘掉等于把预设的要求本身撕了（2026-08-03 语料实测：
- * 某预设的 draft_notes 清单大半是这个形态）。验算的定义是「对已写出的文字回头做手术」。
- */
-const COMPLY_NOT_AUDIT = /(并遵循|遵循<|要求\)|确保遵循|检查开启|是否开启|开启了冲突)/;
-
-/**
- * 单行是否为「验算指令」。要求同时命中「审查动作」与「事后时机」——
- * 只有动词（「检查设定是否冲突」属剧情理解）或只有时机（「每段聚焦一个角色」属写法）都不摘，
- * 宁可漏摘不可误伤（摘掉文风指令＝正文变差，比慢更糟）。
- */
-export function isAuditLine(line: string): boolean {
-	const t = line.trim();
-	if (!t) return false;
-	// 结构行（标签、分隔线、变量赋值）不参与判定
-	if (/^[<{[]/.test(t) || /^[-=━─—\s]+$/.test(t)) return false;
-	if (COMPLY_NOT_AUDIT.test(t)) return false;
-	return AUDIT_VERBS.test(t) && AUDIT_TIMING.test(t);
-}
-
-/**
- * 块内句级过滤：摘掉验算指令行，保留其余原文。
- * 逐行处理（预设块几乎都是分行列点），不改动缩进与标签结构。
- * 返回 { text, dropped }——dropped 为被摘行数，0 表示原文照旧。
- */
-export function stripAuditLines(content: string): { text: string; dropped: number } {
-	if (!content) return { text: content, dropped: 0 };
-	const lines = content.split("\n");
-	const kept: string[] = [];
-	let dropped = 0;
-	for (const line of lines) {
-		if (isAuditLine(line)) {
-			dropped++;
-			continue;
-		}
-		kept.push(line);
-	}
-	if (dropped === 0) return { text: content, dropped: 0 };
-	// 摘行可能留下连续空行，收敛一下（不改非空行本身）
-	const text = kept.join("\n").replace(/\n{3,}/g, "\n\n");
-	return { text, dropped };
-}
-
-/**
- * 从预设启用块原文提取字数目标（数据，供末端注入的字数事实一行；不做任何检测）。
- *
- * 8/10 验收整体退役：禁词/比喻/句式的匹配统计连同 checkDraft 全部删除——
- * 「匹配到 N 个词」不是验收，落笔之后 harness 不再对稿件说任何话。
- */
-export function extractDraftRules(blockContents: string[]): DraftRules {
-	const rules = emptyDraftRules();
-
-	for (const text of blockContents) {
-		if (!text) continue;
-		// 字数区间：限定在明确谈正文字数的块里（含 摘要 的 200-300 等不取）
-		if (!rules.wordRange && /(正文|response_length|字数限制|字数设定|word_count)/.test(text)) {
-			const m =
-				/(\d{2,4})\s*(?:[-–—~～]|到|至)\s*(\d{2,4})\s*字/.exec(text) ??
-				/[大]于\s*(\d{2,4})\D{0,14}?[小]于\s*(\d{2,4})/.exec(text);
-			if (m) {
-				const min = Number(m[1]);
-				const max = Number(m[2]);
-				if (Number.isFinite(min) && Number.isFinite(max) && min < max && min >= 50) {
-					rules.wordRange = { min, max };
-				}
-			}
-		}
-	}
-
-	return rules;
-}
-
-
-/** 剥掉全部顶层标签块与 HTML 注释后的正文 */
-export function extractDraftBody(turnText: string): string {
-	let t = turnText.replace(/<!--[\s\S]*?-->/g, "");
-	// 顶层标签块整块剥除（状态栏/w2g/catsay/draft_notes/details 等都不算正文）
-	for (let pass = 0; pass < 4; pass++) {
-		const blocks = scanTaggedBlocks(t);
-		if (blocks.length === 0) break;
-		let out = "";
-		let cursor = 0;
-		for (const b of blocks) {
-			if (b.start > cursor) out += t.slice(cursor, b.start);
-			cursor = b.end;
-		}
-		if (cursor < t.length) out += t.slice(cursor);
-		if (out === t) break;
-		t = out;
-	}
-	// 残留的孤立开闭标签行
-	t = t.replace(/^\s*<\/?[A-Za-z_一-鿿][\w一-鿿.-]*(\s[^>]*)?>\s*$/gm, "");
-	return t.trim();
 }
 

@@ -12,7 +12,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
@@ -77,6 +77,8 @@ export interface McpToolDescriptor {
 	qualifiedName: string;
 	description: string;
 	inputSchema: Record<string, unknown>;
+	/** MCP 服务端声明的只读提示（annotations.readOnlyHint === true） */
+	readOnly?: boolean;
 }
 
 type McpConnStatus = "disconnected" | "connecting" | "connected" | "error";
@@ -107,6 +109,17 @@ function mcpConfigPath(cwd: string): string {
 }
 
 function userMcpConfigPath(): string {
+	const base = process.env.LIYUAN_CODING_AGENT_DIR?.trim() || join(homedir(), ".liyuan");
+	return join(base, MCP_USER_CONFIG_FILE);
+}
+
+/** v1.7.2 旧版用户级 MCP 配置固定位于 ~/.liyuan/mcp.json（仅在标准默认 ~/.liyuan/agent 路径下回退，不穿透显式隔离目录） */
+function legacyUserMcpConfigPath(): string | null {
+	const envDir = process.env.LIYUAN_CODING_AGENT_DIR?.trim();
+	const defaultAgentDir = resolve(join(homedir(), ".liyuan", "agent"));
+	if (envDir && resolve(envDir).toLowerCase() !== defaultAgentDir.toLowerCase()) {
+		return null;
+	}
 	return join(homedir(), ".liyuan", MCP_USER_CONFIG_FILE);
 }
 
@@ -132,7 +145,9 @@ export function saveMcpConfig(cwd: string, config: McpConfigFile): void {
 }
 
 function loadUserMcpConfig(): McpConfigFile {
-	const p = userMcpConfigPath();
+	const primary = userMcpConfigPath();
+	const legacy = legacyUserMcpConfigPath();
+	const p = existsSync(primary) ? primary : legacy && legacy !== primary && existsSync(legacy) ? legacy : primary;
 	if (!existsSync(p)) return emptyMcpConfig();
 	try {
 		return normalizeMcpConfig(JSON.parse(readFileSync(p, "utf8")) as Partial<McpConfigFile>);
@@ -727,14 +742,18 @@ export class McpHub {
 				}
 				return;
 			}
-			const tools: McpToolDescriptor[] = (listed.tools ?? []).map((t) => ({
-				serverId: server.id,
-				serverName: server.name,
-				name: t.name,
-				qualifiedName: qualifyMcpToolName(server.id, t.name),
-				description: t.description ?? "",
-				inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
-			}));
+			const tools: McpToolDescriptor[] = (listed.tools ?? []).map((t) => {
+				const ann = (t as { annotations?: { readOnlyHint?: unknown } }).annotations;
+				return {
+					serverId: server.id,
+					serverName: server.name,
+					name: t.name,
+					qualifiedName: qualifyMcpToolName(server.id, t.name),
+					description: t.description ?? "",
+					inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
+					...(ann?.readOnlyHint === true ? { readOnly: true } : {}),
+				};
+			});
 			const used = new Set<string>();
 			for (const tool of tools) {
 				let q = tool.qualifiedName;

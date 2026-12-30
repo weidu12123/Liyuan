@@ -162,8 +162,9 @@ export function createWriteToolDefinition(cwd, options) {
                 // Write the file contents.
                 await ops.writeFile(absolutePath, content);
                 throwIfAborted();
+                const utf8Bytes = Buffer.byteLength(content, "utf8");
                 return {
-                    content: [{ type: "text", text: `Successfully wrote ${content.length} bytes to ${path}` }],
+                    content: [{ type: "text", text: `Successfully wrote ${content.length} chars (${utf8Bytes} bytes) to ${path}` }],
                     details: undefined,
                 };
             });

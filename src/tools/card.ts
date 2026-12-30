@@ -1,14 +1,18 @@
 /**
- * 角色库族工具：card_read（读当前卡）、card_create（创建新卡，安全写）、card_list（卡库）、card_project（创作工程）。
- *
- * `card_create` 是**安全写**：创建新文件（同名拒写 + 写入后 loadCardFile 回读自检，
- * 解析失败 unlinkSync 回滚），不碰用户现有卡数据。
+ * V3 角色卡工作区工具：
+ * 在明文工作区架构下，卡内所有字段/世界书/前端/脚本均通过原生文件工具直接读写；
+ * 本模块仅保留原生文件工具无法替代的诊断、验收与建卡能力：
+ * - card_overview（一页结构雷达图、渲染链路与写卡手册）
+ * - card_check（跨文件静态语法与结构体检）
+ * - card_preview（真实浏览器环境对齐渲染、几何体检与视觉截图）
+ * - card_create（创建规范新工作区）
+ * - card_list（列出卡库）
  */
 
 import { getUiLocale, t } from "../i18n/index.ts";
 import { errText, strArg, type ToolResult, type ToolSpec } from "./registry.ts";
 
-/** 卡库一项（列举用；与 GET /api/cards 同源） */
+/** 卡库一项（列举用） */
 interface CardLibItemLike {
 	path: string;
 	name: string;
@@ -17,91 +21,198 @@ interface CardLibItemLike {
 }
 
 export interface CardDeps {
-	/** 卡工程操作：agent 模式的资源服务。 */
+	/** V3 工作区诊断与预览路由（overview / check / preview） */
 	project?: (args: Record<string, unknown>) => Promise<unknown>;
-	// ---- 读者 ----
-	/** 读取当前装载的卡（字段级）；返回 null = 未装载卡 */
-	readCard: () => { name: string; description?: string; personality?: string; scenario?: string;
-		firstMes?: string; mesExample?: string; systemPrompt?: string; creatorNotes?: string;
-		tags?: string[]; alternateGreetings?: string[] } | null;
-
-	// ---- 创建者 ----
-	/** 创建一张新角色卡（JSON CharaCard V3）；同名拒写。返回 (name, path) 或 null=同名已存在 */
-	createCard?: (input: { name: string; description?: string; personality?: string; scenario?: string;
-		firstMes: string; mesExample?: string; alternateGreetings?: string[] }) => { name: string; path: string } | null;
-
-	// ---- 卡库 ----
-	/** 卡库列表 + 当前卡路径 */
+	/** 创建新角色工作区；同名拒写。返回 (name, path) 或 null=同名已存在 */
+	createCard?: (input: {
+		name: string;
+		description?: string;
+		personality?: string;
+		scenario?: string;
+		firstMes: string;
+		mesExample?: string;
+		alternateGreetings?: string[];
+	}) => { name: string; path: string } | null;
+	/** 卡库列表 + 当前路径 */
 	listCards?: () => { cards: CardLibItemLike[]; current: string };
 }
 
-/**
- * 调用情境：诊断卡面内容——用户问「这张卡的描述是什么/有几个备选开场白」或
- * 需要根据卡面信息回答配置问题。类比 `lorebook_list`（给目录不给正文）。
- */
-const cardRead: ToolSpec<CardDeps> = {
-	name: "card_read",
+function unavailableResult(): ToolResult {
+	return {
+		text: getUiLocale() === "en" ? "Card workspace service is not supported in this environment." : "本环境不支持角色卡工作区诊断服务。",
+		isError: true,
+	};
+}
+
+/** 1. card_overview：一页看清全工作区结构、前端渲染链路图与按需手册 */
+const cardOverview: ToolSpec<CardDeps> = {
+	name: "card_overview",
 	domain: "card",
 	mode: "read",
-	surfaces: ["stage", "authoring"],
-	label: "读取角色卡",
+	surfaces: ["authoring"],
+	label: "角色卡全貌",
 	description: () =>
 		getUiLocale() === "en"
-			? "Read the fields of the currently loaded character card (description/personality/scenario/first_mes/mes_example/system_prompt/creator_notes/tags/alternate_greetings). Call when unsure about any field on the card."
-			: "读取当前装载的角色卡字段（description/personality/scenario/first_mes/mes_example/system_prompt/creator_notes/tags/alternate_greetings）。" +
-				"拿不准卡面某字段的内容时调用。",
-	parameters: () => ({
-		type: "object",
-		properties: {},
-		required: [],
-	}),
-	async run(_args, deps): Promise<ToolResult> {
+			? "Inspect the full architecture of the current character workspace in one compact view: real file paths (`profile/`, `greetings/`, `lore/`, `ui/`, `scripts/`, `panels/`), frontend rendering graph (preset + card display regexes, HTML templates, scripts, MVU variables), and static check summary. Pass `guide` to read the built-in authoring handbook (`index` or `references/<name>.md`). Call this first before editing workspace files with read/edit/write."
+			: "一页看清当前角色卡工作区全貌：真实文件路径（`profile/`、`greetings/`、`lore/`、`ui/`、`scripts/`、`panels/`）、前端渲染链路图（预设+卡内显示正则、HTML 模板、脚本与 MVU 变量绑定）及静态体检摘要。传 `guide` 可按需读写卡手册（`index` 或 `references/<名>.md`）。诊断或改卡前先调本工具。",
+	parameters: () => {
 		const en = getUiLocale() === "en";
-		let card: ReturnType<CardDeps["readCard"]>;
+		return {
+			type: "object",
+			properties: {
+				section: {
+					type: "string",
+					description: en
+						? "Optional section ID to filter overview focus"
+						: "可选板块 ID（聚焦查看某一板块）",
+				},
+				guide: {
+					type: "string",
+					description: en
+						? "Optional handbook path: 'index' for main guide, or 'references/<name>.md'"
+						: "可选：读写卡手册（'index' 读总册，或 'references/<名>.md' 读分册）",
+				},
+			},
+			required: [],
+		};
+	},
+	async run(args, deps): Promise<ToolResult> {
+		if (!deps.project) return unavailableResult();
 		try {
-			card = deps.readCard();
+			const res = await deps.project({ action: "overview", ...args });
+			const label = strArg(args, "guide")
+				? t("读卡手册 · {file}", { file: strArg(args, "guide") })
+				: strArg(args, "section")
+					? t("卡全貌 · {section}", { section: strArg(args, "section") })
+					: t("卡全貌");
+			return { text: JSON.stringify(res, null, 2), details: res, activity: label };
 		} catch (err) {
-			return { text: en ? `Failed to read character card: ${errText(err)}` : `读取角色卡失败：${errText(err)}` };
+			return { text: errText(err), isError: true };
 		}
-		if (!card) return { text: en ? "No character card is currently loaded." : "当前未装载角色卡。" };
-
-		const text = en
-			? [
-					`Character Card "${card.name}":`,
-					card.description ? `**Description**: ${card.description.slice(0, 2000)}` : "",
-					card.personality ? `**Personality**: ${card.personality.slice(0, 1200)}` : "",
-					card.scenario ? `**Scenario**: ${card.scenario.slice(0, 1200)}` : "",
-					card.firstMes ? `**First Message**: ${card.firstMes.slice(0, 2000)}` : "",
-					card.mesExample ? `**Dialogue Examples**: ${card.mesExample.slice(0, 2000)}` : "",
-					card.systemPrompt ? `**System Prompt**: ${card.systemPrompt.slice(0, 800)}` : "",
-					card.creatorNotes ? `**Creator Notes**: ${card.creatorNotes.slice(0, 1200)}` : "",
-					card.tags?.length ? `**Tags**: ${card.tags.join(", ")}` : "",
-					card.alternateGreetings?.length
-						? `**Alternate Greetings (${card.alternateGreetings.length})**:\n${card.alternateGreetings.map((g, i) => `${i + 1}. ${g.slice(0, 200)}`).join("\n")}`
-						: "",
-				]
-					.filter(Boolean)
-					.join("\n\n")
-			: [
-					`角色卡「${card.name}」：`,
-					card.description ? `**描述**：${card.description.slice(0, 2000)}` : "",
-					card.personality ? `**性格**：${card.personality.slice(0, 1200)}` : "",
-					card.scenario ? `**场景**：${card.scenario.slice(0, 1200)}` : "",
-					card.firstMes ? `**开场白**：${card.firstMes.slice(0, 2000)}` : "",
-					card.mesExample ? `**对话范例**：${card.mesExample.slice(0, 2000)}` : "",
-					card.systemPrompt ? `**系统提示**：${card.systemPrompt.slice(0, 800)}` : "",
-					card.creatorNotes ? `**作者注**：${card.creatorNotes.slice(0, 1200)}` : "",
-					card.tags?.length ? `**标签**：${card.tags.join("、")}` : "",
-					card.alternateGreetings?.length
-						? `**备选开场白（${card.alternateGreetings.length} 条）**：\n${card.alternateGreetings.map((g, i) => `${i + 1}. ${g.slice(0, 200)}`).join("\n")}`
-						: "",
-				]
-					.filter(Boolean)
-					.join("\n\n");
-		return { text, activity: t("读卡") };
 	},
 };
 
+/** 2. card_check：对 V3 明文工作区（card.json / lore/*.md / ui/*.html & rules.json / scripts/*.js）做零副作用静态语法与结构体检 */
+const cardCheck: ToolSpec<CardDeps> = {
+	name: "card_check",
+	domain: "card",
+	mode: "read",
+	surfaces: ["authoring"],
+	label: "卡静态体检",
+	description: () =>
+		getUiLocale() === "en"
+			? "Run static syntax and structure checks across the current workspace card files (card.json, lore/**/*.md YAML frontmatter, ui/rules.json regex compilation, ui/*.html tags & inline <script>, scripts/*.js syntax)."
+			: "对当前角色卡工作区全部明文文件做零副作用静态体检（card.json 结构、lore/**/*.md Frontmatter、ui/rules.json 正则编译、ui/*.html 标签与内联 <script>、scripts/*.js 语法）。",
+	parameters: () => ({ type: "object", properties: {}, required: [] }),
+	async run(_args, deps): Promise<ToolResult> {
+		if (!deps.project) return unavailableResult();
+		try {
+			const res = (await deps.project({ action: "check" })) as { ok?: boolean; errors?: unknown[] };
+			const errCnt = Array.isArray(res?.errors) ? res.errors.length : 0;
+			return {
+				text: JSON.stringify(res, null, 2),
+				details: res,
+				activity: res?.ok === true ? t("卡体检 · 通过") : t("卡体检 · {n} 项问题", { n: errCnt }),
+			};
+		} catch (err) {
+			return { text: errText(err), isError: true };
+		}
+	},
+};
+
+/** 3. card_preview：真环境对齐渲染 + 正则管线追踪 + 几何硬体检 + 交互探针 + 真视觉 PNG 截图 */
+const cardPreview: ToolSpec<CardDeps> = {
+	name: "card_preview",
+	domain: "card",
+	mode: "read",
+	surfaces: ["authoring"],
+	label: "预览与视觉验收",
+	description: () =>
+		getUiLocale() === "en"
+			? "Render the current workspace card (including active preset display regexes) inside the user's browser with real theme, chat bubble width, and live/initial variables. Returns regex pipeline match trace, JS/CSS errors, layout geometry audit, optional interaction results, and an actual rendered screenshot image for visual inspection. If running in headless CLI mode with no browser open, ok=false is expected and only static regex/pipeline diagnostics are returned—do not loop retrying for a browser screenshot."
+			: "在用户浏览器里用真实环境（含当前预设正则、当前昼夜主题、正式气泡宽度与实时/初始变量）渲染当前工作区角色卡，返回正则命中管线追踪、JS/资源错误、布局几何体检、可选交互点击结果，以及真实渲染画面截图供你直接看图验收。注意：若当前运行在无浏览器终端（CLI）模式，返回 `ok: false` 属无头静态校验正常回退，直接依据返回的静态诊断判断即可，切勿循环重试等待浏览器截图。",
+	parameters: () => {
+		const en = getUiLocale() === "en";
+		return {
+			type: "object",
+			properties: {
+				source: {
+					type: "string",
+					enum: ["auto", "latest", "greeting", "custom"],
+					description: en
+						? "Message source (default 'auto': prefers latest real session message + live worldState if available, else greeting 0)"
+						: "渲染消息来源（默认 'auto'：优先取当前会话最新真实消息+实时世界状态，无正文则用第 0 条开场白）",
+				},
+				message: { type: "string", description: en ? "Custom message text to render (implies source='custom')" : "自定义要渲染的消息正文" },
+				greeting: { type: "number", description: en ? "Greeting index to render (0 = first_mes)" : "要渲染的开场白序号（0 = 默认开场）" },
+				variables: { type: "object", description: en ? "Optional test stat_data variables override" : "可选：覆盖测试变量" },
+				theme: {
+					type: "string",
+					enum: ["current", "light", "dark"],
+					description: en ? "Theme to render under (default 'current')" : "渲染明暗主题（默认 'current' 跟随用户当前主题，可显式测 'dark'/'light'）",
+				},
+				viewportWidth: { type: "number", description: en ? "Optional viewport width in px (320-1440; defaults to live chat bubble width, e.g. 390 for mobile)" : "可选渲染宽度 px（320-1440；默认跟随正式气泡宽度，传 390 可测手机端）" },
+				wait: { type: "number", description: en ? "Observation delay after ready in ms (500-15000, default 2500)" : "页面就绪后观察毫秒数（500-15000，默认 2500）" },
+				interactions: {
+					type: "array",
+					description: en ? "Optional DOM interactions to test inside preview frames before final audit/screenshot" : "可选：体检拍图前在帧内按序执行的交互动作（测 Tab 切换/展开/按钮）",
+					items: {
+						type: "object",
+						properties: {
+							click: { type: "string", description: en ? "CSS selector to click" : "要点击的 CSS 选择器" },
+							fill: {
+								type: "object",
+								properties: {
+									selector: { type: "string" },
+									value: { type: "string" },
+								},
+								required: ["selector", "value"],
+							},
+							waitMs: { type: "number", description: en ? "Wait after action in ms (default 350, max 3000)" : "动作后等待 ms（默认 350，上限 3000）" },
+						},
+					},
+				},
+				capture: { type: "boolean", description: en ? "Capture and attach rendered screenshot image (default true)" : "是否拍图附在回执里供视觉验收（默认 true）" },
+			},
+			required: [],
+		};
+	},
+	async run(args, deps): Promise<ToolResult> {
+		if (!deps.project) return unavailableResult();
+		try {
+			const raw = (await deps.project({ action: "preview", ...args })) as Record<string, unknown> & {
+				screenshotImage?: { data: string; mimeType: string };
+				ok?: boolean;
+				errors?: string[];
+				blockingIssues?: string[];
+			};
+			const { screenshotImage, ...publicResult } = raw && typeof raw === "object" ? raw : { raw };
+			const images =
+				screenshotImage && typeof screenshotImage.data === "string" && screenshotImage.data.length > 0
+					? [{ data: screenshotImage.data, mimeType: screenshotImage.mimeType || "image/png" }]
+					: undefined;
+			const errCnt = (Array.isArray(raw?.errors) ? raw.errors.length : 0) + (Array.isArray(raw?.blockingIssues) ? raw.blockingIssues.length : 0);
+			const activity =
+				raw?.ok === true
+					? images
+						? t("卡预览 · 通过（已附图）")
+						: t("卡预览 · 通过")
+					: errCnt > 0
+						? t("卡预览 · 发现 {n} 项问题", { n: errCnt })
+						: t("卡预览");
+			return {
+				text: JSON.stringify(publicResult, null, 2),
+				details: publicResult,
+				...(images ? { images } : {}),
+				activity,
+			};
+		} catch (err) {
+			return { text: errText(err), isError: true };
+		}
+	},
+};
+
+/** 4. card_create：创建新角色工作区（同名拒写） */
 const cardCreate: ToolSpec<CardDeps> = {
 	name: "card_create",
 	domain: "card",
@@ -110,16 +221,14 @@ const cardCreate: ToolSpec<CardDeps> = {
 	label: "创建角色卡",
 	description: () =>
 		getUiLocale() === "en"
-			? "Create a new character card (CharaCard V3 JSON). Refuses to overwrite an existing card with the same name. Fill all fields in the story's language. Does **not** automatically switch to the new card — the user opens it from the card library."
-			: "创建一张新角色卡（CharaCard V3 JSON）。同名卡已存在时拒写。用于用户要求做新卡时。" +
-				"参数全部用剧情原语言填写。" +
-				"写完后**不会自动切换到新卡**——请用户自行在卡库中打开。",
+			? "Create a new character workspace. Refuses to overwrite an existing one with the same name. Fill all fields in the story's language. Does **not** automatically switch to the new workspace."
+			: "创建一个新角色卡工作区。同名已存在时拒写。用于用户要求做新卡时。参数全部用剧情原语言填写。创建后**不会自动切换**。",
 	parameters: () => {
 		const en = getUiLocale() === "en";
 		return {
 			type: "object",
 			properties: {
-				name: { type: "string", description: en ? "Card name (also the filename; any language)" : "卡名（也是文件名；不限语言）" },
+				name: { type: "string", description: en ? "Card name (any language)" : "卡名（不限语言）" },
 				description: { type: "string", description: en ? "Appearance / background description" : "外貌/背景描述" },
 				personality: { type: "string", description: en ? "Personality traits" : "性格特征" },
 				scenario: { type: "string", description: en ? "Current scenario / setting" : "当前场景/处境" },
@@ -172,14 +281,15 @@ const cardCreate: ToolSpec<CardDeps> = {
 
 		return {
 			text: en
-				? `Created character card "${r.name}" (${r.path}). Did not switch to it automatically — open it from the card library.`
-				: `已创建角色卡「${r.name}」（${r.path}）。不会自动切换到此卡——请在卡库中手动打开。`,
+				? `Created character workspace "${r.name}" (${r.path}). Did not switch to it automatically.`
+				: `已创建角色卡工作区「${r.name}」（${r.path}）。不会自动切换。`,
 			activity: t("创建角色卡「{name}」", { name: r.name }),
 			details: { name: r.name, path: r.path },
 		};
 	},
 };
 
+/** 5. card_list：列出卡库 */
 const cardList: ToolSpec<CardDeps> = {
 	name: "card_list",
 	domain: "card",
@@ -234,7 +344,9 @@ const cardList: ToolSpec<CardDeps> = {
 			const marks = [
 				c.path === lib.current ? (en ? "**current**" : "**当前**") : "",
 				c.fav ? (en ? "favorite" : "收藏") : "",
-			].filter(Boolean).join("·");
+			]
+				.filter(Boolean)
+				.join("·");
 			const tags = c.tags?.length ? `｜${c.tags.slice(0, 6).join(en ? ", " : "、")}` : "";
 			return `- ${c.name}${marks ? `｜${marks}` : ""}${tags}｜${c.path}`;
 		});
@@ -247,59 +359,11 @@ const cardList: ToolSpec<CardDeps> = {
 	},
 };
 
-export const cardProject: ToolSpec<CardDeps> = {
-	name: "card_project",
-	domain: "card",
-	mode: "write",
-	surfaces: ["authoring"],
-	label: "卡创作工程",
-	description: () =>
-		getUiLocale() === "en"
-			? "The sole editing channel for the current character card: authoring project. `guide` reads the authoring handbook (`file` reads references/: worldbook / greetings / mvu / ui-regex / scripts / preview / liyuan-runtime / export); `outline` lists sections (default overview, pass `section` for one or `full` for all, each item has key/path/facts); `inspect` lists resources; `prepare` unpacks to the draft dir; `read` reads resource text by ID (`raw` baseline / `draft` working copy); `write` saves text content; `add` creates an item (`kind`: lore / greeting / regex / script, `fields` metadata, lore/script may include content); `remove` / `restore` marks/unmarks deletion by key; `meta` updates metadata by key (entries: comment/keys/secondary_keys/constant/enabled/selective/insertion_order/position/depth/role/probability; regex: scriptName/placement/disabled/markdownOnly/promptOnly/minDepth/maxDepth; scripts: name/enabled; settings-meta: tags; book: name/description/scan_depth/token_budget/recursive_scanning); `assign` assigns a section; `check` validates and builds; `preview` renders in the user's browser and returns errors + DOM summary; `apply` applies by buildHash and reloads; `undo` reverts the last apply; `discard` drops all unapplied changes; `rebase` syncs after external edits and lists conflicts. All edits to card fields, greetings, embedded lorebook, regexes, and scripts must go through this tool — never modify card files directly with native file tools."
-			: "当前卡的唯一修改通道：创作工程。guide 读写卡手册（卡的构成、各操作的用法；file 读 references/ 分册：worldbook / greetings / mvu / ui-regex / scripts / preview / liyuan-runtime / export，动到哪个板块读哪份）；outline 按板块列目录（默认概览，传 section 读一个板块，full 读全部；每项有 key、path、facts）；inspect 列资源清单；" +
-				"prepare 展开到创作目录；read 按资源 ID 读原文（raw 读基线原包，draft 读含未应用改动的草稿）；write 保存正文稿；" +
-				"add 新增一项（kind：lore / greeting / regex / script，fields 给元数据，lore 与 script 可带 content）；remove / restore 按目录项 key 标记删除或撤销；" +
-				"meta 按 key 改元数据（条目：comment / keys / secondary_keys / constant / enabled / selective / insertion_order / position / depth / role / probability；" +
-				"正则：scriptName / placement / disabled / markdownOnly / promptOnly / minDepth / maxDepth；脚本：name / enabled；settings-meta：tags；book：name / description / scan_depth / token_budget / recursive_scanning）；" +
-				"assign 把目录项归入板块；check 校验并组装；preview 在用户页面里渲染当前稿并回报错误与 DOM 摘要；apply 按 buildHash 应用且重载；undo 撤回最后一次应用；" +
-				"discard 放弃全部未应用改动；rebase 在原卡被其他入口改动后重新同步并列出冲突。所有卡字段、开场白、卡内世界书、正则与脚本均通过本工具修改，禁止用原生文件工具直接修改卡目录文件。",
-	parameters: () => {
-		const en = getUiLocale() === "en";
-		return {
-			type: "object",
-			properties: {
-				action: { type: "string", enum: ["guide", "outline", "inspect", "prepare", "read", "write", "add", "remove", "restore", "meta", "assign", "check", "preview", "apply", "undo", "discard", "rebase"] },
-				file: { type: "string", description: en ? "Optional for guide: relative path inside handbook pack (e.g. references/mvu.md); omit for main guide" : "guide 可选：手册包内相对路径（如 references/mvu.md），省略读总册" },
-				resource: { type: "string", description: en ? "Resource ID from inspect; read supports raw / draft" : "清单中的资源 ID；read 可用 raw / draft" },
-				section: { type: "string", description: en ? "Section ID: settings / greetings / lore-knowledge / lore-constant / rules / mvu / ui / prompt-regex / scripts / ejs / deps / other" : "板块 ID：settings / greetings / lore-knowledge / lore-constant / rules / mvu / ui / prompt-regex / scripts / ejs / deps / other" },
-				full: { type: "boolean", description: en ? "For outline: return every item across all sections" : "outline 时返回全部板块的全部项" },
-				key: { type: "string", description: en ? "Required for remove / restore / meta / assign: outline item key" : "remove / restore / meta / assign 必填：目录项的 key" },
-				kind: { type: "string", enum: ["lore", "greeting", "regex", "script"], description: en ? "Required for add" : "add 必填" },
-				fields: { type: "object", description: en ? "Fields for add / meta" : "add / meta 的字段" },
-				text: { type: "string", description: en ? "Full replacement content for write, saved verbatim" : "write 的完整新内容，原样保存" },
-				version: { type: "string", description: en ? "Required for write: hash returned by the latest read" : "write 必填：最近读取资源返回的 hash" },
-				buildHash: { type: "string", description: en ? "Required for apply: hash returned by the latest check" : "apply 必填：最近 check 返回的 hash" },
-				offset: { type: "number", description: en ? "Optional start line for read (1-based)" : "read 可选起始行，1 起" },
-				limit: { type: "number", description: en ? "Optional line count for read (continue via nextOffset)" : "read 可选行数，返回 nextOffset 时可续读" },
-				message: { type: "string", description: en ? "Optional for preview: message text to render (defaults to first greeting)" : "preview 可选：要渲染的消息正文，默认第一条开场" },
-				greeting: { type: "number", description: en ? "Optional for preview: greeting index to render (0 = default)" : "preview 可选：渲染第几条开场（0 = 默认开场）" },
-				variables: { type: "object", description: en ? "Optional for preview: test variables (defaults to card initial values)" : "preview 可选：测试变量，默认卡内初值" },
-				wait: { type: "number", description: en ? "Optional for preview: ms to observe after page ready (default 3000)" : "preview 可选：页面就绪后再观察多少毫秒，默认 3000" },
-			},
-			required: ["action"],
-		};
-	},
-	async run(args, deps) {
-		if (!deps.project) return { text: getUiLocale() === "en" ? "Card authoring project is not supported in this environment." : "本环境不支持卡创作工程", isError: true };
-		try {
-			const result = await deps.project(args);
-			const act = typeof args.action === "string" && args.action.trim() ? t("卡创作工程 · {action}", { action: args.action.trim() }) : t("卡创作工程");
-			return { text: JSON.stringify(result, null, 2), details: result, activity: act };
-		} catch (error) {
-			return { text: errText(error), isError: true };
-		}
-	},
-};
-
-/** 角色库族全部工具。 */
-export const cardTools: ToolSpec<CardDeps>[] = [cardRead, cardCreate, cardList, cardProject];
+/** V3 角色卡工具全集（仅留原生文件工具不可替代的诊断/预览/创建/列举） */
+export const cardTools: ToolSpec<CardDeps>[] = [
+	cardOverview,
+	cardCheck,
+	cardPreview,
+	cardCreate,
+	cardList,
+];

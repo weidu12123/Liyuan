@@ -24,7 +24,7 @@ import {
 	type ModelsResponse,
 	type RpConfigView,
 } from "../api.ts";
-import { bumpWatchPanels, ConfirmButton, Field, PanelStatus, SearchInput, useAction, usePanelData } from "./kit.tsx";
+import { bumpPanelTopic, ConfirmButton, Field, PanelStatus, SearchInput, useAction, usePanelData } from "./kit.tsx";
 import { IconChevronDown, IconChevronLeft, IconChevronRight, IconClose, IconEdit, IconModel, IconSettings } from "./icons.tsx";
 import { t } from "../i18n/index.ts";
 
@@ -378,26 +378,32 @@ function ModelDetailInspect({
 	item,
 	isCurrent,
 	isSide,
-	isBtw,
+	isWriter,
+	isActor,
 	liveThinking,
 	busy,
 	onSelectWithLevel,
 	onPatchEntry,
 	onToggleSide,
-	onToggleBtw,
+	onToggleWriter,
+	onToggleActor,
 	onUseModel,
+	toast,
 }: {
 	item: AggregatedModelItem;
 	isCurrent: boolean;
 	isSide: boolean;
-	isBtw?: boolean;
+	isWriter: boolean;
+	isActor: boolean;
 	liveThinking: string;
 	busy: boolean;
 	onSelectWithLevel: (level: string) => void;
 	onPatchEntry: (patch: Partial<ModelEntry>) => void;
 	onToggleSide: (on: boolean) => void;
-	onToggleBtw?: (on: boolean) => void;
+	onToggleWriter: (on: boolean) => void;
+	onToggleActor: (on: boolean) => void;
 	onUseModel?: () => void;
+	toast?: (level: "info" | "warning" | "error", text: string) => void;
 }) {
 	const key = entryKeyOf(item.entry);
 	const levels = supportedLevelsOf(item.entry);
@@ -508,8 +514,8 @@ function ModelDetailInspect({
 											try {
 												onPatchEntry({ contextWindow: parseContextWindow(ctxDraft) });
 												setOpenRow(null);
-											} catch {
-												/* ignore */
+											} catch (err) {
+												toast?.("warning", err instanceof Error ? err.message : String(err));
 											}
 										}
 									}}
@@ -522,8 +528,8 @@ function ModelDetailInspect({
 										try {
 											onPatchEntry({ contextWindow: parseContextWindow(ctxDraft) });
 											setOpenRow(null);
-										} catch {
-											/* ignore */
+										} catch (err) {
+											toast?.("warning", err instanceof Error ? err.message : String(err));
 										}
 									}}
 								>
@@ -577,8 +583,8 @@ function ModelDetailInspect({
 											try {
 												onPatchEntry({ maxTokens: parseMaxTokens(maxDraft) });
 												setOpenRow(null);
-											} catch {
-												/* ignore */
+											} catch (err) {
+												toast?.("warning", err instanceof Error ? err.message : String(err));
 											}
 										}
 									}}
@@ -591,8 +597,8 @@ function ModelDetailInspect({
 										try {
 											onPatchEntry({ maxTokens: parseMaxTokens(maxDraft) });
 											setOpenRow(null);
-										} catch {
-											/* ignore */
+										} catch (err) {
+											toast?.("warning", err instanceof Error ? err.message : String(err));
 										}
 									}}
 								>
@@ -624,28 +630,47 @@ function ModelDetailInspect({
 					</button>
 				</div>
 
-				{/* 5. 助手模型 */}
-				{onToggleBtw && (
-					<div className="wb-inspect-item">
-						<button
-							type="button"
-							className="wb-inspect-row"
-							disabled={busy}
-							title={
-								isBtw
-									? t("取消助手模型指定，回到跟随剧情主模型")
-									: t("将扮演模式旁路助手（@助手 / /btw）指定为此模型条目")
-							}
-							onClick={() => onToggleBtw(!isBtw)}
-						>
-							<span className="wb-inspect-label">{t("设为助手模型")}</span>
-							<span className="wb-inspect-val">
-								<span>{isBtw ? t("已开启") : t("跟随主模型")}</span>
-								<IconChevronRight size={13} className="wb-inspect-arrow" />
-							</span>
-						</button>
-					</div>
-				)}
+				{/* 5. 写作执笔模型 */}
+				<div className="wb-inspect-item">
+					<button
+						type="button"
+						className="wb-inspect-row"
+						disabled={busy}
+						title={
+							isWriter
+								? t("取消执笔指定，脱壳执笔回到跟随主模型")
+								: t("把写作模式整章正文执笔交给这条条目（编剧查档反推仍走主模型）")
+						}
+						onClick={() => onToggleWriter(!isWriter)}
+					>
+						<span className="wb-inspect-label">{t("设为执笔模型")}</span>
+						<span className="wb-inspect-val">
+							<span>{isWriter ? t("已开启") : t("跟随主模型")}</span>
+							<IconChevronRight size={13} className="wb-inspect-arrow" />
+						</span>
+					</button>
+				</div>
+
+				{/* 6. 扮演演员模型 */}
+				<div className="wb-inspect-item">
+					<button
+						type="button"
+						className="wb-inspect-row"
+						disabled={busy}
+						title={
+							isActor
+								? t("取消演员指定，扮演脱壳演出回到跟随主模型")
+								: t("把扮演模式台前脱壳演出交给这条条目（台下导演查档推演仍走主模型）")
+						}
+						onClick={() => onToggleActor(!isActor)}
+					>
+						<span className="wb-inspect-label">{t("设为演员模型")}</span>
+						<span className="wb-inspect-val">
+							<span>{isActor ? t("已开启") : t("跟随主模型")}</span>
+							<IconChevronRight size={13} className="wb-inspect-arrow" />
+						</span>
+					</button>
+				</div>
 			</div>
 
 			{onUseModel && !isCurrent && (
@@ -668,9 +693,9 @@ export function ComposerModelSwitch({
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 	onOpenConnect: () => void;
 }) {
-	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models", watchAgent: true });
-	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config", watchAgent: true });
-	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config", watchAgent: true });
+	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models", topics: ["models"] });
+	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config", topics: ["models"] });
+	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config", topics: ["config", "models"] });
 	const { busy, run } = useAction(toast);
 	const [open, setOpen] = useState(false);
 	const [hoveredItem, setHoveredItem] = useState<AggregatedModelItem | null>(null);
@@ -684,26 +709,41 @@ export function ComposerModelSwitch({
 	const allModels = modelsData.data?.models ?? [];
 	const activeConfig: LiyuanAgentConfig = agentCfg.data?.config ?? { version: 1, providers: {} };
 	const sideEntry = rpConfig.data?.config?.sideModel ?? null;
-	const btwEntry = rpConfig.data?.config?.btwModel ?? null;
+	const writerEntry = rpConfig.data?.config?.writerModel ?? null;
+	const actorEntry = rpConfig.data?.config?.actorModel ?? null;
 	const storyKey = typeof activeConfig.defaultModelEntry === "string" ? activeConfig.defaultModelEntry.trim() : "";
 
 	const allItems = useMemo(() => buildAggregatedModels(activeConfig, allModels), [activeConfig, allModels]);
 
+	const hasAnyModel = allItems.length > 0;
+	const currentIsValid = Boolean(
+		current &&
+			current.id &&
+			current.id !== "unknown" &&
+			allItems.some((it) => it.provider === current.provider && String(it.entry.id) === current.id),
+	);
+
 	const currentItem = useMemo(() => {
-		if (!current) return allItems[0] ?? null;
-		const hit = allItems.find(
-			(it) =>
-				it.provider === current.provider &&
-				String(it.entry.id) === current.id &&
-				(storyKey ? entryKeyOf(it.entry) === storyKey : true),
+		if (!current || !currentIsValid) return null;
+		const byKey = storyKey
+			? allItems.find(
+					(it) =>
+						it.provider === current.provider &&
+						String(it.entry.id) === current.id &&
+						entryKeyOf(it.entry) === storyKey,
+				)
+			: undefined;
+		return (
+			byKey ??
+			allItems.find((it) => it.provider === current.provider && String(it.entry.id) === current.id) ??
+			null
 		);
-		return hit ?? allItems[0] ?? null;
-	}, [allItems, current, storyKey]);
+	}, [allItems, current, currentIsValid, storyKey]);
 
 	const currentEntry = currentItem?.entry;
 
 	const liveThinking = (() => {
-		if (!current) return "off";
+		if (!current || !currentIsValid) return "off";
 		const fromModel = typeof currentEntry?.thinkingLevel === "string" ? currentEntry.thinkingLevel.trim() : "";
 		if (fromModel) return fromModel;
 		const def = typeof activeConfig.defaultThinkingLevel === "string" ? activeConfig.defaultThinkingLevel.trim() : "";
@@ -711,7 +751,13 @@ export function ComposerModelSwitch({
 		return current.thinkingLevel || "off";
 	})();
 
-	const displayModelName = currentEntry ? entryKeyOf(currentEntry) : current?.name || current?.id || t("未选择");
+	const displayModelName = currentEntry
+		? entryKeyOf(currentEntry)
+		: currentIsValid && current
+			? current.name || current.id
+			: !hasAnyModel
+				? t("未配置")
+				: t("未选择");
 	// 仅在鼠标悬停到具体模型行时才展开左侧二级浮层，默认不展开
 	const inspectTarget = hoveredItem;
 
@@ -797,7 +843,7 @@ export function ComposerModelSwitch({
 			};
 			await apiPut("/api/agent-config", { config: cfg });
 			reloadAll();
-			bumpWatchPanels();
+			bumpPanelTopic("models");
 			if (closeAfter) setOpen(false);
 			toast("info", `${provider} / ${key} · ${targetLevel}`);
 		});
@@ -820,7 +866,7 @@ export function ComposerModelSwitch({
 				},
 			});
 			reloadAll();
-			bumpWatchPanels();
+			bumpPanelTopic("models");
 		});
 
 	const setSideForTarget = (target: AggregatedModelItem, on: boolean) =>
@@ -828,16 +874,24 @@ export function ComposerModelSwitch({
 			const key = entryKeyOf(target.entry);
 			await apiPut("/api/config", { sideModel: on ? { provider: target.provider, entry: key } : null });
 			rpConfig.reload();
-			bumpWatchPanels();
+			bumpPanelTopic("config");
 		}, on ? t("旁路：{entry}", { entry: `${target.provider}/${entryKeyOf(target.entry)}` }) : t("旁路：跟随剧情模型"));
 
-	const setBtwForTarget = (target: AggregatedModelItem, on: boolean) =>
+	const setWriterForTarget = (target: AggregatedModelItem, on: boolean) =>
 		run(async () => {
 			const key = entryKeyOf(target.entry);
-			await apiPut("/api/config", { btwModel: on ? { provider: target.provider, entry: key } : null });
+			await apiPut("/api/config", { writerModel: on ? { provider: target.provider, entry: key } : null });
 			rpConfig.reload();
-			bumpWatchPanels();
-		}, on ? t("助手模型已切换为：{entry}", { entry: `${target.provider}/${entryKeyOf(target.entry)}` }) : t("助手模型已设为：跟随主模型"));
+			bumpPanelTopic("config");
+		}, on ? t("执笔：{entry}", { entry: `${target.provider}/${entryKeyOf(target.entry)}` }) : t("执笔：跟随主模型"));
+
+	const setActorForTarget = (target: AggregatedModelItem, on: boolean) =>
+		run(async () => {
+			const key = entryKeyOf(target.entry);
+			await apiPut("/api/config", { actorModel: on ? { provider: target.provider, entry: key } : null });
+			rpConfig.reload();
+			bumpPanelTopic("config");
+		}, on ? t("演员：{entry}", { entry: `${target.provider}/${entryKeyOf(target.entry)}` }) : t("演员：跟随主模型"));
 
 	return (
 		<div className="composer-model-wrap" ref={wrapRef}>
@@ -845,14 +899,22 @@ export function ComposerModelSwitch({
 				type="button"
 				className={`composer-model-btn ${open ? "active" : ""}`}
 				onClick={() => {
-					setOpen((v) => {
-						const next = !v;
-						if (next) reloadAll();
-						return next;
-					});
+					if (!hasAnyModel && onOpenConnect) {
+						onOpenConnect();
+						return;
+					}
+					const next = !open;
+					setOpen(next);
+					if (next && !modelsData.data) reloadAll();
 				}}
 				aria-expanded={open}
-				title={current ? `${current.provider} / ${displayModelName} (${liveThinking})` : t("切换模型")}
+				title={
+					currentIsValid && current
+						? `${current.provider} / ${displayModelName} (${liveThinking})`
+						: !hasAnyModel
+							? t("尚未配置模型，点击添加渠道与密钥")
+							: t("切换模型")
+				}
 			>
 				<IconModel size={13} className="composer-model-icon" />
 				<span className="composer-model-name">{displayModelName}</span>
@@ -895,14 +957,22 @@ export function ComposerModelSwitch({
 										sideEntry?.provider === mobileDetailItem.provider &&
 										sideEntry?.entry === entryKeyOf(mobileDetailItem.entry)
 									}
-									isBtw={
-										btwEntry?.provider === mobileDetailItem.provider &&
-										btwEntry?.entry === entryKeyOf(mobileDetailItem.entry)
+									isWriter={
+										writerEntry?.provider === mobileDetailItem.provider &&
+										writerEntry?.entry === entryKeyOf(mobileDetailItem.entry)
+									}
+									isActor={
+										actorEntry?.provider === mobileDetailItem.provider &&
+										actorEntry?.entry === entryKeyOf(mobileDetailItem.entry)
 									}
 									liveThinking={
-										typeof mobileDetailItem.entry.thinkingLevel === "string" && mobileDetailItem.entry.thinkingLevel.trim()
-											? mobileDetailItem.entry.thinkingLevel.trim()
-											: supportedLevelsOf(mobileDetailItem.entry)[0] || "off"
+										current?.provider === mobileDetailItem.provider &&
+										current?.id === String(mobileDetailItem.entry.id) &&
+										(storyKey ? storyKey === entryKeyOf(mobileDetailItem.entry) : mobileDetailItem.entryIndex === 0)
+											? liveThinking
+											: typeof mobileDetailItem.entry.thinkingLevel === "string" && mobileDetailItem.entry.thinkingLevel.trim()
+												? mobileDetailItem.entry.thinkingLevel.trim()
+												: supportedLevelsOf(mobileDetailItem.entry)[0] || "off"
 									}
 									busy={busy}
 									onSelectWithLevel={(lv) =>
@@ -910,7 +980,9 @@ export function ComposerModelSwitch({
 									}
 									onPatchEntry={(patch) => void patchTargetEntry(mobileDetailItem, patch)}
 									onToggleSide={(on) => void setSideForTarget(mobileDetailItem, on)}
-									onToggleBtw={(on) => void setBtwForTarget(mobileDetailItem, on)}
+									onToggleWriter={(on) => void setWriterForTarget(mobileDetailItem, on)}
+									onToggleActor={(on) => void setActorForTarget(mobileDetailItem, on)}
+									toast={toast}
 									onUseModel={() => {
 										void selectModelEntry(mobileDetailItem.provider, mobileDetailItem.entry);
 										setOpen(false);
@@ -937,9 +1009,13 @@ export function ComposerModelSwitch({
 												sideEntry?.provider === inspectTarget.provider &&
 												sideEntry?.entry === entryKeyOf(inspectTarget.entry)
 											}
-											isBtw={
-												btwEntry?.provider === inspectTarget.provider &&
-												btwEntry?.entry === entryKeyOf(inspectTarget.entry)
+											isWriter={
+												writerEntry?.provider === inspectTarget.provider &&
+												writerEntry?.entry === entryKeyOf(inspectTarget.entry)
+											}
+											isActor={
+												actorEntry?.provider === inspectTarget.provider &&
+												actorEntry?.entry === entryKeyOf(inspectTarget.entry)
 											}
 											liveThinking={liveThinking}
 											busy={busy}
@@ -948,7 +1024,9 @@ export function ComposerModelSwitch({
 											}
 											onPatchEntry={(patch) => void patchTargetEntry(inspectTarget, patch)}
 											onToggleSide={(on) => void setSideForTarget(inspectTarget, on)}
-											onToggleBtw={(on) => void setBtwForTarget(inspectTarget, on)}
+											onToggleWriter={(on) => void setWriterForTarget(inspectTarget, on)}
+											onToggleActor={(on) => void setActorForTarget(inspectTarget, on)}
+											toast={toast}
 											onUseModel={() => void selectModelEntry(inspectTarget.provider, inspectTarget.entry)}
 										/>
 									</div>
@@ -999,7 +1077,7 @@ export function ComposerModelSwitch({
 												const isCur =
 													current?.provider === it.provider &&
 													current?.id === String(it.entry.id) &&
-													(storyKey ? storyKey === key : it.entryIndex === 0 || storyKey === "");
+													(storyKey ? storyKey === key : it.entryIndex === 0);
 												const isInspecting =
 													inspectTarget?.provider === it.provider &&
 													entryKeyOf(inspectTarget.entry) === key &&
@@ -1008,8 +1086,12 @@ export function ComposerModelSwitch({
 													<div
 														key={`${it.provider}/${it.entryIndex}/${key}`}
 														className={`wb-model-row ${isCur ? "current" : ""} ${isInspecting ? "focused" : ""}`}
+														style={busy ? { opacity: 0.6, pointerEvents: "none" } : undefined}
 														onMouseEnter={(e) => handleRowHover(it, e.currentTarget)}
-														onClick={() => void selectModelEntry(it.provider, it.entry)}
+														onClick={() => {
+															if (busy) return;
+															void selectModelEntry(it.provider, it.entry);
+														}}
 													>
 														<span className="wb-model-row-name">{key}</span>
 														<span className="wb-model-row-prov">{it.provider}</span>
@@ -1066,15 +1148,16 @@ export function ConnectEditorPane({
 	onClose: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
-	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models" });
-	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config" });
-	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config" });
+	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models", topics: ["models"] });
+	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config", topics: ["models"] });
+	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config", topics: ["config", "models"] });
 	const { busy, run } = useAction(toast);
 
 	const allModels = modelsData.data?.models ?? [];
 	const activeConfig: LiyuanAgentConfig = agentCfg.data?.config ?? { version: 1, providers: {} };
 	const sideEntry = rpConfig.data?.config?.sideModel ?? null;
-	const btwEntry = rpConfig.data?.config?.btwModel ?? null;
+	const writerEntry = rpConfig.data?.config?.writerModel ?? null;
+	const actorEntry = rpConfig.data?.config?.actorModel ?? null;
 
 	const isGen = target.kind === "gen";
 	const isFile = target.kind === "file";
@@ -1085,6 +1168,7 @@ export function ConnectEditorPane({
 	);
 	const [probe, setProbe] = useState<{ ok: boolean; detail: string } | null>(null);
 	const [discovered, setDiscovered] = useState<string[]>([]);
+	const [discoveredQuery, setDiscoveredQuery] = useState("");
 	const [showAddModel, setShowAddModel] = useState(false);
 	const [newModelId, setNewModelId] = useState("");
 	const [showJson, setShowJson] = useState(false);
@@ -1257,9 +1341,10 @@ export function ConnectEditorPane({
 					: undefined;
 			const providerObj = draftToProvider(working, typeof prevKey === "string" ? prevKey : undefined, true);
 
+			const renamedFrom = target.kind === "edit" && target.id !== name ? target.id : null;
 			const nextProviders = { ...activeConfig.providers };
-			if (target.kind === "edit" && target.id !== name) {
-				delete nextProviders[target.id];
+			if (renamedFrom) {
+				delete nextProviders[renamedFrom];
 			}
 			nextProviders[name] = providerObj;
 
@@ -1267,23 +1352,42 @@ export function ConnectEditorPane({
 			const firstThink = providerObj.models?.find(
 				(m) => typeof m.thinkingLevel === "string" && m.thinkingLevel.trim(),
 			);
-			const hasDefault = Boolean(activeConfig.defaultProvider && nextProviders[activeConfig.defaultProvider]);
+			const nextDefaultProvider =
+				renamedFrom && activeConfig.defaultProvider === renamedFrom
+					? name
+					: activeConfig.defaultProvider && nextProviders[activeConfig.defaultProvider]
+						? activeConfig.defaultProvider
+						: name;
+			const keptDefault = nextDefaultProvider === activeConfig.defaultProvider && Boolean(activeConfig.defaultProvider && nextProviders[activeConfig.defaultProvider]);
 
 			const nextConfig: LiyuanAgentConfig = {
 				...activeConfig,
 				version: 1,
-				defaultProvider: hasDefault ? activeConfig.defaultProvider : name,
-				defaultModel: hasDefault ? activeConfig.defaultModel : firstModel?.id,
-				defaultThinkingLevel: hasDefault
-					? activeConfig.defaultThinkingLevel
-					: typeof firstThink?.thinkingLevel === "string"
-						? firstThink.thinkingLevel.trim()
-						: undefined,
+				defaultProvider: nextDefaultProvider,
+				defaultModel: keptDefault || (renamedFrom && activeConfig.defaultProvider === renamedFrom) ? activeConfig.defaultModel : firstModel?.id,
+				...(keptDefault || (renamedFrom && activeConfig.defaultProvider === renamedFrom)
+					? {}
+					: { defaultModelEntry: firstModel ? entryKeyOf(firstModel) : undefined }),
+				defaultThinkingLevel:
+					keptDefault || (renamedFrom && activeConfig.defaultProvider === renamedFrom)
+						? activeConfig.defaultThinkingLevel
+						: typeof firstThink?.thinkingLevel === "string"
+							? firstThink.thinkingLevel.trim()
+							: undefined,
 				providers: nextProviders,
 			};
 
 			await apiPut("/api/agent-config", { config: nextConfig });
-			if (!hasDefault && firstModel?.id) {
+			if (renamedFrom) {
+				const rolePatch: Record<string, { provider: string; entry: string }> = {};
+				if (sideEntry?.provider === renamedFrom) rolePatch.sideModel = { provider: name, entry: sideEntry.entry };
+				if (writerEntry?.provider === renamedFrom) rolePatch.writerModel = { provider: name, entry: writerEntry.entry };
+				if (actorEntry?.provider === renamedFrom) rolePatch.actorModel = { provider: name, entry: actorEntry.entry };
+				if (Object.keys(rolePatch).length > 0) {
+					await apiPut("/api/config", rolePatch);
+				}
+			}
+			if (!keptDefault && !(renamedFrom && activeConfig.defaultProvider === renamedFrom) && firstModel?.id) {
 				try {
 					await apiPost("/api/models/select", { provider: name, id: firstModel.id });
 				} catch {
@@ -1292,7 +1396,7 @@ export function ConnectEditorPane({
 			}
 			pushUrlHist(working.baseUrl);
 			reloadAll();
-			bumpWatchPanels();
+			bumpPanelTopic("models");
 			onClose();
 		}, isGen ? t("已添加渠道并写入配置文件") : t("渠道配置已更新"));
 
@@ -1312,24 +1416,28 @@ export function ConnectEditorPane({
 			await apiPut("/api/agent-config", { text: fullFileText });
 			setFullFileDirty(false);
 			reloadAll();
-			bumpWatchPanels();
+			bumpPanelTopic("models");
 		}, t("配置文件已保存并同步到运行时"));
 
 	if (isModel) {
 		const allItems = buildAggregatedModels(activeConfig, allModels);
-		const modelItem =
-			allItems.find((it) => it.provider === target.provider && entryKeyOf(it.entry) === target.entryKey) ??
-			allItems[0];
+		const modelItem = allItems.find((it) => it.provider === target.provider && entryKeyOf(it.entry) === target.entryKey);
 		if (!modelItem) return null;
 		const key = entryKeyOf(modelItem.entry);
+		const curModel = modelsData.data?.current;
+		const storyKey = activeConfig.defaultModelEntry || "";
+		const isCurrentModel =
+			curModel?.provider === modelItem.provider &&
+			curModel?.id === String(modelItem.entry.id) &&
+			(storyKey ? storyKey === key : modelItem.entryIndex === 0);
 		const isSide = sideEntry?.provider === modelItem.provider && sideEntry?.entry === key;
-		const isBtw = btwEntry?.provider === modelItem.provider && btwEntry?.entry === key;
-		const entryThinking =
-			(typeof modelItem.entry.thinkingLevel === "string" && modelItem.entry.thinkingLevel.trim()) ||
-			supportedLevelsOf(modelItem.entry)[0] ||
-			"off";
+		const entryThinking = isCurrentModel
+			? (curModel?.thinkingLevel ?? activeConfig.defaultThinkingLevel ?? (typeof modelItem.entry.thinkingLevel === "string" ? modelItem.entry.thinkingLevel : "off"))
+			: (typeof modelItem.entry.thinkingLevel === "string" && modelItem.entry.thinkingLevel.trim()) ||
+				supportedLevelsOf(modelItem.entry)[0] ||
+				"off";
 
-		const patchEntry = (patch: Partial<ModelEntry>) =>
+		const patchEntry = (patch: Partial<ModelEntry>, syncLiveThinking?: string) =>
 			run(async () => {
 				const pk = modelItem.provider;
 				const nextProviders = { ...activeConfig.providers };
@@ -1342,26 +1450,73 @@ export function ConnectEditorPane({
 				await apiPut("/api/agent-config", {
 					config: {
 						...activeConfig,
+						...(isCurrentModel && syncLiveThinking ? { defaultThinkingLevel: syncLiveThinking } : {}),
 						providers: nextProviders,
 					},
 				});
+				if (isCurrentModel && syncLiveThinking) {
+					try {
+						await apiPost("/api/models/thinking", { level: syncLiveThinking });
+					} catch {
+						/* ignore */
+					}
+				}
 				reloadAll();
-				bumpWatchPanels();
-			});
+				bumpPanelTopic("models");
+			}, t("模型参数已更新"));
+
+		const useAsMainModel = () =>
+			run(async () => {
+				const pk = modelItem.provider;
+				const levels = supportedLevelsOf(modelItem.entry);
+				const targetLevel =
+					(typeof modelItem.entry.thinkingLevel === "string" && modelItem.entry.thinkingLevel.trim()) ||
+					levels.find((lv) => lv !== "off") ||
+					levels[0] ||
+					"off";
+				await apiPost("/api/models/select", { provider: pk, id: modelItem.entry.id });
+				if (targetLevel) {
+					try {
+						await apiPost("/api/models/thinking", { level: targetLevel });
+					} catch {
+						/* ignore */
+					}
+				}
+				await apiPut("/api/agent-config", {
+					config: {
+						...activeConfig,
+						defaultProvider: pk,
+						defaultModel: String(modelItem.entry.id),
+						defaultModelEntry: key,
+						defaultThinkingLevel: targetLevel,
+					},
+				});
+				reloadAll();
+				bumpPanelTopic("models");
+			}, t("已切换主模型：{name}", { name: key }));
 
 		const toggleSide = (on: boolean) =>
 			run(async () => {
 				await apiPut("/api/config", { sideModel: on ? { provider: modelItem.provider, entry: key } : null });
 				rpConfig.reload();
-				bumpWatchPanels();
+				bumpPanelTopic("config");
 			}, on ? t("旁路：{entry}", { entry: `${modelItem.provider}/${key}` }) : t("旁路：跟随剧情模型"));
 
-		const toggleBtw = (on: boolean) =>
+		const isWriter = writerEntry?.provider === modelItem.provider && writerEntry?.entry === key;
+		const toggleWriter = (on: boolean) =>
 			run(async () => {
-				await apiPut("/api/config", { btwModel: on ? { provider: modelItem.provider, entry: key } : null });
+				await apiPut("/api/config", { writerModel: on ? { provider: modelItem.provider, entry: key } : null });
 				rpConfig.reload();
-				bumpWatchPanels();
-			}, on ? t("助手模型已切换为：{entry}", { entry: `${modelItem.provider}/${key}` }) : t("助手模型已设为：跟随主模型"));
+				bumpPanelTopic("config");
+			}, on ? t("执笔：{entry}", { entry: `${modelItem.provider}/${key}` }) : t("执笔：跟随主模型"));
+
+		const isActor = actorEntry?.provider === modelItem.provider && actorEntry?.entry === key;
+		const toggleActor = (on: boolean) =>
+			run(async () => {
+				await apiPut("/api/config", { actorModel: on ? { provider: modelItem.provider, entry: key } : null });
+				rpConfig.reload();
+				bumpPanelTopic("config");
+			}, on ? t("演员：{entry}", { entry: `${modelItem.provider}/${key}` }) : t("演员：跟随主模型"));
 
 		return (
 			<aside className="rc-lore-picker conn-editor-sub" aria-label={key}>
@@ -1382,15 +1537,19 @@ export function ConnectEditorPane({
 				<div className="panel-body conn-editor-sub-body">
 					<ModelDetailInspect
 						item={modelItem}
-						isCurrent={false}
+						isCurrent={isCurrentModel}
 						isSide={isSide}
-						isBtw={isBtw}
+						isWriter={isWriter}
+						isActor={isActor}
 						liveThinking={entryThinking}
 						busy={busy}
-						onSelectWithLevel={(lv) => void patchEntry({ thinkingLevel: lv })}
+						onSelectWithLevel={(lv) => void patchEntry({ thinkingLevel: lv }, lv)}
 						onPatchEntry={(patch) => void patchEntry(patch)}
 						onToggleSide={(on) => void toggleSide(on)}
-						onToggleBtw={(on) => void toggleBtw(on)}
+						onToggleWriter={(on) => void toggleWriter(on)}
+						onToggleActor={(on) => void toggleActor(on)}
+						onUseModel={() => void useAsMainModel()}
+						toast={toast}
 					/>
 				</div>
 			</aside>
@@ -1546,19 +1705,26 @@ export function ConnectEditorPane({
 								<span className="field-label">{t("可用模型（{n}）", { n: discovered.length })}</span>
 								<span className="field-hint">{t("点 ＋ 加入下方已选清单")}</span>
 							</div>
+							{discovered.length > 8 && (
+								<div style={{ marginBottom: 6 }}>
+									<SearchInput value={discoveredQuery} onChange={setDiscoveredQuery} placeholder={t("筛选可用模型…")} />
+								</div>
+							)}
 							<ul className="conn-model-list">
-								{discovered.map((id) => {
-									const inList = draft.models.some((m) => m.id === id);
-									return (
-										<li key={id} className={`conn-model-row ${inList ? "in-list" : ""}`}>
-											<span className="conn-model-id">{id}</span>
-											{inList && <span className="conn-model-added">{t("已加入")}</span>}
-											<button type="button" className="conn-model-plus" onClick={() => addModelById(id)}>
-												＋
-											</button>
-										</li>
-									);
-								})}
+								{discovered
+									.filter((id) => !discoveredQuery.trim() || id.toLowerCase().includes(discoveredQuery.trim().toLowerCase()))
+									.map((id) => {
+										const inList = draft.models.some((m) => m.id === id);
+										return (
+											<li key={id} className={`conn-model-row ${inList ? "in-list" : ""}`}>
+												<span className="conn-model-id">{id}</span>
+												{inList && <span className="conn-model-added">{t("已加入")}</span>}
+												<button type="button" className="conn-model-plus" onClick={() => addModelById(id)}>
+													＋
+												</button>
+											</li>
+										);
+									})}
 							</ul>
 						</div>
 					)}
@@ -1821,9 +1987,9 @@ export function ConnectPanel({
 	editorTarget?: ConnectEditTarget | null;
 	onChangeEditorTarget?: (next: ConnectEditTarget | null) => void;
 }) {
-	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models" });
-	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config" });
-	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config" });
+	const modelsData = usePanelData(() => apiGet<ModelsResponse>("/api/models"), { cacheKey: "/api/models", topics: ["models"] });
+	const agentCfg = usePanelData(() => apiGet<AgentConfigResponse>("/api/agent-config"), { cacheKey: "/api/agent-config", topics: ["models"] });
+	const rpConfig = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config", topics: ["config", "models"] });
 	const { busy, run } = useAction(toast);
 	const [query, setQuery] = useState("");
 	const [localTarget, setLocalTarget] = useState<ConnectEditTarget | null>(null);
@@ -1837,7 +2003,8 @@ export function ConnectPanel({
 	const allModels = modelsData.data?.models ?? [];
 	const activeConfig: LiyuanAgentConfig = agentCfg.data?.config ?? { version: 1, providers: {} };
 	const sideEntry = rpConfig.data?.config?.sideModel ?? null;
-	const btwEntry = rpConfig.data?.config?.btwModel ?? null;
+	const writerEntry = rpConfig.data?.config?.writerModel ?? null;
+	const actorEntry = rpConfig.data?.config?.actorModel ?? null;
 
 	const reloadAll = () => {
 		modelsData.reload();
@@ -1848,9 +2015,14 @@ export function ConnectPanel({
 	const deleteChannel = (name: string) =>
 		run(async () => {
 			await apiDelete(`/api/channels?name=${encodeURIComponent(name)}`);
-			if (activeTarget?.kind === "edit" && activeTarget.id === name) setTarget(null);
+			if (
+				(activeTarget?.kind === "edit" && activeTarget.id === name) ||
+				(activeTarget?.kind === "model" && activeTarget.provider === name)
+			) {
+				setTarget(null);
+			}
 			reloadAll();
-			bumpWatchPanels();
+			bumpPanelTopic("models");
 		}, t("已删除「{id}」", { id: name }));
 
 	const activeProviders = Object.keys(activeConfig.providers ?? {});
@@ -1890,6 +2062,11 @@ export function ConnectPanel({
 					</div>
 				</div>
 				<PanelStatus loading={agentCfg.loading} error={agentCfg.error} hasData={!!agentCfg.data} />
+				{(agentCfg.data as { modelError?: string } | null)?.modelError && (
+					<div className="panel-error" style={{ marginBottom: 8 }}>
+						{t("运行时模型校验异常：{err}", { err: (agentCfg.data as { modelError?: string }).modelError ?? "" })}
+					</div>
+				)}
 				{activeProviders.length === 0 && (
 					<div className="sp-empty">{t("暂无渠道 — 点击右上角「＋ 添加渠道」创建")}</div>
 				)}
@@ -1945,15 +2122,24 @@ export function ConnectPanel({
 				<SearchInput value={query} onChange={setQuery} placeholder={t("搜索渠道或模型…")} />
 				<PanelStatus loading={modelsData.loading} error={modelsData.error} hasData={!!modelsData.data} />
 				{filteredItems.length === 0 ? (
-					<div className="sp-empty">{t("尚未配置渠道 — 在上方添加渠道")}</div>
+					<div className="sp-empty">
+						{allItems.length === 0 ? t("尚未配置渠道 — 在上方添加渠道") : t("无匹配模型")}
+					</div>
 				) : (
 					<div className="wb-panel-model-list">
 						{filteredItems.map((it) => {
 							const pk = it.provider;
 							const entry = it.entry;
 							const key = entryKeyOf(entry);
+							const curModel = modelsData.data?.current;
+							const storyKey = activeConfig.defaultModelEntry || "";
+							const isCurrent =
+								curModel?.provider === pk &&
+								curModel?.id === String(entry.id) &&
+								(storyKey ? storyKey === key : it.entryIndex === 0);
 							const isSide = sideEntry?.provider === pk && sideEntry?.entry === key;
-							const isBtw = btwEntry?.provider === pk && btwEntry?.entry === key;
+							const isWriter = writerEntry?.provider === pk && writerEntry?.entry === key;
+							const isActor = actorEntry?.provider === pk && actorEntry?.entry === key;
 							const inspecting =
 								activeTarget?.kind === "model" &&
 								activeTarget.provider === pk &&
@@ -1971,8 +2157,10 @@ export function ConnectPanel({
 									}
 								>
 									<span className="wb-model-row-name">{key}</span>
+									{isCurrent && <span className="wb-model-side-tag" style={{ background: "var(--accent)", color: "#fff" }}>{t("主模型")}</span>}
 									{isSide && <span className="wb-model-side-tag">{t("旁路")}</span>}
-									{isBtw && <span className="wb-model-side-tag">{t("助手")}</span>}
+									{isWriter && <span className="wb-model-side-tag">{t("执笔")}</span>}
+									{isActor && <span className="wb-model-side-tag">{t("演员")}</span>}
 									<span className="wb-model-row-prov">{pk}</span>
 									<IconChevronRight size={14} className="wb-panel-model-caret" />
 								</button>

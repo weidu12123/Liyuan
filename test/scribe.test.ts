@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { buildLoreAliasPrompt, buildScribeTurnPrompt, parseLoreAliases, parseScribeResult } from "../src/scribe.ts";
-import { withAliases } from "../src/lorebook.ts";
+import { buildScribeTurnPrompt, parseScribeResult } from "../src/scribe.ts";
 import { defaultState } from "../src/state.ts";
-import type { LorebookEntry } from "../src/types.ts";
 
 test("场记提示词：只记账，不含连续性审查", () => {
 	const { systemPrompt, userText } = buildScribeTurnPrompt({
@@ -47,41 +45,6 @@ test("场记输出解析：unasked_turn 即使返回也丢弃", () => {
 	const hit = parseScribeResult('{"patch":{},"warnings":[],"unasked_turn":"未经询问即让盟友背叛"}');
 	assert.ok(hit);
 	assert.equal(hit.unaskedTurn, null);
-});
-
-test("别名提示词与解析", () => {
-	const { systemPrompt, userText } = buildLoreAliasPrompt(
-		[{ uid: 1, keys: ["gloomhound", "beast"], comment: "gloomhound", excerpt: "beasts of darkness..." }],
-		"中文",
-	);
-	assert.ok(!systemPrompt.includes("生成中文检索别名"), "不再强制指定中文别名");
-	assert.ok(systemPrompt.includes("与条目原文及叙事相匹配的语言"), "跟随原文与叙事语言");
-	assert.ok(userText.includes("uid=1"));
-
-	const map = parseLoreAliases('```json\n{"1": ["幽影犬", "暗影兽", ""], "x": ["无效键"], "2": "非数组"}\n```');
-	assert.ok(map);
-	assert.deepEqual(map.get(1), ["幽影犬", "暗影兽"]);
-	assert.equal(map.size, 1);
-});
-
-const entry = (uid: number, keys: string[]): LorebookEntry => ({
-	uid,
-	keys,
-	secondaryKeys: [],
-	comment: "",
-	content: `内容${uid}`,
-	constant: false,
-	enabled: true,
-	selective: false,
-	order: 100,
-});
-
-test("withAliases：合入去重、不改原条目", () => {
-	const src = [entry(1, ["gloomhound"]), entry(2, ["glade"])];
-	const out = withAliases(src, new Map([[1, ["幽影犬", "Gloomhound"]]]));
-	assert.deepEqual(out[0].keys, ["gloomhound", "幽影犬"], "大小写重复的别名应去重");
-	assert.deepEqual(out[1].keys, ["glade"]);
-	assert.deepEqual(src[0].keys, ["gloomhound"], "原条目不可变");
 });
 
 // ---------- 面板数据推进（v1.5.3：外观 agent 写一次，数据每拍由场记推进） ----------

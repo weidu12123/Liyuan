@@ -9,6 +9,8 @@
  * 纯 TypeScript 零 node:fs / 零外部依赖，服务端送模管线（src/stage/）与浏览器（web/src/）共用。
  */
 
+import vm from "node:vm";
+
 import { applyMacros } from "./card.ts";
 import { findInitVar } from "./mvu.ts";
 import { parsePromptEntries } from "./prompt-entries.ts";
@@ -210,6 +212,8 @@ export function lodashHas(obj: unknown, path: string | number | Array<string | n
 	return true;
 }
 
+const UNSAFE_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function lodashSet<T extends Record<string, unknown>>(
 	obj: T,
 	path: string | number | Array<string | number> | null | undefined,
@@ -219,17 +223,19 @@ export function lodashSet<T extends Record<string, unknown>>(
 	if (path == null || path === "") {
 		if (value && typeof value === "object" && !Array.isArray(value)) {
 			for (const k of Object.keys(obj)) delete obj[k];
-			Object.assign(obj, value);
+			for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+				if (!UNSAFE_OBJ_KEYS.has(k)) (obj as Record<string, unknown>)[k] = v;
+			}
 		}
 		return obj;
 	}
 	const parts = parsePath(path);
-	if (parts.length === 0) return obj;
+	if (parts.length === 0 || parts.some((p) => UNSAFE_OBJ_KEYS.has(p))) return obj;
 	let cur: Record<string, unknown> = obj;
 	for (let i = 0; i < parts.length - 1; i++) {
 		const key = parts[i]!;
 		const nextKey = parts[i + 1]!;
-		const existing = cur[key];
+		const existing = Object.prototype.hasOwnProperty.call(cur, key) ? cur[key] : undefined;
 		if (existing == null || typeof existing !== "object") {
 			cur[key] = /^\d+$/.test(nextKey) ? [] : {};
 		}
@@ -701,13 +707,73 @@ export function compileEjsSource(templateText: string, opts: EjsCompileOptions =
 	return body;
 }
 
-const AsyncFunctionCtor = Object.getPrototypeOf(async function () {}).constructor as new (
-	...args: string[]
-) => (
-	this: unknown,
-	locals: Record<string, unknown>,
-	escapeFn: (markup: string) => string,
-) => Promise<string>;
+const EJS_SANDBOX_BLOCKED_PROPS = new Set(["constructor", "__proto__", "prototype"]);
+const EJS_DYNAMIC_IMPORT_RE = /\bimport\s*\(/;
+const EJS_VM_TIMEOUT_MS = 5_000;
+
+/**
+ * 将宿主机函数与对象包裹为沙箱安全视图，阻断经 `fn.constructor.constructor("return process")()`
+ * 跳回宿主 Function 构造器的原型链逃逸，同时保持合法模板对象读写（如 `stat_data` 修改回写）完整可用。
+ */
+function wrapForEjsSandbox<T>(val: T, cache = new WeakMap<object, unknown>()): T {
+	if (val === null || (typeof val !== "object" && typeof val !== "function")) return val;
+	const obj = val as unknown as object;
+	if (cache.has(obj)) return cache.get(obj) as T;
+	if (val instanceof Date || val instanceof RegExp) return val;
+	const proxy = new Proxy(obj as Record<string, unknown>, {
+		get(target, prop, receiver) {
+			if (typeof prop === "string" && EJS_SANDBOX_BLOCKED_PROPS.has(prop)) {
+				return undefined;
+			}
+			const out = Reflect.get(target, prop, typeof target === "function" ? target : receiver);
+			if (typeof out === "function") {
+				// 保留原绑定（如 Map/Set/Array 原型方法或对象方法）
+				const bound = typeof target === "function" ? out : out.bind(target);
+				return wrapForEjsSandbox(bound, cache);
+			}
+			return wrapForEjsSandbox(out, cache);
+		},
+		set(target, prop, value, receiver) {
+			if (typeof prop === "string" && EJS_SANDBOX_BLOCKED_PROPS.has(prop)) return false;
+			return Reflect.set(target, prop, value, receiver);
+		},
+		getPrototypeOf() {
+			return null;
+		},
+		apply(target, thisArg, argArray) {
+			const result = Reflect.apply(
+				target as unknown as (...args: unknown[]) => unknown,
+				thisArg === proxy ? target : thisArg,
+				argArray,
+			);
+			if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+				return Promise.resolve(result).then((resolved) => wrapForEjsSandbox(resolved, cache));
+			}
+			return wrapForEjsSandbox(result, cache);
+		},
+	});
+	cache.set(obj, proxy);
+	return proxy as unknown as T;
+}
+
+const ejsVmContextCache = new WeakMap<object, vm.Context>();
+
+function getOrCreateEjsSandbox(owner: object): vm.Context {
+	let sandbox = ejsVmContextCache.get(owner);
+	if (!sandbox) {
+		sandbox = vm.createContext(
+			{
+				console: Object.freeze({ log() {}, warn() {}, error() {}, info() {}, debug() {} }),
+			},
+			{
+				name: "liyuan-ejs-sandbox",
+				codeGeneration: { strings: false, wasm: false },
+			},
+		);
+		ejsVmContextCache.set(owner, sandbox);
+	}
+	return sandbox;
+}
 
 export function compileEjs(
 	templateText: string,
@@ -716,10 +782,32 @@ export function compileEjs(
 	const localsName = opts.localsName ?? "locals";
 	const escapeFn = opts.escape ?? DEFAULT_ESCAPE;
 	const src = compileEjsSource(templateText, opts);
-	const fn = new AsyncFunctionCtor(localsName, "escapeFn", src);
+	if (EJS_DYNAMIC_IMPORT_RE.test(src)) {
+		throw new Error("EJS 模板安全拦截：禁止动态 import()");
+	}
+	// 在 Node vm 隔离上下文中编译（封禁 strings/wasm 代码生成，无宿主机 process/require/Buffer/fetch）；
+	// 同一 EjsExecutionContext 复用同一个隔离沙箱以支持 @@preprocessing → @@if 的沙箱私有 globalThis 联动，绝不污染宿主机全局
+	const factoryScript = new vm.Script(`(async function(${localsName}, escapeFn) {\n${src}\n})`, {
+		filename: "liyuan-ejs-sandbox.js",
+	});
 	return async function (this: unknown, data: Record<string, unknown> = {}) {
-		const ctx = (this && typeof this === "object" ? this : data) as Record<string, unknown>;
-		return await fn.call(ctx, data, escapeFn);
+		const sandbox = getOrCreateEjsSandbox(data);
+		const fn = factoryScript.runInContext(sandbox, { timeout: EJS_VM_TIMEOUT_MS }) as (
+			locals: Record<string, unknown>,
+			esc: (markup: string) => string,
+		) => Promise<string>;
+		const cache = new WeakMap<object, unknown>();
+		const safeData = wrapForEjsSandbox(data, cache);
+		const safeThis =
+			this && typeof this === "object" ? wrapForEjsSandbox(this as Record<string, unknown>, cache) : safeData;
+		const safeEscape = wrapForEjsSandbox(escapeFn, cache);
+		const res = await Promise.race([
+			fn.call(safeThis, safeData, safeEscape),
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("EJS 模板执行超时")), EJS_VM_TIMEOUT_MS).unref?.(),
+			),
+		]);
+		return typeof res === "string" ? res : String(res ?? "");
 	};
 }
 

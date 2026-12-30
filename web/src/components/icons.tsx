@@ -55,15 +55,6 @@ export const IconSessions = (p: IconProps) => (
 	</Icon>
 );
 
-export const IconApi = (p: IconProps) => (
-	<Icon {...p}>
-		<path d="M12 22v-5" />
-		<path d="M9 8V2" />
-		<path d="M15 8V2" />
-		<path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
-	</Icon>
-);
-
 export const IconModel = (p: IconProps) => (
 	<Icon {...p}>
 		<rect x="4" y="4" width="16" height="16" rx="2" />
@@ -135,26 +126,13 @@ export const IconUploads = (p: IconProps) => (
 	</Icon>
 );
 
-/** 世界线 / 时间线 */
+/** 世界线 / 分支树（Lucide git-branch） */
 export const IconWorldline = (p: IconProps) => (
 	<Icon {...p}>
-		<circle cx="6" cy="6" r="2.5" />
-		<circle cx="18" cy="12" r="2.5" />
-		<circle cx="6" cy="18" r="2.5" />
-		<path d="M8.5 7.5 15.5 11" />
-		<path d="M8.5 16.5 15.5 13" />
-	</Icon>
-);
-
-/** 登场名录：索引表（三行条目 + 左侧标记） */
-export const IconRoster = (p: IconProps) => (
-	<Icon {...p}>
-		<path d="M4 6h2" />
-		<path d="M9 6h11" />
-		<path d="M4 12h2" />
-		<path d="M9 12h11" />
-		<path d="M4 18h2" />
-		<path d="M9 18h11" />
+		<line x1="6" x2="6" y1="3" y2="15" />
+		<circle cx="18" cy="6" r="3" />
+		<circle cx="6" cy="18" r="3" />
+		<path d="M18 9a9 9 0 0 1-9 9" />
 	</Icon>
 );
 
@@ -296,25 +274,10 @@ export const IconRefresh = (p: IconProps) => (
 	</Icon>
 );
 
-export const IconStar = ({ filled, ...p }: IconProps & { filled?: boolean }) => (
-	<Icon {...p} fill={filled ? "currentColor" : "none"}>
-		<path d="M11.53 3.05a.53.53 0 0 1 .94 0l2.31 4.68a.53.53 0 0 0 .4.29l5.16.75a.53.53 0 0 1 .3.9l-3.74 3.65a.53.53 0 0 0-.15.46l.88 5.14a.53.53 0 0 1-.76.56l-4.62-2.43a.53.53 0 0 0-.49 0l-4.62 2.43a.53.53 0 0 1-.76-.56l.88-5.14a.53.53 0 0 0-.15-.46L3.36 9.67a.53.53 0 0 1 .3-.9l5.16-.75a.53.53 0 0 0 .4-.29z" />
-	</Icon>
-);
-
 export const IconPencil = (p: IconProps) => (
 	<Icon {...p}>
 		<path d="M21.17 6.83a2.12 2.12 0 0 0-3-3L4 18v3h3z" />
 		<path d="m14 6 4 4" />
-	</Icon>
-);
-
-export const IconGrid = (p: IconProps) => (
-	<Icon {...p}>
-		<rect x="3" y="3" width="7" height="7" rx="1" />
-		<rect x="14" y="3" width="7" height="7" rx="1" />
-		<rect x="3" y="14" width="7" height="7" rx="1" />
-		<rect x="14" y="14" width="7" height="7" rx="1" />
 	</Icon>
 );
 
@@ -365,14 +328,6 @@ export const IconFolder = (p: IconProps) => (
 export const IconCheck = (p: IconProps) => (
 	<Icon {...p}>
 		<path d="M20 6 9 17l-5-5" />
-	</Icon>
-);
-
-export const IconMore = (p: IconProps) => (
-	<Icon {...p}>
-		<circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
-		<circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none" />
-		<circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none" />
 	</Icon>
 );
 
@@ -442,19 +397,6 @@ export const IconImage = (p: IconProps) => (
 	</Icon>
 );
 
-export const IconFilm = (p: IconProps) => (
-	<Icon {...p}>
-		<rect width="18" height="18" x="3" y="3" rx="2" />
-		<path d="M7 3v18" />
-		<path d="M17 3v18" />
-		<path d="M3 7.5h4" />
-		<path d="M3 12h18" />
-		<path d="M3 16.5h4" />
-		<path d="M17 7.5h4" />
-		<path d="M17 16.5h4" />
-	</Icon>
-);
-
 export const IconMusic = (p: IconProps) => (
 	<Icon {...p}>
 		<path d="M9 18V5l12-2v13" />
@@ -478,35 +420,11 @@ export const IconQuoteRef = (p: IconProps) => (
 	</Icon>
 );
 
-export const IconEye = (p: IconProps) => (
-	<Icon {...p}>
-		<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
-		<circle cx="12" cy="12" r="3" />
-	</Icon>
-);
-
 export const IconSave = (p: IconProps) => (
 	<Icon {...p}>
 		<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
 		<path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" />
 		<path d="M7 3v4a1 1 0 0 0 1 1h7" />
-	</Icon>
-);
-
-export const IconSpark = (p: IconProps) => (
-	<Icon {...p}>
-		<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
-	</Icon>
-);
-
-export const IconBot = (p: IconProps) => (
-	<Icon {...p}>
-		<path d="M12 8V4H8" />
-		<rect width="16" height="12" x="4" y="8" rx="2" />
-		<path d="M2 14h2" />
-		<path d="M20 14h2" />
-		<path d="M15 13v2" />
-		<path d="M9 13v2" />
 	</Icon>
 );
 
@@ -526,12 +444,83 @@ export const IconLibrary = (p: IconProps) => (
 	</Icon>
 );
 
-export const IconMcp = (p: IconProps) => (
+export const IconMoreHorizontal = (p: IconProps) => (
 	<Icon {...p}>
-		<rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
-		<rect x="2" y="14" width="20" height="8" rx="2" ry="2" />
-		<line x1="6" x2="6.01" y1="6" y2="6" />
-		<line x1="6" x2="6.01" y1="18" y2="18" />
+		<circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+		<circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none" />
+		<circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+	</Icon>
+);
+
+export const IconHistory = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+		<path d="M3 3v5h5" />
+		<path d="M12 7v5l4 2" />
+	</Icon>
+);
+
+export const IconFolderPlus = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M12 10v6" />
+		<path d="M9 13h6" />
+		<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+	</Icon>
+);
+
+export const IconExternalLink = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M15 3h6v6" />
+		<path d="M10 14 21 3" />
+		<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+	</Icon>
+);
+
+/** 书卷 / 故事正文 */
+export const IconBookText = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+		<path d="M8 11h8" />
+		<path d="M8 7h6" />
+	</Icon>
+);
+
+/** 书签 / 记忆与笔记 */
+export const IconBookmark = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+	</Icon>
+);
+
+/** 星辉 / 开场白 */
+export const IconSparkles = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+	</Icon>
+);
+
+/** 盾牌 / 强约束与写作守则 */
+export const IconShield = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+	</Icon>
+);
+
+/** 代码扩展 / 脚本与正则 */
+export const IconCode = (p: IconProps) => (
+	<Icon {...p}>
+		<polyline points="16 18 22 12 16 6" />
+		<polyline points="8 6 2 12 8 18" />
+	</Icon>
+);
+
+/** 文件树模式切换 */
+export const IconFolderTree = (p: IconProps) => (
+	<Icon {...p}>
+		<path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+		<path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+		<path d="M3 5a2 2 0 0 0 2 2h3" />
+		<path d="M3 3v13a2 2 0 0 0 2 2h3" />
 	</Icon>
 );
 

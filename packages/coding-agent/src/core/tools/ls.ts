@@ -38,7 +38,9 @@ export interface LsOperations {
 	/** Check if path exists */
 	exists: (absolutePath: string) => Promise<boolean> | boolean;
 	/** Get file or directory stats. Throws if not found. */
-	stat: (absolutePath: string) => Promise<{ isDirectory: () => boolean }> | { isDirectory: () => boolean };
+	stat: (
+		absolutePath: string,
+	) => Promise<{ isDirectory: () => boolean; size?: number }> | { isDirectory: () => boolean; size?: number };
 	/** Read directory entries */
 	readdir: (absolutePath: string) => Promise<string[]> | string[];
 }
@@ -105,7 +107,7 @@ export function createLsToolDefinition(
 	return {
 		name: "ls",
 		label: "ls",
-		description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
+		description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories and file sizes like ' (1.2KB)' or ' (0B)' for files. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
 		promptSnippet: lsToolSystemPromptContribution.snippet,
 		parameters: lsSchema,
 		async execute(
@@ -167,7 +169,11 @@ export function createLsToolDefinition(
 							let suffix = "";
 							try {
 								const entryStat = await ops.stat(fullPath);
-								if (entryStat.isDirectory()) suffix = "/";
+								if (entryStat.isDirectory()) {
+									suffix = "/";
+								} else if (typeof entryStat.size === "number" && Number.isFinite(entryStat.size)) {
+									suffix = ` (${formatSize(entryStat.size)})`;
+								}
 							} catch {
 								// Skip entries we cannot stat.
 								continue;

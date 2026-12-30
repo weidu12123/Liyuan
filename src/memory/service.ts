@@ -7,11 +7,11 @@
 
 import { memoryScopeId, loadMemoryConfig, patchMemoryConfig, publicMemoryConfig, saveMemoryConfig } from "./config.ts";
 import type { EmbedContext } from "./embed.ts";
+import { updateVectorSyncIndexEmbedMeta } from "../workspace-store/memory-sync.ts";
 import {
 	clearStore,
 	countChunks,
 	deleteChunkById,
-	deleteStoreFiles,
 	listChunks,
 	mergeNarrativeText,
 	reembedStore,
@@ -28,8 +28,11 @@ import type {
 	MemoryStoreConfig,
 	MemoryStoreStats,
 } from "./types.ts";
-import { memoryTextVersion } from "../card-memory-tools.ts";
+import { createHash } from "node:crypto";
+import { isV3WorkspaceRoot } from "../paths.ts";
 import type { MemoryDocument, MemorySearchResult } from "../tools/memory.ts";
+
+const memoryTextVersion = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 function embedCtxFrom(cfg: MemoryConfig): EmbedContext {
 	return { mode: cfg.embedMode, cloud: cfg.cloudEmbed };
@@ -39,6 +42,7 @@ function normalizeScope(scope: MemoryScope | undefined): MemoryScope {
 	return {
 		sessionId: (scope?.sessionId || "_default").trim() || "_default",
 		card: scope?.card?.trim() || undefined,
+		...(scope?.chatDir?.trim() ? { chatDir: scope.chatDir.trim() } : {}),
 	};
 }
 
@@ -62,6 +66,8 @@ function assertExtraStore(storeId: string): void {
  */
 function onCurrentBranch(meta: MemoryChunkMeta, branchIds?: ReadonlySet<string>): boolean {
 	if (!branchIds) return true;
+	// story 同步条目严格对齐当前磁盘 story/*.md，不绑定任何会话树 nodeId，跨模式永远可见
+	if (meta.source === "story") return true;
 	if (meta.source !== "narrative") return true;
 	if (!meta.nodeId) return true;
 	return branchIds.has(meta.nodeId);
@@ -151,13 +157,14 @@ export function memoryListChunks(
 	return listChunks(cwd, normalizeScope(scope), storeId).filter((c) => onCurrentBranch(c.meta, branchIds));
 }
 
-export async function memorySearchReport(cwd: string, scope: MemoryScope, query: string, branchIds: ReadonlySet<string>): Promise<MemorySearchResult> {
+export async function memorySearchReport(cwd: string, scope: MemoryScope, query: string, branchIds?: ReadonlySet<string>): Promise<MemorySearchResult> {
 	const cfg = loadMemoryConfig(cwd);
+	const effectiveBranch = scope.chatDir && isV3WorkspaceRoot(scope.chatDir) ? undefined : branchIds;
 	const results = await Promise.all(["narrative", "external"].map(async (store) => {
 		if (!cfg.enabled || !cfg.stores.find((s) => s.id === store)?.enabled) return { hits: [], source: { scope: `session:${store}`, status: "disabled" as const } };
 		try {
-			const hits = await memorySearch(cwd, scope, store, query, undefined, branchIds);
-			return { hits: hits.map((h) => ({ ...h, ref: `session:${store}:${h.id}`, meta: { ...h.meta, scope: h.meta.nodeId ? "current-branch" : "session" } })), source: { scope: `session:${store}`, status: "ok" as const } };
+			const hits = await memorySearch(cwd, scope, store, query, undefined, effectiveBranch);
+			return { hits: hits.map((h) => ({ ...h, ref: `session:${store}:${h.id}`, meta: { ...h.meta, scope: h.meta.source === "story" ? "workspace" : h.meta.nodeId ? "current-branch" : "session" } })), source: { scope: `session:${store}`, status: "ok" as const } };
 		} catch (e) { return { hits: [], source: { scope: `session:${store}`, status: "error" as const, error: e instanceof Error ? e.message : String(e) } }; }
 	}));
 	return { hits: results.flatMap((r) => r.hits).sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, 6), sources: results.map((r) => r.source) };
@@ -200,7 +207,7 @@ export async function memoryManualAdd(
 	const cfg = loadMemoryConfig(cwd);
 	if (!cfg.enabled) throw new Error("请先启用向量记忆");
 	const store = cfg.stores.find((s) => s.id === storeId);
-	if (!store?.enabled) throw new Error(`库未启用：${store.name || storeId}`);
+	if (!store?.enabled) throw new Error(`库未启用：${store?.name || storeId}`);
 	const sc = normalizeScope(scope);
 	const raw = text.trim();
 	if (raw.length < 8) throw new Error("内容太短（至少约 8 字）");
@@ -251,26 +258,6 @@ export function memoryClearStore(cwd: string, scope: MemoryScope, storeId: strin
 	clearStore(cwd, normalizeScope(scope), storeId);
 }
 
-/** 删除自定义库配置 + 文件；内置 narrative/external 仅清空当前作用域 */
-export function memoryRemoveStore(
-	cwd: string,
-	scope: MemoryScope,
-	storeId: string,
-): MemoryConfig {
-	const cfg = loadMemoryConfig(cwd);
-	const store = cfg.stores.find((s) => s.id === storeId);
-	if (!store) return cfg;
-	const sc = normalizeScope(scope);
-	if (store.kind === "narrative" || store.kind === "external") {
-		clearStore(cwd, sc, storeId);
-		return cfg;
-	}
-	deleteStoreFiles(cwd, sc, storeId);
-	return saveMemoryConfig(cwd, {
-		...cfg,
-		stores: cfg.stores.filter((s) => s.id !== storeId),
-	});
-}
 
 /**
  * 叙事轮结束：按 everyNTurns **合并**写入剧情库（仅 agent 路径）。
@@ -471,6 +458,13 @@ export async function memoryReembedScope(
 		});
 		totalUpdated += r.updated;
 		totalChunks += r.total;
+		if (s.id === "narrative" && sc.chatDir) {
+			try {
+				updateVectorSyncIndexEmbedMeta(sc.chatDir, ctx.mode, model);
+			} catch {
+				/* 同步元信息失败不阻断 reembed 返回 */
+			}
+		}
 	}
 	return { mode: ctx.mode, model, stores, totalUpdated, totalChunks };
 }

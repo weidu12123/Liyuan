@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-	addFoldTags,
 	addHistoryStripTags,
 	classifyTag,
 	cleanAssistantText,
-	discoverFoldTagsFromTexts,
 	displayAssistantText,
 	extractHistoryStripTagsFromRegexScripts,
 	extractScaffoldThinking,
@@ -106,20 +104,6 @@ test("classifyTag：模式分类，不靠精确名单", () => {
 	assert.equal(classifyTag("content"), "unwrap");
 	assert.equal(classifyTag("正文"), "unwrap");
 	assert.equal(classifyTag("plot"), "unwrap");
-});
-
-test("预设发现的自定义折叠标签无需写死", () => {
-	resetDisplayTagExtras();
-	const presetSnippet = `最先必须输出以下思考过程，格式如下：\n<推演本轮>\n分析…\n</推演本轮>\n然后写正文。`;
-	const tags = discoverFoldTagsFromTexts([presetSnippet]);
-	assert.ok(tags.some((t) => t.includes("推演")), `应发现推演标签，实际 ${tags.join(",")}`);
-	addFoldTags(tags);
-	assert.equal(classifyTag("推演本轮"), "fold");
-	const raw = `<推演本轮>内部计划</推演本轮>\n\n*她笑了。*`;
-	assert.ok(!displayAssistantText(raw).includes("内部计划"));
-	assert.ok(displayAssistantText(raw).includes("*她笑了。*"));
-	assert.ok(extractScaffoldThinking(raw).includes("内部计划"));
-	resetDisplayTagExtras();
 });
 
 test("extractScaffoldThinking 抽出假思维链供折叠", () => {
@@ -332,7 +316,7 @@ test("prepareDisplayText: 非标记语言的围栏（选项块等）不算界面
 });
 
 // ——— 显示层正文守恒（8/19）：作者正则照跑，但不许把正文删没 ———
-// 用的是真预设里的作者成语（狐神抚 / TGbreak / 双人成行三家同形）：
+// 用的是真预设里的作者成语（主流复杂预设常见同形）：
 // 「从消息开头删到思维链闭合标签」+ /g + 替空。
 const foxHideCot = {
 	name: "隐藏思维链",
@@ -458,5 +442,67 @@ test("第4步刀4：extractHistoryStripTagsFromRegexScripts 自动识别 promptO
 	assert.ok(liveText.includes("正文第一句。") && liveText.includes("正文第二句。"));
 	assert.equal(liveText.includes("草稿1"), false);
 	assert.equal(liveText.includes("未闭合草稿"), false);
+});
+
+test("路线 A 刀 1：兼容 HTML5 非标准注释闭合符 --!>（开场白隐藏 JSON 彻底隐身不裸露）", () => {
+	resetDisplayTagExtras();
+	const raw =
+		'【开场 · 青云录】\n<!--{"type":"character","Chinese_name":"沈青","age":21}--!>\n\n半年翘首以盼，柴扉轻响。';
+	const disp = prepareDisplayText(raw, null);
+	assert.ok(disp.includes("半年翘首以盼"), "正文保留");
+	assert.equal(disp.includes("Chinese_name"), false, "prepareDisplayText 不得残留 --!> 注释 JSON");
+
+	const cleaned = cleanAssistantText(raw);
+	assert.equal(cleaned.includes("Chinese_name"), false, "cleanAssistantText 同步剥离 --!> 注释");
+
+	const parts = splitRichContentParts(raw, null);
+	const joined = parts.filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+	assert.ok(joined.includes("半年翘首以盼"));
+	assert.equal(joined.includes("Chinese_name"), false, "前端 splitRichContentParts 同步隐去 --!> 注释");
+});
+
+test("路线 A 刀 2：保护无正则卡原生 <details> 状态栏并拆分为原生折叠卡，带样式 <details> 仍走 HtmlFrame", () => {
+	resetDisplayTagExtras();
+	const nativeDetailsSample = [
+		"<zhuangtailan>",
+		" <StatusBlock>",
+		"🕜时间: 星元历347年11月21日 午后",
+		"⚜️地点: 京畿官道，望京茶棚",
+		" </StatusBlock>",
+		"",
+		"  <details>",
+		"  <summary> 【状态栏】 </summary>",
+		" <StatusBlock>",
+		"  👤 姓名: 林远",
+		"  💰 资产: 45两白银",
+		" </StatusBlock>",
+		"  </details>",
+		"</zhuangtailan>",
+		"",
+		"下了无名青山，天地陡然宽阔。",
+	].join("\n");
+
+	const disp = prepareDisplayText(nativeDetailsSample, null);
+	assert.ok(disp.includes("<details>") && disp.includes("<summary>【状态栏】</summary>"), `服务端应保留原生 <details> 壳，得到:\n${disp}`);
+	assert.equal(disp.includes("<zhuangtailan>"), false, "外层未知标签应正常 unwrap");
+	assert.equal(disp.includes("<StatusBlock>"), false, "内部未知标签应正常去壳留文字");
+
+	const parts = splitRichContentParts(disp, null);
+	const detailsParts = parts.filter((p) => p.kind === "details");
+	assert.equal(detailsParts.length, 1, `应拆出 1 个原生 details 折叠块，得到:${JSON.stringify(parts)}`);
+	if (detailsParts[0]?.kind === "details") {
+		assert.equal(detailsParts[0].summary, "【状态栏】");
+		assert.ok(detailsParts[0].body.includes("姓名: 林远") && detailsParts[0].body.includes("45两白银"));
+		assert.equal(detailsParts[0].open, false);
+	}
+	const prose = parts.filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+	assert.ok(prose.includes("星元历347年11月21日") && prose.includes("下了无名青山"));
+
+	// 带自定义 style/div 的作者皮肤 <details> 不应降级为纯文本 details，须保持 kind="html" 走 HtmlFrame
+	const styledDetails = `前文。\n\n<details style="background:#111"><summary>高定状态栏</summary><div class="card">HP 100</div></details>\n\n后文。`;
+	const styledDisp = prepareDisplayText(styledDetails, null);
+	const styledParts = splitRichContentParts(styledDisp, null);
+	assert.equal(styledParts.filter((p) => p.kind === "html").length, 1, "带 style/div 的 details 应走 html 帧");
+	assert.equal(styledParts.filter((p) => p.kind === "details").length, 0);
 });
 

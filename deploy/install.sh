@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Liyuan Agent — 一键安装（Linux）
 # 用法：
-#   curl -fsSL https://raw.githubusercontent.com/weidu12123/Liyuan/v1.0.0/deploy/install.sh | bash
-#   bash install.sh [--dir /opt/liyuan] [--port 7620] [--ref v1.0.0] [--start]
+#   curl -fsSL https://raw.githubusercontent.com/weidu12123/Liyuan/master/deploy/install.sh | bash
+#   bash install.sh [--dir /opt/liyuan] [--port 7620] [--ref master] [--start]
 #
 # 环境变量（可选）：
 #   LIYUAN_DIR   安装目录，默认 /opt/liyuan
 #   LIYUAN_PORT  端口，默认 7620
-#   LIYUAN_REF   git 标签/分支，默认 v1.0.0
+#   LIYUAN_REF   git 标签/分支，默认 master
 #   LIYUAN_REPO  仓库 URL
 set -euo pipefail
 
 REPO_DEFAULT="https://github.com/weidu12123/Liyuan.git"
 DIR="${LIYUAN_DIR:-/opt/liyuan}"
 PORT="${LIYUAN_PORT:-7620}"
-REF="${LIYUAN_REF:-v1.0.0}"
+REF="${LIYUAN_REF:-master}"
 REPO="${LIYUAN_REPO:-$REPO_DEFAULT}"
 SERVICE_NAME="${LIYUAN_SERVICE:-liyuan}"
 DO_START=1
@@ -107,7 +107,8 @@ log "npm install ..."
 npm install --omit=dev --no-audit --no-fund
 
 if [[ ! -f web/dist/index.html ]]; then
-  log "构建前端 ..."
+  log "安装并构建前端 ..."
+  npm --prefix web install --no-audit --no-fund
   npm run web:build
 fi
 

@@ -72,6 +72,10 @@ export function HtmlFrame({
 	const hostDark = useHostDarkTheme();
 	const isFullDoc = useMemo(() => looksLikeDocument(html.trim()), [html]);
 	const cardDarkOnly = useMemo(() => seamless && htmlDeclaresDarkColorScheme(html), [html, seamless]);
+	const cardSupportsDark = useMemo(
+		() => seamless && (cardDarkOnly || /\[data-theme\s*=\s*["']?dark\b/i.test(html)),
+		[html, seamless, cardDarkOnly],
+	);
 	const programApp = useMemo(() => seamless && looksLikeProgramApp(html, scripts), [html, scripts, seamless]);
 	const [height, setHeight] = useState(() =>
 		programApp && typeof window !== "undefined" ? programViewportHeight(window) : minHeight,
@@ -89,7 +93,35 @@ export function HtmlFrame({
 		[html, scripts, seamless, inView, viewportPx, docDarkOpt],
 	);
 	// 让 iframe 容器的 colorScheme 始终与内部文档保持同侧，避免宿主暗色时 Chrome 无视 background:transparent 强绘纯白底
-	const frameColorScheme: "light" | "dark" = seamless ? (cardDarkOnly ? "dark" : "light") : hostDark ? "dark" : "light";
+	const frameColorScheme: "light" | "dark" = seamless
+		? cardDarkOnly || (hostDark && cardSupportsDark)
+			? "dark"
+			: "light"
+		: hostDark
+			? "dark"
+			: "light";
+
+	// 就地同步宿主昼夜主题（data-theme="dark"|"light"）到同源子帧 <html>，不重拼 srcDoc 以保留卡内折叠/Tab 状态
+	useEffect(() => {
+		if (!inView || !seamless) return;
+		const el = ref.current;
+		if (!el) return;
+		const theme = hostDark ? "dark" : "light";
+		const sync = () => {
+			try {
+				const root = el.contentDocument?.documentElement;
+				if (!root) return;
+				root.setAttribute("data-theme", theme);
+				// 与外层 iframe colorScheme 保持同侧（含浅色宿主下的纯暗色卡），彻底消除圆角外透明背景被 Chromium 强铺白底的 2px 白角
+				if (cardSupportsDark) root.style.colorScheme = frameColorScheme;
+			} catch {
+				/* 非同源子帧忽略 */
+			}
+		};
+		sync();
+		el.addEventListener("load", sync);
+		return () => el.removeEventListener("load", sync);
+	}, [inView, seamless, hostDark, cardSupportsDark, frameColorScheme, srcDoc]);
 
 	useEffect(() => {
 		if (inView) return;
@@ -187,11 +219,58 @@ export function HtmlFrame({
 				/* opaque origin(非 seamless 静态帧) */
 			}
 		};
-		el.addEventListener("load", fit);
-		const t = window.setTimeout(fit, 50);
+		let ro: ResizeObserver | null = null;
+		let mo: MutationObserver | null = null;
+		let observedDoc: Document | null = null;
+		const detachObservers = () => {
+			ro?.disconnect();
+			ro = null;
+			mo?.disconnect();
+			mo = null;
+			if (observedDoc) {
+				try {
+					observedDoc.removeEventListener("toggle", fit, true);
+				} catch {
+					/* ignore */
+				}
+				observedDoc = null;
+			}
+		};
+		const attachObservers = () => {
+			detachObservers();
+			try {
+				const doc = el.contentDocument;
+				const body = doc?.body;
+				if (!doc || !body) return;
+				observedDoc = doc;
+				doc.addEventListener("toggle", fit, true);
+				if (typeof ResizeObserver === "function") {
+					ro = new ResizeObserver(() => fit());
+					ro.observe(body);
+					if (doc.documentElement) ro.observe(doc.documentElement);
+				}
+				if (typeof MutationObserver === "function") {
+					mo = new MutationObserver(() => fit());
+					mo.observe(body, { attributes: true, attributeFilter: ["open", "class", "style"], childList: true, subtree: true });
+				}
+			} catch {
+				/* opaque origin */
+			}
+		};
+		const onLoad = () => {
+			attachObservers();
+			fit();
+		};
+		el.addEventListener("load", onLoad);
+		attachObservers();
+		const t = window.setTimeout(() => {
+			attachObservers();
+			fit();
+		}, 50);
 		const t2 = window.setTimeout(fit, 200);
 		return () => {
-			el.removeEventListener("load", fit);
+			el.removeEventListener("load", onLoad);
+			detachObservers();
 			window.clearTimeout(t);
 			window.clearTimeout(t2);
 		};

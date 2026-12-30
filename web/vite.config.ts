@@ -8,6 +8,10 @@ export default defineConfig({
 		host: true,
 		proxy: {
 			"/ws": { target: "http://localhost:7620", ws: true },
+			"/api": { target: "http://localhost:7620" },
+			"/media": { target: "http://localhost:7620" },
+			"/audio": { target: "http://localhost:7620" },
+			"/uploads": { target: "http://localhost:7620" },
 			"/healthz": { target: "http://localhost:7620" },
 		},
 	},

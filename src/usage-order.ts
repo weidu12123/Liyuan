@@ -2,7 +2,7 @@
  * 资产最近使用顺序账本（.liyuan-cache/usage-order.json）。
  *
  * 与 card-favs.json 同样独立于 rp.config.json 存放，避免记录使用时间触发会话重载；
- * 统一记录角色卡、世界书、用户角色、助手性格模板、预设五类资产的最后使用时间戳（epoch ms）。
+ * 统一记录角色卡、世界书、用户角色、预设四类资产的最后使用时间戳（epoch ms）。
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -10,11 +10,11 @@ import { join } from "node:path";
 import { DIRS } from "./paths.ts";
 import type { AssetSortMode } from "./types.ts";
 
-export type AssetUsageCategory = "cards" | "lorebooks" | "personas" | "btw" | "presets";
+export type AssetUsageCategory = "cards" | "lorebooks" | "personas" | "presets";
 
 export type UsageOrderStore = Record<AssetUsageCategory, Record<string, number>>;
 
-const CATEGORIES: readonly AssetUsageCategory[] = ["cards", "lorebooks", "personas", "btw", "presets"];
+const CATEGORIES: readonly AssetUsageCategory[] = ["cards", "lorebooks", "personas", "presets"];
 
 export function usageOrderPath(cwd: string): string {
 	return join(cwd, DIRS.cache, "usage-order.json");
@@ -26,7 +26,7 @@ export function normalizeAssetSort(v: unknown): AssetSortMode {
 }
 
 function emptyStore(): UsageOrderStore {
-	return { cards: {}, lorebooks: {}, personas: {}, btw: {}, presets: {} };
+	return { cards: {}, lorebooks: {}, personas: {}, presets: {} };
 }
 
 export function loadUsageOrder(cwd: string): UsageOrderStore {

@@ -104,7 +104,7 @@ export function findFencedHtmlBlock(text: string, fromIndex = 0): FencedHtmlMatc
 		const contentStart = fenceStart + openTok.length;
 		const probe = text.slice(contentStart, contentStart + 256).trimStart();
 		if (!startsWithMarkup(probe)) continue;
-		const probeNoComments = probe.replace(/^(?:<!--[\s\S]*?-->\s*)+/, "");
+		const probeNoComments = probe.replace(/^(?:<!--[\s\S]*?--!?>\s*)+/, "");
 
 		const isFullDoc = FULL_HTML_DOC_START_RE.test(probeNoComments);
 		const isBodyShell = /^<body(?=[\s>])/i.test(probeNoComments);

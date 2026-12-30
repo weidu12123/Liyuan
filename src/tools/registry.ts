@@ -43,12 +43,14 @@ export interface ToolContext {
 	language: string;
 }
 
-/** 工具产出：text 回给模型，activity 出过程条（无则不出条） */
+/** 工具产出：text 回给模型，activity 出过程条（无则不出条），images 供多模态模型直接看图 */
 export interface ToolResult {
 	text: string;
 	activity?: string;
 	/** 结构化副信道（前端渲染/诊断用；模型看不到） */
 	details?: unknown;
+	/** 可选附带图片块（例如 card_preview 真视觉截图） */
+	images?: Array<{ data: string; mimeType: string }>;
 	isError?: boolean;
 }
 

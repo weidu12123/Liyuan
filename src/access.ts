@@ -6,8 +6,8 @@
  * - 设置/修改密码会清空全部旧 token（所有已登录设备下线），并为当前设备签发新 token。
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 export const ACCESS_COOKIE = "liyuan_access";
@@ -31,21 +31,42 @@ function accessPath(cwd: string): string {
 export function loadAccess(cwd: string): AccessData | null {
 	const p = accessPath(cwd);
 	if (!existsSync(p)) return null;
-	try {
-		const raw = JSON.parse(readFileSync(p, "utf8")) as Partial<AccessData>;
-		if (typeof raw.salt !== "string" || typeof raw.hash !== "string") return null;
-		const tokens = Array.isArray(raw.tokens)
-			? raw.tokens.filter((t): t is AccessToken => !!t && typeof t.id === "string")
-			: [];
-		return { salt: raw.salt, hash: raw.hash, tokens };
-	} catch {
-		return null;
+	const raw = JSON.parse(readFileSync(p, "utf8")) as Partial<AccessData>;
+	if (typeof raw.salt !== "string" || !raw.salt || typeof raw.hash !== "string" || !raw.hash) {
+		throw new Error(`访问密码配置文件损坏（${p}），出于安全考虑拒绝以无密码模式启动；请修复或手动删除该文件后重试。`);
 	}
+	const tokens = Array.isArray(raw.tokens)
+		? raw.tokens.filter((t): t is AccessToken => !!t && typeof t.id === "string")
+		: [];
+	return { salt: raw.salt, hash: raw.hash, tokens };
+}
+
+/**
+ * 解析访问密码配置真实落盘路径：
+ * Docker 模式下 `/app/.liyuan/access.json` 是指向宿主机持久化卷 `/app/config/.liyuan/access.json` 的软链；
+ * 若直接对软链路径执行 renameSync/rmSync，会打断软链导致密码写入临时容器层或删密码重启后复活。
+ * 这里穿透软链直接原子操作真身，保护软链完好无损。
+ */
+function resolveAccessTarget(cwd: string): { target: string; isSymlink: boolean } {
+	const link = accessPath(cwd);
+	try {
+		if (lstatSync(link).isSymbolicLink()) {
+			const raw = readlinkSync(link);
+			const target = isAbsolute(raw) ? raw : resolve(dirname(link), raw);
+			return { target, isSymlink: true };
+		}
+	} catch {
+		/* 尚未创建 */
+	}
+	return { target: link, isSymlink: false };
 }
 
 function save(cwd: string, data: AccessData): void {
-	mkdirSync(join(cwd, ".liyuan"), { recursive: true });
-	writeFileSync(accessPath(cwd), JSON.stringify(data, null, "\t"));
+	const { target } = resolveAccessTarget(cwd);
+	mkdirSync(dirname(target), { recursive: true });
+	const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(data, null, "\t")}\n`, { encoding: "utf8", mode: 0o600 });
+	renameSync(tmp, target);
 }
 
 function hashPassword(password: string, salt: string): string {
@@ -61,10 +82,11 @@ export function setPassword(cwd: string, password: string): { data: AccessData; 
 	return { data, token };
 }
 
-/** 关闭密码：删除存储文件，恢复完全开放 */
+/** 关闭密码：删除真实存储文件（Docker 软链场景保留软链仅删真身，避免重启复活旧密码） */
 export function clearPassword(cwd: string): void {
+	const { target } = resolveAccessTarget(cwd);
 	try {
-		rmSync(accessPath(cwd));
+		rmSync(target);
 	} catch {
 		/* 文件不存在即目标态 */
 	}

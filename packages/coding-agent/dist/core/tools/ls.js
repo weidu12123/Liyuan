@@ -60,7 +60,7 @@ export function createLsToolDefinition(cwd, options) {
     return {
         name: "ls",
         label: "ls",
-        description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
+        description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories and file sizes like ' (1.2KB)' or ' (0B)' for files. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
         promptSnippet: lsToolSystemPromptContribution.snippet,
         parameters: lsSchema,
         async execute(_toolCallId, { path, limit }, signal, _onUpdate, _ctx) {
@@ -109,8 +109,12 @@ export function createLsToolDefinition(cwd, options) {
                             let suffix = "";
                             try {
                                 const entryStat = await ops.stat(fullPath);
-                                if (entryStat.isDirectory())
+                                if (entryStat.isDirectory()) {
                                     suffix = "/";
+                                }
+                                else if (typeof entryStat.size === "number" && Number.isFinite(entryStat.size)) {
+                                    suffix = ` (${formatSize(entryStat.size)})`;
+                                }
                             }
                             catch {
                                 // Skip entries we cannot stat.

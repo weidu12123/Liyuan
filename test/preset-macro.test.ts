@@ -87,7 +87,7 @@ test("非宏的花括号文本不受影响", () => {
 	assert.equal(evalPresetMacros(src, env()).text, src);
 });
 
-test("实战混合：双人成行式块求值", () => {
+test("实战混合：示例预设A式块求值", () => {
 	const e = env();
 	evalPresetMacros(
 		"{{setvar::pov_target::\n<pov>\n写作视角: 用户角色第一人称\n</pov>\n}}{{setvar::word_count::1000-1500}}{{trim}}",

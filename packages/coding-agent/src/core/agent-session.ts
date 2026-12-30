@@ -1771,9 +1771,14 @@ export class AgentSession {
 		}
 
 		const previousModel = this.model;
+		const isSameModel = Boolean(
+			previousModel && previousModel.provider === model.provider && previousModel.id === model.id,
+		);
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
 		this.agent.state.model = model;
-		this.sessionManager.appendModelChange(model.provider, model.id);
+		if (!isSameModel) {
+			this.sessionManager.appendModelChange(model.provider, model.id);
+		}
 		if (options.persist) {
 			this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
 			this._addPersistedDefaultToNonEmptyScope(model);
@@ -1782,7 +1787,11 @@ export class AgentSession {
 		// Apply thinking level for the new model.
 		// Per-model thinking level overrides take priority over the global default.
 		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
+		// When re-binding the exact same model (e.g. refreshing maxTokens/contextWindow),
+		// keep the active thinkingLevel to avoid oscillating off -> high in session transcript.
+		if (!isSameModel) {
+			this.setThinkingLevel(thinkingLevel);
+		}
 
 		await this._emitModelSelect(model, previousModel, "set");
 	}

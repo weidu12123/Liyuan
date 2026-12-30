@@ -19,11 +19,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { extname, isAbsolute, join, resolve } from "node:path";
 
 import { getUiLocale, t } from "../i18n/index.ts";
-import { dir } from "../paths.ts";
+import { dir, insidePath } from "../paths.ts";
 import { importLocalAudio, loadTtsConfig, saveAudioBuffer, synthesizeSpeech, ttsConfigHint } from "../tts.ts";
 
 /** 与 StageTool 同形（裸 JSON Schema，不经 typebox） */
@@ -49,16 +49,71 @@ const VIDEO_EXTS = [".mp4", ".webm", ".mov", ".mkv", ".ogv", ".m4v"];
 
 const MAX_HTML = 500_000;
 
+export interface MediaToolContext {
+	/** 当前工作区/子项目目录（相对路径优先锚定此处，不再错锚定仓库根） */
+	baseDir?: string;
+	/** 沙箱读权限门禁：返回拒绝原因字符串表示拦截 */
+	checkLocalRead?: (absPath: string) => string | undefined | Promise<string | undefined>;
+}
+
 const isHttp = (s: string): boolean => /^https?:\/\//i.test(s);
-const resolveLocal = (cwd: string, p: string): string => (isAbsolute(p) ? p : join(cwd, p));
+
+function realSafe(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return resolve(p);
+	}
+}
+
+function resolveLocal(cwd: string, p: string, baseDir?: string): string {
+	if (isAbsolute(p)) return resolve(p);
+	const clean = p.replace(/\\/g, "/").replace(/^\.\//, "");
+	if (baseDir) {
+		const inBase = resolve(baseDir, p);
+		if (existsSync(inBase)) return inBase;
+		if (clean.startsWith(".liyuan-uploads/") || clean.startsWith(".liyuan-media/")) {
+			return resolve(cwd, p);
+		}
+		return inBase;
+	}
+	return resolve(cwd, p);
+}
+
+async function authorizeLocalMediaPath(cwd: string, abs: string, ctx?: MediaToolContext): Promise<string | undefined> {
+	const en = getUiLocale() === "en";
+	if (ctx?.checkLocalRead) {
+		return await ctx.checkLocalRead(abs);
+	}
+	const target = realSafe(abs);
+	const allowedRoots = [
+		...(ctx?.baseDir ? [realSafe(ctx.baseDir)] : [realSafe(cwd)]),
+		realSafe(dir(cwd, "uploads")),
+		realSafe(dir(cwd, "media")),
+		realSafe(join(cwd, "assets")),
+	];
+	if (!allowedRoots.some((r) => insidePath(r, target))) {
+		return en
+			? `Blocked: local media file is outside the current workspace or media directories (${abs}).`
+			: `已拦截：本地媒体文件超出当前工作区与媒体目录范围（${abs}）。`;
+	}
+	return undefined;
+}
 
 /**
  * 本机文件 → `/media/<md5>.<ext>`。内容寻址：同一文件反复展示只存一份。
- * 返回 null 表示校验失败（不存在/格式不支持），调用方回错误结果。
+ * 返回 null 表示校验失败（不存在/格式不支持/越界），调用方回错误结果。
  */
-function importToMedia(cwd: string, source: string, allowed: string[]): { src: string } | { error: string } {
+async function importToMedia(
+	cwd: string,
+	source: string,
+	allowed: string[],
+	ctx?: MediaToolContext,
+): Promise<{ src: string } | { error: string }> {
 	const en = getUiLocale() === "en";
-	const abs = resolveLocal(cwd, source);
+	const abs = resolveLocal(cwd, source, ctx?.baseDir);
+	const blocked = await authorizeLocalMediaPath(cwd, abs, ctx);
+	if (blocked) return { error: blocked };
 	if (!existsSync(abs)) return { error: en ? `File not found: ${abs}` : `文件不存在：${abs}` };
 	const ext = extname(abs).toLowerCase();
 	if (!allowed.includes(ext)) {
@@ -189,6 +244,7 @@ export async function runMediaStageTool(
 	cwd: string,
 	name: string,
 	args: Record<string, unknown>,
+	ctx?: MediaToolContext,
 ): Promise<MediaStageResult | null> {
 	const en = getUiLocale() === "en";
 	const caption = str(args.caption).trim();
@@ -231,7 +287,9 @@ export async function runMediaStageTool(
 				src = source;
 			} else if (name === "show_audio") {
 				// 音频复用 tts.ts 的落盘（与 tts 产物同目录同命名规则）
-				const abs = resolveLocal(cwd, source);
+				const abs = resolveLocal(cwd, source, ctx?.baseDir);
+				const blocked = await authorizeLocalMediaPath(cwd, abs, ctx);
+				if (blocked) return { text: en ? `Audio delivery failed: ${blocked}` : `音频交付失败：${blocked}`, isError: true };
 				if (!existsSync(abs)) return { text: en ? `Audio file not found: ${abs}` : `音频文件不存在：${abs}`, isError: true };
 				const ext = extname(abs).toLowerCase();
 				if (!AUDIO_EXTS.includes(ext)) {
@@ -244,7 +302,7 @@ export async function runMediaStageTool(
 				}
 				src = importLocalAudio(cwd, abs, ext).src;
 			} else {
-				const r = importToMedia(cwd, source, kind.exts);
+				const r = await importToMedia(cwd, source, kind.exts, ctx);
 				if ("error" in r) {
 					return {
 						text: en ? `${kind.label} delivery failed: ${r.error}` : `${kind.label}交付失败：${r.error}`,

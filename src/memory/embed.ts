@@ -63,10 +63,12 @@ function normalizeBaseUrl(baseUrl: string): string {
 	return u;
 }
 
+const CLOUD_EMBED_BATCH_SIZE = 32;
+
 /**
  * 云端：POST {baseUrl}/embeddings
  * body: { model, input: string | string[] }
- * 兼容 OpenAI / 多数中转。
+ * 兼容 OpenAI / 多数中转；自动按 32 条分批请求，避免长篇迁移/首次同步触发云端单批条数上限或 30s 超时。
  */
 export async function embedTextsCloud(
 	texts: string[],
@@ -82,41 +84,47 @@ export async function embedTextsCloud(
 	if (!model) throw new Error("云端 embedding：请填写模型名");
 
 	const url = `${base}/embeddings`;
-	const res = await fetch(url, {
-		method: "POST",
-		headers: {
-			"content-type": "application/json",
-			authorization: `Bearer ${key}`,
-		},
-		body: JSON.stringify({
-			model,
-			input: inputs.length === 1 ? inputs[0] : inputs,
-		}),
-	});
-	const raw = await res.text();
-	if (!res.ok) {
-		throw new Error(`云端 embedding HTTP ${res.status}：${raw.slice(0, 240)}`);
-	}
-	let data: { data?: Array<{ embedding?: number[]; index?: number }> };
-	try {
-		data = JSON.parse(raw) as typeof data;
-	} catch {
-		throw new Error("云端 embedding：响应不是 JSON");
-	}
-	const rows = Array.isArray(data.data) ? data.data : [];
-	if (!rows.length) throw new Error("云端 embedding：空 data");
-	// 按 index 排序（若有）
-	rows.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 	const out: number[][] = [];
-	for (const row of rows) {
-		if (!Array.isArray(row.embedding) || !row.embedding.length) {
-			throw new Error("云端 embedding：缺少 embedding 数组");
+	for (let offset = 0; offset < inputs.length; offset += CLOUD_EMBED_BATCH_SIZE) {
+		const batch = inputs.slice(offset, offset + CLOUD_EMBED_BATCH_SIZE);
+		const res = await fetch(url, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: `Bearer ${key}`,
+			},
+			body: JSON.stringify({
+				model,
+				input: batch.length === 1 ? batch[0] : batch,
+			}),
+			signal: AbortSignal.timeout(30_000),
+		});
+		const raw = await res.text();
+		if (!res.ok) {
+			throw new Error(`云端 embedding HTTP ${res.status}：${raw.slice(0, 240)}`);
 		}
-		out.push(l2Normalize(row.embedding.map(Number)));
-	}
-	if (out.length !== inputs.length) {
-		// 部分中转只回一条：广播禁止，严格要求条数一致
-		throw new Error(`云端 embedding：期望 ${inputs.length} 条向量，得到 ${out.length}`);
+		let data: { data?: Array<{ embedding?: number[]; index?: number }> };
+		try {
+			data = JSON.parse(raw) as typeof data;
+		} catch {
+			throw new Error("云端 embedding：响应不是 JSON");
+		}
+		const rows = Array.isArray(data.data) ? data.data : [];
+		if (!rows.length) throw new Error("云端 embedding：空 data");
+		// 按 index 排序（若有）
+		rows.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+		const batchOut: number[][] = [];
+		for (const row of rows) {
+			if (!Array.isArray(row.embedding) || !row.embedding.length) {
+				throw new Error("云端 embedding：缺少 embedding 数组");
+			}
+			batchOut.push(l2Normalize(row.embedding.map(Number)));
+		}
+		if (batchOut.length !== batch.length) {
+			// 部分中转只回一条：广播禁止，严格要求条数一致
+			throw new Error(`云端 embedding：期望 ${batch.length} 条向量，得到 ${batchOut.length}`);
+		}
+		out.push(...batchOut);
 	}
 	return out;
 }

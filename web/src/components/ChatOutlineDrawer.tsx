@@ -18,7 +18,7 @@ export interface ChatOutlineFloor {
 function stripPreviewText(raw: string, maxLen = 44): string {
 	const cleaned = raw
 		.replace(/（附件：[^\n）]+）\s*$/g, "")
-		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/<!--[\s\S]*?--!?>/g, "")
 		.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/<[^>]+>/g, " ")
@@ -56,11 +56,13 @@ export function extractOutlineFloors(
 
 export function ChatOutlineDrawer({
 	floors,
+	workspaceId,
 	chatId,
 	onJump,
 	onClose,
 }: {
 	floors: ChatOutlineFloor[];
+	workspaceId?: string | null;
 	chatId?: string | null;
 	onJump: (floor: number) => void;
 	onClose: () => void;
@@ -136,12 +138,15 @@ export function ChatOutlineDrawer({
 					>
 						MD
 					</button>
-					{chatId && (
+					{(workspaceId || chatId) && (
 						<button
 							type="button"
 							className="rc-btn chat-toc-exp-btn"
-							title={t("导出整个对话项目归档 (.zip)")}
-							onClick={() => triggerDownload(`/api/chats/export?chatId=${encodeURIComponent(chatId)}`)}
+							title={workspaceId ? t("导出工作区迁移包 (.liyuan-ws.zip)") : t("导出整个对话项目归档 (.zip)")}
+							onClick={() => {
+								if (workspaceId) triggerDownload(`/api/workspaces/export?workspaceId=${encodeURIComponent(workspaceId)}`);
+								else if (chatId) triggerDownload(`/api/chats/export?chatId=${encodeURIComponent(chatId)}`);
+							}}
 						>
 							ZIP
 						</button>

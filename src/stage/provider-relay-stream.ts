@@ -13,7 +13,6 @@
 
 import { t } from "../i18n/index.ts";
 import type { RelayPolicyConfig } from "../types.ts";
-import type { PresetRelayMeta } from "./preset-relay-meta.ts";
 import {
 	applyRelayHeaders,
 	applyRelayPayload,
@@ -21,7 +20,7 @@ import {
 	type ForcedToolChoice,
 	type RelayModelLike,
 } from "./provider-relay.ts";
-import type { AssistantMsgLike, StageModelLike, StageStreamEvent, StageStreamFn } from "./engine.ts";
+import type { AssistantMsgLike, StageStreamEvent, StageStreamFn } from "./engine.ts";
 
 const PROBE_TEXT_CHARS = 360;
 const REFUSAL_TEXT_MAX_CHARS = 1200;
@@ -179,16 +178,24 @@ export interface AttemptRelayOverlay {
 	forcedToolChoice?: ForcedToolChoice;
 	overrideShieldMode?: AntiRouteShieldMode;
 	overrideContextPackMode?: "off" | "tool-desc";
+	reinforceDelivery?: boolean;
 	disableOpenAiSafetyField?: boolean;
 	shieldSeed?: number;
 }
 
 export interface RelayStreamWrapperConfig {
 	policy?: RelayPolicyConfig;
-	presetMeta?: PresetRelayMeta;
 	hasActivePreset?: boolean;
-	/** 写作/讨论模式：不触发 draft_write 强锁，保留输入搬运、强混淆与拒答恢复 */
+	/** 写作/讨论模式：不触发旧 draft_write 强锁，保留输入搬运、强混淆与拒答恢复 */
 	isAgentTurn?: boolean;
+	/**
+	 * 可选极简专用交稿工具（如脱壳动笔通道的 `deliver_prose`）。
+	 * 提供此项时，`toolOutputMode`（`off` / `auto` / `on`）严格按用户策略生效：
+	 * - `off`：零工具纯文本输出；
+	 * - `on`：首跳即挂载此唯一工具并强制工具参数输出；
+	 * - `auto`：首跳零工具纯文本，遇输出侧拦截时透明降级挂载此唯一工具并强锁交稿。
+	 */
+	deliveryToolDef?: { name: string; description: string; parameters: Record<string, unknown> };
 	/** 本拍基础随机种子（供跨工具轮维持一致前缀缓存，遇级联策略切换时步进换种） */
 	turnShieldSeed?: number;
 	/** 每次发送尝试前更新，供 before_provider_request 同步本跳特殊状态 */
@@ -202,6 +209,10 @@ interface ProbeStrategy {
 	forcedToolChoice?: ForcedToolChoice;
 	overrideShield?: AntiRouteShieldMode;
 	overrideContextPack?: "off" | "tool-desc";
+	/** 本跳是否追加轻量 system 交付确认（DSH 风格首梯恢复） */
+	reinforceDelivery?: boolean;
+	/** 本跳是否临时挂载唯一极简交稿工具（仅用于脱壳动笔通道） */
+	attachDeliveryTool?: boolean;
 }
 
 function hasTurnWriteOrContinuation(messages: unknown[]): boolean {
@@ -215,9 +226,8 @@ function hasTurnWriteOrContinuation(messages: unknown[]): boolean {
 		if (
 			m.role === "toolResult" &&
 			typeof m.toolName === "string" &&
-			(m.toolName.startsWith("draft_") ||
-				m.toolName === "story_write" ||
-				m.toolName === "story_edit" ||
+			(m.toolName === "stage_perform" ||
+				m.toolName === "story_compose" ||
 				m.toolName === "write" ||
 				m.toolName === "edit")
 		) {
@@ -227,18 +237,18 @@ function hasTurnWriteOrContinuation(messages: unknown[]): boolean {
 	return false;
 }
 
-function hasDraftWriteTool(tools: unknown[] | undefined): boolean {
-	if (!Array.isArray(tools)) return false;
-	return tools.some((t) => !!t && typeof t === "object" && (t as { name?: unknown }).name === "draft_write");
-}
-
 function buildProbeStrategies(
 	context: { messages?: unknown[]; tools?: unknown[] },
 	cfg: RelayStreamWrapperConfig,
 ): { strategies: ProbeStrategy[]; hasExplicitRetryPolicy: boolean; contextPackMode: "off" | "auto" | "tool-desc" } {
 	const policy = cfg.policy ?? {};
 	const isAgentTurn = cfg.isAgentTurn === true;
-	const toolOutputMode = isAgentTurn ? "off" : (policy.toolOutputMode ?? "auto");
+	const hasDeliveryTool = Boolean(cfg.deliveryToolDef?.name);
+	const toolOutputMode = hasDeliveryTool
+		? (policy.toolOutputMode ?? "auto")
+		: isAgentTurn
+			? "off"
+			: (policy.toolOutputMode ?? "auto");
 	const contextPackMode = policy.contextPackMode ?? "auto";
 	const hasExplicitRetryPolicy =
 		policy.refusalRetry === true
@@ -247,50 +257,68 @@ function buildProbeStrategies(
 				? false
 				: Boolean(
 						isAgentTurn ||
+							hasDeliveryTool ||
 							cfg.hasActivePreset ||
 							(policy.antiRouteShield && policy.antiRouteShield !== "off") ||
 							toolOutputMode === "on" ||
 							policy.contextPackMode === "tool-desc",
 					);
 	const turnWrittenOrContinuing = Array.isArray(context.messages) && hasTurnWriteOrContinuation(context.messages);
-	const canForceDraftWrite = !isAgentTurn && toolOutputMode !== "off" && hasDraftWriteTool(context.tools) && !turnWrittenOrContinuing;
+	const canForceDeliveryTool = hasDeliveryTool && toolOutputMode !== "off";
 	const currentShield = policy.antiRouteShield ?? "off";
 
-	const appendPackFallback = (list: ProbeStrategy[]) => {
+	const appendPackFallback = (list: ProbeStrategy[], attachDelivery?: boolean, reinforce = true) => {
+		const extra = attachDelivery && cfg.deliveryToolDef
+			? {
+					attachDeliveryTool: true,
+					forcedToolChoice: { kind: "tool" as const, name: cfg.deliveryToolDef.name },
+				}
+			: {};
+		const rf = reinforce ? { reinforceDelivery: true } : {};
 		if (contextPackMode === "auto") {
 			list.push({
-				label: "context-pack-scramble",
+				label: attachDelivery ? "delivery-pack-scramble" : "context-pack-scramble",
 				overrideContextPack: "tool-desc",
 				overrideShield: "scramble",
+				...rf,
+				...extra,
 			});
 		} else if (contextPackMode === "tool-desc") {
 			if (currentShield !== "scramble") {
 				list.push({
-					label: "scramble-only",
+					label: attachDelivery ? "delivery-scramble-only" : "scramble-only",
 					overrideShield: "scramble",
+					...rf,
+					...extra,
 				});
 			}
 			list.push({
-				label: "scramble-direct",
+				label: attachDelivery ? "delivery-scramble-direct" : "scramble-direct",
 				overrideContextPack: "off",
 				overrideShield: "scramble",
+				...rf,
+				...extra,
 			});
 		}
 	};
 
-	// 主动工具交稿模式：尚未落稿时第一发即要求必须调用工具（允许先查资料再写 draft_write），遇拒答推进搬运/直锁 draft_write
-	if (toolOutputMode === "on" && canForceDraftWrite) {
+	// 脱壳动笔通道主动开启工具调用输出（toolOutputMode="on"）：首跳即挂载唯一极简交稿工具并强锁工具参数输出
+	if (hasDeliveryTool && toolOutputMode === "on" && cfg.deliveryToolDef) {
 		const forcedList: ProbeStrategy[] = [
-			{ label: "tool-required", forcedToolChoice: { kind: "required" } },
+			{
+				label: "force-deliver-prose",
+				attachDeliveryTool: true,
+				forcedToolChoice: { kind: "tool", name: cfg.deliveryToolDef.name },
+			},
 		];
 		if (hasExplicitRetryPolicy) {
-			appendPackFallback(forcedList);
 			forcedList.push({
-				label: "force-draft-write",
-				forcedToolChoice: { kind: "tool", name: "draft_write" },
-				...(contextPackMode !== "off" ? { overrideContextPack: "tool-desc" as const } : {}),
-				...(currentShield === "off" ? { overrideShield: contextPackMode !== "off" ? "scramble" : "head" } : {}),
+				label: "deliver-reinforce-prose",
+				attachDeliveryTool: true,
+				forcedToolChoice: { kind: "tool", name: cfg.deliveryToolDef.name },
+				reinforceDelivery: true,
 			});
+			appendPackFallback(forcedList, true, true);
 		}
 		return { strategies: forcedList, hasExplicitRetryPolicy, contextPackMode };
 	}
@@ -307,22 +335,38 @@ function buildProbeStrategies(
 				label: "context-pack-scramble",
 				overrideContextPack: "tool-desc",
 				overrideShield: "scramble",
+				reinforceDelivery: true,
 			});
 		}
 		return { strategies: list, hasExplicitRetryPolicy, contextPackMode };
 	}
 
-	if (currentShield === "off") {
-		list.push({ label: "shield-head", overrideShield: "head" });
-	}
-	appendPackFallback(list);
-	if (canForceDraftWrite) {
+	// DSH / Pi 风格首梯：不动原生 messages[] 与 tools[]，仅在 system 尾部追加轻量执行确认
+	list.push({ label: "deliver-reinforce", reinforceDelivery: true });
+
+	if (canForceDeliveryTool && cfg.deliveryToolDef) {
+		// 脱壳动笔通道（0 业务工具、1 跳）：第二梯直接切入唯一 deliver_prose 工具参数输出（含按需内联载体），省去无效中间跳
 		list.push({
-			label: "force-draft-write",
-			forcedToolChoice: { kind: "tool", name: "draft_write" },
+			label: "force-deliver-prose",
+			attachDeliveryTool: true,
+			forcedToolChoice: { kind: "tool", name: cfg.deliveryToolDef.name },
+			reinforceDelivery: true,
 			...(contextPackMode !== "off" ? { overrideContextPack: "tool-desc" as const } : {}),
-			...(currentShield === "off" ? { overrideShield: contextPackMode !== "off" ? "scramble" : "head" } : {}),
+			...(currentShield === "off" && contextPackMode === "off" ? { overrideShield: "head" } : {}),
 		});
+		if (currentShield !== "scramble" && contextPackMode !== "off") {
+			list.push({
+				label: "delivery-pack-scramble",
+				attachDeliveryTool: true,
+				forcedToolChoice: { kind: "tool", name: cfg.deliveryToolDef.name },
+				reinforceDelivery: true,
+				overrideContextPack: "tool-desc",
+				overrideShield: "scramble",
+			});
+		}
+	} else {
+		// 主循环或兼容路径：仅末梯兜底才启用打包/强混淆；遇显式输入外审 400 时会在 wrapRelayStreamFn 中直跳此处
+		appendPackFallback(list, false, true);
 	}
 	return { strategies: list, hasExplicitRetryPolicy, contextPackMode };
 }
@@ -369,10 +413,22 @@ export function wrapRelayStreamFn(origStreamFn: StageStreamFn, cfg: RelayStreamW
 						...(strat.forcedToolChoice ? { forcedToolChoice: strat.forcedToolChoice } : {}),
 						...(strat.overrideShield ? { overrideShieldMode: strat.overrideShield } : {}),
 						...(strat.overrideContextPack ? { overrideContextPackMode: strat.overrideContextPack } : {}),
+						...(strat.reinforceDelivery ? { reinforceDelivery: true } : {}),
 						...(disableOpenAiSafetyField ? { disableOpenAiSafetyField: true } : {}),
 					});
 
-					const inner = await Promise.resolve(origStreamFn(model, context, options));
+					const effectiveContext =
+						strat.attachDeliveryTool && cfg.deliveryToolDef
+							? {
+									...ctxTyped,
+									tools: [
+										...(Array.isArray(ctxTyped.tools) ? ctxTyped.tools : []),
+										cfg.deliveryToolDef,
+									],
+								}
+							: context;
+
+					const inner = await Promise.resolve(origStreamFn(model, effectiveContext, options));
 					const buffered: StageStreamEvent[] = [];
 					let passedThrough = false;
 					let seenTextChars = 0;
@@ -395,6 +451,9 @@ export function wrapRelayStreamFn(origStreamFn: StageStreamFn, cfg: RelayStreamW
 							passedThrough = true;
 							for (const b of buffered) push(b);
 							buffered.length = 0;
+						} else if (ev.type === "thinking_delta" || ev.type === "text_delta") {
+							// 360 字探针缓冲期间向上游推送空 delta 存活心跳，防止长思考/重试触发 120s 首包空闲看门狗误杀
+							push({ type: "thinking_delta", delta: "" });
 						}
 					}
 
@@ -451,10 +510,14 @@ export function wrapRelayStreamFn(origStreamFn: StageStreamFn, cfg: RelayStreamW
 						return;
 					}
 
-					// 遇明确输入侧审核报错且后面有 context-pack-scramble 时，直接跨过 shield-head 避免无效往返
+					// 遇明确输入侧审核报错且后面有打包搬运策略时，直接跨过轻量纯文本加固避免无效往返
 					if (isExplicitInputModerationError) {
 						const packIdx = strategies.findIndex(
-							(s, idx) => idx > i && s.label === "context-pack-scramble",
+							(s, idx) =>
+								idx > i &&
+								(s.label === "context-pack-scramble" ||
+									s.label === "delivery-pack-scramble" ||
+									s.overrideContextPack === "tool-desc"),
 						);
 						if (packIdx > i + 1) {
 							i = packIdx - 1;
@@ -515,11 +578,12 @@ export function wrapSideRelayStreamFn(origStreamFn: StageStreamFn, cfg: SideRela
 			let lastMsg: AssistantMsgLike | null = null;
 			let lastIsError = false;
 			let disableOpenAiSafetyField = false;
+			let reinforceDelivery = false;
 			let overrideShield: AntiRouteShieldMode | undefined;
 			let seedEpoch = 0;
 
 			try {
-				for (let attempt = 0; attempt < 3; attempt++) {
+				for (let attempt = 0; attempt < 4; attempt++) {
 					if (options?.signal && (options.signal as AbortSignal).aborted) {
 						finish(
 							lastMsg ?? { role: "assistant", content: [], stopReason: "aborted" },
@@ -549,6 +613,7 @@ export function wrapSideRelayStreamFn(origStreamFn: StageStreamFn, cfg: SideRela
 							const relayed = applyRelayPayload(cur ?? payload, (reqModel ?? model) as RelayModelLike, {
 								policy,
 								overrideContextPackMode: "off",
+								...(reinforceDelivery ? { reinforceDelivery: true } : {}),
 								...(overrideShield ? { overrideShieldMode: overrideShield } : {}),
 								...(disableOpenAiSafetyField ? { disableOpenAiSafetyField: true } : {}),
 								shieldSeed: attemptSeed,
@@ -576,6 +641,8 @@ export function wrapSideRelayStreamFn(origStreamFn: StageStreamFn, cfg: SideRela
 							passedThrough = true;
 							for (const b of buffered) push(b);
 							buffered.length = 0;
+						} else if (ev.type === "thinking_delta" || ev.type === "text_delta") {
+							push({ type: "thinking_delta", delta: "" });
 						}
 					}
 
@@ -616,9 +683,15 @@ export function wrapSideRelayStreamFn(origStreamFn: StageStreamFn, cfg: SideRela
 						return;
 					}
 
-					overrideShield = "scramble";
 					seedEpoch += 1;
-					cfg.onRecoveryActivity?.(t("旁路通道检测到拦截（{reason}），切换强混淆重试…", { reason: verdict.reason ?? "refusal" }));
+					if (!reinforceDelivery && finalMsg.stopReason !== "error") {
+						reinforceDelivery = true;
+						cfg.onRecoveryActivity?.(t("检测到拦截（{reason}），切换「{strategy}」自动恢复…", { reason: verdict.reason ?? "refusal", strategy: "deliver-reinforce" }));
+					} else {
+						reinforceDelivery = true;
+						overrideShield = "scramble";
+						cfg.onRecoveryActivity?.(t("旁路通道检测到拦截（{reason}），切换强混淆重试…", { reason: verdict.reason ?? "refusal" }));
+					}
 				}
 
 				finish(

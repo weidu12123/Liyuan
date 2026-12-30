@@ -4,27 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildImportBlock } from "../src/chatlog.ts";
 import { localizedCommands } from "../src/commands.ts";
 import { applyDraftEdits } from "../src/draft.ts";
 import { buildGreeting } from "../src/greeting.ts";
 import { setUiLocale } from "../src/i18n/index.ts";
 import { formatPanelSnapshot } from "../src/panels.ts";
-import { buildDeclarePrompt, buildProcessPrompt, declareTranslateReport } from "../src/preset-declare.ts";
 import { describeAsk, sandboxScope, sandboxVerdict } from "../src/sandbox.ts";
-import { buildLoreAliasPrompt, buildRpSummaryPrompt, buildScribeTurnPrompt } from "../src/scribe.ts";
+import { buildRpSummaryPrompt, buildScribeTurnPrompt } from "../src/scribe.ts";
 import { agentSystemPrompt, AGENT_ASK_TOOL, AGENT_SCREENSHOT_TOOL, buildAgentStateBlock } from "../src/stage/agent.ts";
 import { buildStageInjection, buildStageSystemPrompt, formatLoreIndex } from "../src/stage/assemble.ts";
 import { authoringTools } from "../src/stage/authoring.ts";
-import { btwSystemPrompt, buildBtwCardBrief, buildBtwStageBlock, resolveBtwPersonaTemplates } from "../src/stage/btw.ts";
 import { agentHistory, buildDiscussionSummaryPrompt, serializeDiscussion } from "../src/stage/discussion.ts";
 import { mediaStageTools } from "../src/stage/media-stage.ts";
 import { packContextIntoToolDescription } from "../src/stage/provider-relay.ts";
 import { describeChange, formatStoryIndex } from "../src/stage/story-history.ts";
-import { skillReadTool, stageTools, writeTools } from "../src/stage/tools.ts";
+import { skillReadTool, stageTools } from "../src/stage/tools.ts";
 import { createWorkspace, runWriteTool } from "../src/stage/workspace.ts";
 import { defaultState, formatRosterIndex, formatState } from "../src/state.ts";
-import { checkWriteGate } from "../src/tools/gate.ts";
 import { readLocalizedGlobalSlot, shippedSlotPrompt, type ShippedSlotName } from "../src/user-rules.ts";
 import type { CharacterCard, RpConfig } from "../src/types.ts";
 
@@ -53,7 +49,13 @@ const assertNoHan = (label: string, text: string) => {
 test("en full pipeline: shipped global .md templates switch automatically when unmodified and preserve custom edits", () => {
 	const dir = mkdtempSync(join(tmpdir(), "liyuan-i18n-slots-"));
 	try {
-		const slots: ShippedSlotName[] = ["SYSTEM.md", "APPEND_SYSTEM.md", "AGENT_APPEND_SYSTEM.md", "BTW_APPEND_SYSTEM.md"];
+		const slots: ShippedSlotName[] = [
+			"SYSTEM.md",
+			"APPEND_SYSTEM.md",
+			"AGENT_APPEND_SYSTEM.md",
+			"RP_WRITER.md",
+			"AGENT_WRITER.md",
+		];
 		setUiLocale("en");
 		for (const slot of slots) {
 			const enText = shippedSlotPrompt(slot, "en");
@@ -77,7 +79,7 @@ test("en full pipeline: shipped global .md templates switch automatically when u
 	}
 });
 
-test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit zero Chinese", () => {
+test("en full pipeline: roleplay / agent / scribe / preset / tools emit zero Chinese", () => {
 	setUiLocale("en");
 	try {
 		const card: CharacterCard = {
@@ -129,7 +131,6 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 			userRules: {
 				global: shippedSlotPrompt("APPEND_SYSTEM.md", "en"),
 				agent: shippedSlotPrompt("AGENT_APPEND_SYSTEM.md", "en"),
-				btw: shippedSlotPrompt("BTW_APPEND_SYSTEM.md", "en"),
 				card: "",
 			},
 			mcpTools: [{ name: "mcp__vision__analyze_image", description: "Inspect an image" }],
@@ -164,15 +165,6 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 		});
 		assertNoHan("buildStageInjection", inj);
 		assertNoHan("buildGreeting", buildGreeting(card, config));
-		assertNoHan(
-			"buildImportBlock",
-			buildImportBlock({
-				summary: "They met at dusk.",
-				recentTurns: [{ name: "Lyra", role: "assistant", text: "Welcome." }],
-				charName: "Lyra",
-				userName: "Alex",
-			}),
-		);
 
 		// 2. Agent mode & discussion compaction
 		assertNoHan(
@@ -216,34 +208,7 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 		assertNoHan("buildDiscussionSummaryPrompt.system", discPrompt.systemPrompt);
 		assertNoHan("buildDiscussionSummaryPrompt.user", discPrompt.userText);
 
-		// 3. Side assistant (/btw)
-		const btwTemplates = resolveBtwPersonaTemplates(undefined, "en");
-		assertNoHan("resolveBtwPersonaTemplates", JSON.stringify(btwTemplates));
-		const brief = buildBtwCardBrief({ card, userName: "Alex", userPersona: config.userPersona, macro: { charName: "Lyra", userName: "Alex" } });
-		assertNoHan("buildBtwCardBrief", brief);
-		assertNoHan(
-			"btwSystemPrompt",
-			btwSystemPrompt({
-				cwd: "/tmp/proj",
-				cardPath: config.card,
-				chatDir: "/tmp/proj/chat1",
-				cardBrief: brief,
-				macro: { charName: "Lyra", userName: "Alex" },
-			}),
-		);
-		assertNoHan(
-			"buildBtwStageBlock",
-			buildBtwStageBlock({
-				state,
-				rosterIndex: rosterIdx,
-				summary: "Recap text.",
-				history: [{ role: "user", text: "Hello" }, { role: "assistant", text: "Hi there." }],
-				charName: "Lyra",
-				userName: "Alex",
-			}),
-		);
-
-		// 4. Scribe / summary / alias / preset declaration
+		// 3. Scribe / summary / alias / preset declaration
 		const scribePrompt = buildScribeTurnPrompt({
 			state,
 			userText: "I check the lens.",
@@ -266,59 +231,10 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 		assertNoHan("buildRpSummaryPrompt.system", rpSum.systemPrompt);
 		assertNoHan("buildRpSummaryPrompt.user", rpSum.userText);
 
-		const aliasPrompt = buildLoreAliasPrompt([{ uid: 1, keys: ["astrolabe"], comment: "Astrolabe", excerpt: "A brass device." }]);
-		assertNoHan("buildLoreAliasPrompt.system", aliasPrompt.systemPrompt);
-		assertNoHan("buildLoreAliasPrompt.user", aliasPrompt.userText);
-
-		const declPrompt = buildDeclarePrompt(
-			[{ id: "p1", name: "Main", role: "system", where: "before", text: "Write vividly." }],
-			{ preset: "DemoPreset" },
-		);
-		assertNoHan("buildDeclarePrompt.system", declPrompt.systemPrompt);
-		assertNoHan("buildDeclarePrompt.user", declPrompt.userText);
-		const procPrompt = buildProcessPrompt(
-			[{ source: "block", id: "p1", name: "Main", role: "system", where: "before", text: "Write vividly." }],
-			{ preset: "DemoPreset" },
-		);
-		assertNoHan("buildProcessPrompt.system", procPrompt.systemPrompt);
-		assertNoHan("buildProcessPrompt.user", procPrompt.userText);
-		assertNoHan(
-			"declareTranslateReport",
-			declareTranslateReport(
-				{ name: "DemoPreset", entries: [], samplers: {}, raw: {} as never },
-				{
-					appendMarkdown: "",
-					agentsSection: "Rule",
-					lines: [{ identifier: "p1", name: "Main", chars: 10, action: "agents", station: "writing", note: "prose rule" }],
-					samplers: {},
-					usesLastUserMessage: [],
-					unsupportedMacros: [],
-				},
-				{ version: 1, preset: "DemoPreset", createdAt: "2026-11-21", entries: [] },
-				"assets/presets/demo.json",
-			),
-		);
-
 		// 5. All tool schemas & key receipts
 		const allTools = [
 			...stageTools("English", {
-				searchLore: () => [],
-				listLore: () => [],
-				fingerprint: (s) => s,
-				toggleLore: () => 0,
-				listBooks: () => ({ books: [], mounted: [] }),
-				mountBook: () => [],
-				createBook: () => null,
-				writeLore: () => null,
-				updateLore: () => null,
-				deleteLore: () => null,
 				searchMemory: async () => [],
-				addMemory: async () => ({ added: 0, total: 0, chunks: 0 }),
-				listMemory: () => [],
-				deleteMemory: () => false,
-				readMemory: () => undefined,
-				updateMemory: () => ({ ref: "x", version: "1", text: "" }),
-				readCard: () => card,
 				loadWorldline: () => ({ saves: [], currentSaveId: null }),
 				storeSave: () => null,
 				loadPanels: () => ({}),
@@ -328,10 +244,10 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 				formatState,
 			}),
 			skillReadTool("English", [{ name: "dice", description: "Roll dice" }]),
-			...writeTools("English"),
+			AGENT_ASK_TOOL,
+			AGENT_SCREENSHOT_TOOL,
 			...mediaStageTools("English", { tts: true }),
 			...authoringTools("English", {
-				readCard: () => card,
 				createCard: () => null,
 				listCards: () => ({ cards: [], current: "" }),
 				project: async () => ({}),
@@ -344,10 +260,6 @@ test("en full pipeline: roleplay / agent / btw / scribe / preset / tools emit ze
 		assertNoHan("runWriteTool(draft_write)", `${wr.text} | ${wr.activity ?? ""}`);
 		const badEdit = applyDraftEdits("Stars glowed.", [{ old: "nonexistent", new: "x" }]);
 		assertNoHan("applyDraftEdits error", badEdit.details.join("\n"));
-
-		const gateRes = checkWriteGate({ toolName: "memory_add", lastUserText: "hello", creationMode: "ask" });
-		assert.equal(gateRes.allow, false);
-		if (!gateRes.allow) assertNoHan("checkWriteGate", gateRes.reason);
 
 		const scope = sandboxScope("/tmp/liyuan", { card: "cards/lyra/card.json" });
 		const verdict = sandboxVerdict("bash", { command: "echo hi" }, scope, { dirs: [], bashAllow: [] });

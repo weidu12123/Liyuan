@@ -89,10 +89,9 @@ for (const f of fs.readdirSync(path.join(root, ".liyuan", "extensions"))) {
 	}
 }
 
-// 种子源资产：提示词槽位底座、内置技能、默认卡（只带 default_*，绝不带社区/私人卡）
-// 槽位底座＝assets 根下的 *.md（SYSTEM.md / APPEND_SYSTEM.md / AUTHORING.md…），按规则整取：
-// 它们是模块按 import.meta.url 直接读的产品文件，**漏一个就是一个 ENOENT**——1.6.0 桌面版
-// 漏了 AUTHORING.md，工作模式提示词读不到，每一拍开演都失败。加槽位文件不必再来这里改名单。
+// 种子源资产：提示词槽位底座、内置预设/技能、品牌图、默认卡（只带 default_*，绝不带社区/私人卡）
+// 槽位底座＝assets 根下的 *.md/*.txt（SYSTEM.md / APPEND_SYSTEM.md / AGENT_APPEND_SYSTEM.md…），按规则整取：
+// 它们是模块按 import.meta.url 直接读的产品文件，漏一个就是一个 ENOENT；加槽位文件不必再来这里改名单。
 const promptSlots = fs.readdirSync(path.join(root, "assets"), { withFileTypes: true })
 	.filter((e) => e.isFile() && (e.name.endsWith(".md") || e.name.endsWith(".txt")))
 	.map((e) => e.name);
@@ -100,7 +99,12 @@ for (const f of promptSlots) {
 	copyFile(path.join(root, "assets", f), path.join(appDir, "assets", f));
 	total++;
 }
-total += copyTree(path.join(root, "assets", "skills"), path.join(appDir, "assets", "skills"));
+for (const assetDir of ["skills", "brand"]) {
+	const srcDir = path.join(root, "assets", assetDir);
+	if (fs.existsSync(srcDir)) {
+		total += copyTree(srcDir, path.join(appDir, "assets", assetDir));
+	}
+}
 for (const f of fs.readdirSync(path.join(root, "assets", "cards"))) {
 	if (f.startsWith("default_") && f.endsWith(".json")) {
 		copyFile(path.join(root, "assets", "cards", f), path.join(appDir, "assets", "cards", f));
@@ -199,6 +203,21 @@ const mustExist = [
 	"node_modules/@modelcontextprotocol/sdk",
 	"node_modules/electron-updater",
 	"node_modules/@liyuan/agent-runtime/package.json",
+	"assets/RP_WRITER.md",
+	"assets/RP_WRITER.en.md",
+	"assets/AGENT_WRITER.md",
+	"assets/AGENT_WRITER.en.md",
+	"assets/skills/card-authoring/SKILL.md",
+	"assets/skills/card-authoring/SKILL.en.md",
+	"assets/skills/liyuan-guide/SKILL.md",
+	"assets/skills/liyuan-guide/SKILL.en.md",
+	"assets/skills/rp-scene-analysis/SKILL.md",
+	"assets/skills/rp-scene-analysis/SKILL.en.md",
+	"assets/skills/rp-scene-analysis-user/SKILL.md",
+	"assets/skills/rp-scene-analysis-user/SKILL.en.md",
+	"assets/skills/scene-character-analysis/SKILL.md",
+	"assets/skills/scene-character-analysis/SKILL.en.md",
+	"assets/skills/scene-character-analysis/references/more-examples.en.md",
 ];
 for (const rel of mustExist) {
 	if (!fs.existsSync(path.join(appDir, rel))) die(`缺件：${rel}（桌面版会启动失败）`);
@@ -224,12 +243,14 @@ const mustAbsent = [
 	".liyuan-mcp.json",
 	".liyuan/settings.json",
 	".liyuan-cache",
+	".liyuan-global",
 	".liyuan-media",
 	".liyuan-memory",
 	".liyuan-state",
 	".liyuan-uploads",
 	"assets/personas",
 	"downloads",
+	"exports",
 	"CLAUDE.md",
 	"AGENTS.md",
 	"start.bat",

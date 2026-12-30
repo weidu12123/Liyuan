@@ -73,10 +73,12 @@ export interface MemoryConfig {
 export interface MemoryChunkMeta {
 	sessionId?: string;
 	card?: string;
-	source?: "narrative" | "import" | "manual" | "archive";
+	source?: "narrative" | "story" | "import" | "manual" | "archive";
 	title?: string;
-	/** 导入文件名 */
+	/** 导入文件名或 story/*.md 文件名 */
 	fileName?: string;
+	/** story/*.md 同步时的内容 SHA256 */
+	sha256?: string;
 	/** 写入时的嵌入模式，检索时混用会质量差 */
 	embedMode?: EmbedMode;
 	embedModel?: string;

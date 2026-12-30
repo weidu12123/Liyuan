@@ -19,33 +19,18 @@ import {
 	isInternalChatWorkspacePath,
 	listChatMarkdownAssets,
 } from "./cardspace.ts";
-import {
-	loadPresetDoc,
-	patchPresetRaw,
-	presetDocView,
-	type PresetBlockView,
-	type PresetDoc,
-	type PresetPatch,
-} from "./preset-doc.ts";
+import { isV3WorkspaceRoot } from "./paths.ts";
 import { createMacroEnv, evalPresetMacros } from "./preset-macro.ts";
 import { createEjsContext, evalEjsTemplate, getEjsSyntaxErrorInfo } from "./ejs-engine.ts";
 import { loadStageMaterials } from "./stage/materials.ts";
-import {
-	presetDeclarationPath,
-	stripPresetEntries,
-	translatePresetWithDeclarationAsync,
-	type PresetDeclaration,
-} from "./preset-declare.ts";
-import { parsePromptEntries, renderForModel } from "./prompt-entries.ts";
 import { applyRelayPayload, type RelayModelLike } from "./stage/provider-relay.ts";
-import { extractPresetRelayMeta } from "./stage/preset-relay-meta.ts";
 import {
 	applyHistoryInjections,
 	buildStageInjection,
 	buildStageSystemPrompt,
 	formatLoreIndex,
 } from "./stage/assemble.ts";
-import { constantLoreOf } from "./stage/materials.ts";
+import { constantLoreOf, partitionConstantLore } from "./stage/materials.ts";
 import { scanEntries } from "./lorebook.ts";
 import { defaultState } from "./state.ts";
 import type { LorebookEntry, RpConfig, WorldState } from "./types.ts";
@@ -202,28 +187,7 @@ export interface ScriptApiHost {
 		current: { provider: string; id: string; name?: string; thinkingLevel?: string } | null;
 		models: Array<{ provider: string; id: string; name?: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number }>;
 	};
-	getPresetHost?(): ScriptPresetHost;
 	notify(level: "info" | "warning" | "error", text: string): void;
-}
-
-export interface ScriptPresetSnapshot {
-	file: string | null;
-	name: string;
-	kind: "st" | "rp";
-	dirty: boolean;
-	samplers: Record<string, number>;
-	blocks: PresetBlockView[];
-	raw: Record<string, unknown>;
-}
-
-export interface ScriptPresetHost {
-	list(): { active: string | null; presets: Array<{ file: string; name: string }> };
-	get(name?: string): ScriptPresetSnapshot | null;
-	update(input: { target: "draft" | "save"; patch: PresetPatch }): Promise<{
-		snapshot: ScriptPresetSnapshot;
-		added: string[];
-		refreshed: boolean;
-	}>;
 }
 
 export const SCRIPT_API_CAPABILITIES = [
@@ -252,7 +216,6 @@ export const SCRIPT_API_CAPABILITIES = [
 	"lorebooks.mount",
 	"preset.list",
 	"preset.get",
-	"preset.update",
 	"preset.preview",
 	"project.files.list",
 	"project.files.read",
@@ -346,12 +309,19 @@ function scriptDataFilePath(
 		return join(dir, `${sanitizeScopeId(nameKey, "default")}.json`);
 	}
 	if (scope === "character") {
+		if (chatDir && isV3WorkspaceRoot(chatDir)) {
+			const dir = join(chatDir, ".liyuan", "state", "script-data");
+			if (ensureDir) mkdirSync(dir, { recursive: true });
+			return join(dir, "_character.json");
+		}
 		const dir = join(cwd, ".liyuan-state", "script-data", "character");
 		if (ensureDir) mkdirSync(dir, { recursive: true });
 		return join(dir, `${sanitizeScopeId(target.card || scriptId, "card")}.json`);
 	}
 	const baseDir = chatDir
-		? join(chatDir, CHAT_SCRIPT_DATA_DIR)
+		? isV3WorkspaceRoot(chatDir)
+			? join(chatDir, ".liyuan", "state", "script-data")
+			: join(chatDir, CHAT_SCRIPT_DATA_DIR)
 		: join(cwd, ".liyuan-state", "script-data", sanitizeScopeId(target.sessionId, "session"));
 	if (ensureDir) mkdirSync(baseDir, { recursive: true });
 	const fileKey =
@@ -361,44 +331,6 @@ function scriptDataFilePath(
 				? "_messages"
 				: sanitizeScopeId(scriptId, "default");
 	return join(baseDir, `${fileKey}.json`);
-}
-
-export function readScriptScopeVarsSync(
-	cwd: string,
-	chatDir: string | null,
-	sessionId: string,
-	card: string,
-	scope: "global" | "chat" | "character" | "preset",
-	presetName?: string,
-): Record<string, unknown> {
-	const target: ScriptTargetDescriptor = { sessionId, chatDir, card, mode: "roleplay", streaming: false };
-	const file = scriptDataFilePath(cwd, chatDir, target, scope, scope, presetName, false);
-	return readScriptScopeData(file, scope).data;
-}
-
-export function writeScriptScopeVarUpdatesSync(
-	cwd: string,
-	chatDir: string | null,
-	sessionId: string,
-	card: string,
-	scope: "global" | "chat",
-	updates: Record<string, string>,
-	presetName?: string,
-): void {
-	const entries = Object.entries(updates);
-	if (entries.length === 0) return;
-	const target: ScriptTargetDescriptor = { sessionId, chatDir, card, mode: "roleplay", streaming: false };
-	const file = scriptDataFilePath(cwd, chatDir, target, scope, scope, presetName, true);
-	const cur = readScriptScopeData(file, scope);
-	const nextData = { ...cur.data };
-	let changed = false;
-	for (const [k, v] of entries) {
-		if (nextData[k] !== v) {
-			nextData[k] = v;
-			changed = true;
-		}
-	}
-	if (changed) writeScriptDataFile(file, nextData, cur.version);
 }
 
 /** 读取脚本作用域数据：对 global/preset 在主文件尚未生成时兼容旧版 default.json */
@@ -446,111 +378,6 @@ function writeScriptDataFile(file: string, nextData: Record<string, unknown>, pr
 	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, `${JSON.stringify(next, null, "\t")}\n`, "utf8");
 	return next;
-}
-
-function createDefaultPresetHost(cwd: string, getConfig: () => RpConfig): ScriptPresetHost {
-	const nameFrom = (file: string): string => {
-		const base = file.replace(/\\/g, "/").split("/").pop() ?? file;
-		return base.replace(/\.json$/i, "") || "preset";
-	};
-	const overrideFile = () => join(cwd, ".liyuan", "preset-override.json");
-	const presetsRoot = () => join(cwd, "assets", "presets");
-	const list = () => {
-		const cfg = getConfig();
-		const out: Array<{ file: string; name: string }> = [];
-		const legacy = join(cwd, "liyuan-preset.json");
-		if (existsSync(legacy)) {
-			try {
-				JSON.parse(readFileSync(legacy, "utf8"));
-				out.push({ file: "liyuan-preset.json", name: nameFrom("liyuan-preset.json") });
-			} catch {
-				/* ignore */
-			}
-		}
-		const dir = presetsRoot();
-		if (existsSync(dir)) {
-			for (const f of readdirSync(dir)) {
-				if (!f.endsWith(".json")) continue;
-				try {
-					JSON.parse(readFileSync(join(dir, f), "utf8"));
-					out.push({ file: `assets/presets/${f}`, name: nameFrom(f) });
-				} catch {
-					/* ignore */
-				}
-			}
-		}
-		return { active: cfg.preset ?? null, presets: out };
-	};
-	const toSnap = (file: string | null, doc: PresetDoc, dirty: boolean): ScriptPresetSnapshot => ({
-		file,
-		name: doc.name,
-		kind: doc.kind,
-		dirty,
-		samplers: doc.samplers,
-		blocks: presetDocView(doc, { full: true }),
-		raw: doc.raw,
-	});
-	const get = (name?: string): ScriptPresetSnapshot | null => {
-		const cfg = getConfig();
-		const wanted = typeof name === "string" ? name.trim() : "";
-		if (!wanted || wanted === "in_use") {
-			if (!cfg.preset) return null;
-			const ovr = overrideFile();
-			if (existsSync(ovr)) {
-				try {
-					const doc = loadPresetDoc(JSON.parse(readFileSync(ovr, "utf8")), nameFrom(cfg.preset));
-					return toSnap(cfg.preset, doc, true);
-				} catch {
-					/* fall through */
-				}
-			}
-			const abs = isAbsolute(cfg.preset) ? cfg.preset : join(cwd, cfg.preset);
-			if (!existsSync(abs)) return null;
-			try {
-				const doc = loadPresetDoc(JSON.parse(readFileSync(abs, "utf8")), nameFrom(cfg.preset));
-				return toSnap(cfg.preset, doc, false);
-			} catch {
-				return null;
-			}
-		}
-		const all = list().presets;
-		const hit = all.find((p) => p.file === wanted || p.name === wanted || nameFrom(p.file) === nameFrom(wanted));
-		if (!hit) return null;
-		const abs = join(cwd, hit.file);
-		if (!existsSync(abs)) return null;
-		try {
-			const doc = loadPresetDoc(JSON.parse(readFileSync(abs, "utf8")), hit.name);
-			return toSnap(hit.file, doc, cfg.preset === hit.file && existsSync(overrideFile()));
-		} catch {
-			return null;
-		}
-	};
-	const update = async ({ target, patch }: { target: "draft" | "save"; patch: PresetPatch }) => {
-		const cfg = getConfig();
-		if (!cfg.preset) throw new Error("当前未配置预设文件");
-		const cur = get("in_use");
-		if (!cur) throw new Error(`预设文件不存在：${cfg.preset}`);
-		const curDoc = loadPresetDoc(cur.raw, cur.name);
-		const beforeIds = new Set(cur.blocks.map((b) => b.id));
-		const nextRaw = patchPresetRaw(curDoc, patch);
-		const nextDoc = loadPresetDoc(nextRaw, cur.name);
-		const added = presetDocView(nextDoc)
-			.map((b) => b.id)
-			.filter((id) => !beforeIds.has(id));
-		const ovr = overrideFile();
-		if (target === "save") {
-			const abs = isAbsolute(cfg.preset) ? cfg.preset : join(cwd, cfg.preset);
-			if (!insideRealPath(cwd, abs)) throw new Error("非法预设路径");
-			mkdirSync(dirname(abs), { recursive: true });
-			writeFileSync(abs, `${JSON.stringify(nextRaw, null, "\t")}\n`, "utf8");
-			if (existsSync(ovr)) unlinkSync(ovr);
-			return { snapshot: toSnap(cfg.preset, nextDoc, false), added, refreshed: false };
-		}
-		mkdirSync(dirname(ovr), { recursive: true });
-		writeFileSync(ovr, `${JSON.stringify(nextRaw, null, "\t")}\n`, "utf8");
-		return { snapshot: toSnap(cfg.preset, nextDoc, true), added, refreshed: false };
-	};
-	return { list, get, update };
 }
 
 export class ScriptApiService {
@@ -661,7 +488,7 @@ export class ScriptApiService {
 							...target,
 							cardMeta,
 							mountedLorebooks: cfg.lorebooks ?? [],
-							preset: cfg.preset ?? null,
+							preset: null,
 							capabilities: SCRIPT_API_CAPABILITIES,
 						},
 					};
@@ -891,7 +718,7 @@ export class ScriptApiService {
 							: scriptId;
 					const presetName = typeof params.presetName === "string" && params.presetName.trim()
 						? params.presetName.trim()
-						: this.#host.getConfig().preset;
+						: undefined;
 					const file = scriptDataFilePath(this.#host.cwd, this.#host.getCurrentChatDir(), target, scope, effId, presetName);
 					const stored = readScriptScopeData(file, scope);
 					const key = typeof params.key === "string" && params.key.trim() ? params.key.trim() : undefined;
@@ -926,7 +753,7 @@ export class ScriptApiService {
 							: scriptId;
 					const presetName = typeof params.presetName === "string" && params.presetName.trim()
 						? params.presetName.trim()
-						: this.#host.getConfig().preset;
+						: undefined;
 					const file = scriptDataFilePath(this.#host.cwd, this.#host.getCurrentChatDir(), target, scope, effId, presetName);
 					const cur = readScriptScopeData(file, scope);
 					if (typeof params.expectedVersion === "number" && params.expectedVersion !== cur.version) {
@@ -984,7 +811,7 @@ export class ScriptApiService {
 							: scriptId;
 					const presetName = typeof params.presetName === "string" && params.presetName.trim()
 						? params.presetName.trim()
-						: this.#host.getConfig().preset;
+						: undefined;
 					const file = scriptDataFilePath(this.#host.cwd, this.#host.getCurrentChatDir(), target, scope, effId, presetName);
 					const cur = readScriptScopeData(file, scope);
 					const key = typeof params.key === "string" && params.key.trim() ? params.key.trim() : undefined;
@@ -2040,7 +1867,7 @@ export class ScriptApiService {
 						allLoreEntries,
 						charName: target.charName,
 						userName: target.userName,
-						chatId: target.chatId,
+						chatId: target.chatId ?? undefined,
 						messages: msgs,
 						extra,
 					});
@@ -2077,120 +1904,31 @@ export class ScriptApiService {
 				}
 
 				case "preset.list": {
-					const presetHost = this.#host.getPresetHost?.() ?? createDefaultPresetHost(this.#host.cwd, () => this.#host.getConfig());
 					return {
 						ok: true,
 						action,
 						requestId,
 						status: "completed",
 						target: this.#host.getTarget(),
-						result: presetHost.list(),
+						result: { active: null, presets: [] },
 					};
 				}
 
 				case "preset.get": {
-					const presetHost = this.#host.getPresetHost?.() ?? createDefaultPresetHost(this.#host.cwd, () => this.#host.getConfig());
-					const name = typeof params.name === "string" ? params.name : undefined;
-					const includeRaw = params.includeRaw === true;
-					const snap = presetHost.get(name);
-					if (!snap) {
-						return {
-							ok: false,
-							action,
-							requestId,
-							target: this.#host.getTarget(),
-							error: {
-								code: "not_found",
-								message: name && name !== "in_use" ? `未找到预设：${name}` : "当前未配置预设或预设文件不存在",
-							},
-						};
-					}
-					const { raw, ...rest } = snap;
 					return {
-						ok: true,
+						ok: false,
 						action,
 						requestId,
-						status: "completed",
 						target: this.#host.getTarget(),
-						result: includeRaw ? { ...rest, raw } : rest,
-					};
-				}
-
-				case "preset.update": {
-					if (this.#host.getTarget().streaming) {
-						return {
-							ok: false,
-							action,
-							requestId,
-							target: this.#host.getTarget(),
-							error: { code: "busy", message: "正在生成回复，请等待完成或先停止后再修改预设" },
-						};
-					}
-					const patchRaw =
-						params.patch && typeof params.patch === "object" && !Array.isArray(params.patch)
-							? (params.patch as PresetPatch)
-							: (params as PresetPatch);
-					const hasPatchContent =
-						Array.isArray(patchRaw.blocks) ||
-						Array.isArray(patchRaw.add) ||
-						Array.isArray(patchRaw.order) ||
-						Array.isArray(patchRaw.prompts) ||
-						(patchRaw.samplers && typeof patchRaw.samplers === "object") ||
-						(patchRaw.extensionsPatch && typeof patchRaw.extensionsPatch === "object");
-					if (!hasPatchContent) {
-						return {
-							ok: false,
-							action,
-							requestId,
-							target: this.#host.getTarget(),
-							error: { code: "invalid_input", message: "preset.update 至少需提供 blocks / order / prompts / samplers / add / extensionsPatch 之一" },
-						};
-					}
-					const presetHost = this.#host.getPresetHost?.() ?? createDefaultPresetHost(this.#host.cwd, () => this.#host.getConfig());
-					if (!presetHost.get("in_use")) {
-						return {
-							ok: false,
-							action,
-							requestId,
-							target: this.#host.getTarget(),
-							error: { code: "not_found", message: "当前未配置活动预设" },
-						};
-					}
-					const targetMode = params.target === "save" ? "save" : "draft";
-					const updated = await presetHost.update({ target: targetMode, patch: patchRaw });
-					const { raw: _raw, ...snapRest } = updated.snapshot;
-					return {
-						ok: true,
-						action,
-						requestId,
-						status: updated.refreshed ? "refreshed" : "committed",
-						target: this.#host.getTarget(),
-						result: {
-							...snapRest,
-							added: updated.added,
-							...(params.includeRaw === true ? { raw: updated.snapshot.raw } : {}),
+						error: {
+							code: "not_found",
+							message: "当前未启用旧原生预设体系",
 						},
 					};
 				}
 
 				case "preset.preview": {
 					const materials = loadStageMaterials(this.#host.cwd);
-					const presetHost = this.#host.getPresetHost?.() ?? createDefaultPresetHost(this.#host.cwd, () => this.#host.getConfig());
-					const requestedName = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
-					let previewPresetDoc = materials.presetDoc;
-					if (requestedName && requestedName !== "in_use") {
-						const snap = presetHost.get(requestedName);
-						if (!snap) {
-							return {
-								ok: false,
-								action,
-								requestId,
-								target: this.#host.getTarget(),
-								error: { code: "not_found", message: `未找到预设：${requestedName}` },
-							};
-						}
-						previewPresetDoc = loadPresetDoc(snap.raw, snap.name);
-					}
 					const target = this.#host.getTarget();
 					const userText = typeof params.userText === "string" ? params.userText : "";
 					const macroCtx = { charName: materials.card.name, userName: materials.config.userName };
@@ -2216,61 +1954,18 @@ export class ScriptApiService {
 					const windowText = baseHistory.slice(-Math.max(1, materials.config.scanDepth)).map((m) => m.text).join("\n");
 					const activated = scanEntries(materials.entries, windowText, materials.config.maxLoreInjections);
 
-					const relayMeta = extractPresetRelayMeta(previewPresetDoc);
-					let effUserRules = materials.userRules;
-					let effCardAgents = materials.cardAgents;
-					let presetActive = 0;
-					let presetDisabled = 0;
+					const effUserRules = materials.userRules;
 
-					if (previewPresetDoc) {
-						const syncedInCard =
-							(!requestedName || requestedName === "in_use") &&
-							(parsePromptEntries(materials.userRules.card).some((e) => e.source?.kind === "preset") ||
-								parsePromptEntries(materials.cardAgentsRaw ?? "").some((e) => e.source?.kind === "preset"));
-						if (!syncedInCard) {
-							const declAbs = presetDeclarationPath(this.#host.cwd, previewPresetDoc.name);
-							let stored: PresetDeclaration | null = null;
-							if (existsSync(declAbs)) {
-								try {
-									stored = JSON.parse(readFileSync(declAbs, "utf8")) as PresetDeclaration;
-								} catch {
-									stored = null;
-								}
-							}
-							const decl: PresetDeclaration = stored ?? {
-								version: 1,
-								preset: previewPresetDoc.name,
-								createdAt: new Date().toISOString(),
-								entries: [],
-							};
-							const translated = await translatePresetWithDeclarationAsync(previewPresetDoc, decl, macroCtx);
-							presetActive = translated.lines.filter((l) => l.action === "append" || l.action === "agents").length;
-							presetDisabled = translated.lines.filter((l) => l.action === "disabled").length;
-							effUserRules = {
-								...materials.userRules,
-								card: [stripPresetEntries(materials.userRules.card), renderForModel(translated.appendMarkdown)]
-									.filter((s) => s.trim())
-									.join("\n\n"),
-							};
-							effCardAgents = [stripPresetEntries(materials.cardAgents), renderForModel(translated.agentsSection)]
-								.filter((s) => s.trim())
-								.join("\n\n");
-						} else {
-							const allPresetEntries = [
-								...parsePromptEntries(materials.userRules.card).filter((e) => e.source?.kind === "preset"),
-								...parsePromptEntries(materials.cardAgentsRaw ?? "").filter((e) => e.source?.kind === "preset"),
-							];
-							presetActive = allPresetEntries.filter((e) => e.enabled).length;
-							presetDisabled = allPresetEntries.filter((e) => !e.enabled).length;
-						}
-					}
-
+					const constantInline = partitionConstantLore(
+						constantLoreOf(materials),
+						materials.constantLoreMode ?? "auto",
+					).inline;
 					const systemPrompt = buildStageSystemPrompt({
 						card: materials.card,
 						config: materials.config,
-						constantLore: constantLoreOf(materials),
+						constantLore: constantInline,
 						userRules: effUserRules,
-						cardAgents: effCardAgents,
+						cardAgents: "",
 						tools: true,
 					});
 					const injection = buildStageInjection({
@@ -2278,7 +1973,7 @@ export class ScriptApiService {
 						activatedLore: activated,
 						card: materials.card,
 						config: materials.config,
-						cardAgentsActive: effCardAgents.trim().length > 0,
+						cardAgentsActive: false,
 						loreIndex: formatLoreIndex(materials.entries),
 					});
 					const endsWithUser = baseHistory[baseHistory.length - 1]?.role === "user";
@@ -2316,18 +2011,18 @@ export class ScriptApiService {
 							};
 						}
 						const basePolicy = materials.config.relayPolicy ?? {};
-						const simPolicy = {
+						const simPolicy: import("./types.ts").RelayPolicyConfig = {
 							...basePolicy,
 							...(params.contextPackMode === "off" ||
 							params.contextPackMode === "auto" ||
 							params.contextPackMode === "tool-desc"
-								? { contextPackMode: params.contextPackMode }
+								? { contextPackMode: params.contextPackMode as "off" | "auto" | "tool-desc" }
 								: {}),
 							...(params.antiRouteShield === "off" ||
 							params.antiRouteShield === "head" ||
 							params.antiRouteShield === "deep" ||
 							params.antiRouteShield === "scramble"
-								? { antiRouteShield: params.antiRouteShield }
+								? { antiRouteShield: params.antiRouteShield as "off" | "head" | "deep" | "scramble" }
 								: {}),
 							...(typeof params.googleSafetyOnOpenAi === "boolean"
 								? { googleSafetyOnOpenAi: params.googleSafetyOnOpenAi }
@@ -2336,15 +2031,15 @@ export class ScriptApiService {
 						simulatedPayload =
 							applyRelayPayload(rawReq, simModel, {
 								policy: simPolicy,
-								presetMeta: relayMeta,
 							}) ?? rawReq;
 					}
 
-					const simTools = simulatedPayload
+					type SimToolLike = { name?: unknown; function?: { name?: unknown; description?: unknown }; description?: unknown };
+					const simTools: SimToolLike[] = simulatedPayload
 						? Array.isArray(simulatedPayload.tools)
-							? (simulatedPayload.tools as Array<{ name?: unknown; function?: { name?: unknown; description?: unknown }; description?: unknown }>)
+							? (simulatedPayload.tools as SimToolLike[])
 							: Array.isArray((simulatedPayload.config as { tools?: unknown[] } | undefined)?.tools)
-								? (((simulatedPayload.config as { tools?: Array<{ functionDeclarations?: Array<{ name?: unknown; description?: unknown }> }> }).tools ?? []).flatMap((g) => g.functionDeclarations ?? []))
+								? (((simulatedPayload.config as { tools?: Array<{ functionDeclarations?: SimToolLike[] }> }).tools ?? []).flatMap((g) => g.functionDeclarations ?? []))
 								: []
 						: [];
 					const carrier = simTools.find((t) => (t.function?.name ?? t.name) === "liyuan_context_reference");
@@ -2375,14 +2070,13 @@ export class ScriptApiService {
 						status: "completed",
 						target,
 						result: {
-							preset: previewPresetDoc?.name ?? null,
+							preset: null,
 							systemPrompt,
 							messages,
-							samplers: previewPresetDoc?.samplers ?? materials.config.samplers ?? null,
-							relayMeta,
+							samplers: materials.config.samplers ?? null,
 							...(simulatedPayload ? { simulatedPayload } : {}),
 							...(relayStats ? { relayStats } : {}),
-							stats: { mode: "markdown-declared", activeEntries: presetActive, disabledEntries: presetDisabled },
+							stats: { mode: "none", activeEntries: 0, disabledEntries: 0 },
 						},
 					};
 				}

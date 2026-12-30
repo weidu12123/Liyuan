@@ -13,8 +13,13 @@ import { dirname, join, resolve, sep } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
 const EOCD_SIG = 0x06054b50;
+const ZIP64_EOCD_SIG = 0x06064b50;
+const ZIP64_LOCATOR_SIG = 0x07064b50;
 const CEN_SIG = 0x02014b50;
 const LOC_SIG = 0x04034b50;
+const MAX_ZIP_ENTRIES = 50_000;
+const MAX_EXTRACT_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GiB 解压总上限（防 ZIP 炸弹）
+const MAX_EXTRACT_ENTRY_BYTES = 512 * 1024 * 1024; // 单文件 512 MiB 上限
 
 interface ZipEntryInfo {
 	name: string;
@@ -41,24 +46,61 @@ function findEocd(buf: Buffer): number {
 
 function readCentralDirectory(buf: Buffer): CenEntry[] {
 	const eocd = findEocd(buf);
-	const count = buf.readUInt16LE(eocd + 10);
-	const cenOffset = buf.readUInt32LE(eocd + 16);
+	let count = buf.readUInt16LE(eocd + 10);
+	let cenOffset = buf.readUInt32LE(eocd + 16);
+	// 支持标准 ZIP64 EOCD Locator + ZIP64 EOCD（突破 65,535 条目或 4GB 偏移限制）
+	if (eocd >= 20 && buf.readUInt32LE(eocd - 20) === ZIP64_LOCATOR_SIG) {
+		const z64Off = Number(buf.readBigUInt64LE(eocd - 12));
+		if (z64Off >= 0 && z64Off + 56 <= buf.length && buf.readUInt32LE(z64Off) === ZIP64_EOCD_SIG) {
+			count = Number(buf.readBigUInt64LE(z64Off + 32));
+			cenOffset = Number(buf.readBigUInt64LE(z64Off + 48));
+		}
+	}
+	if (count > MAX_ZIP_ENTRIES) throw new Error(`zip 条目数超过安全上限（${count}）`);
+	if (cenOffset < 0 || cenOffset > buf.length) throw new Error("中央目录偏移越界");
 	const entries: CenEntry[] = [];
 	let p = cenOffset;
 	for (let i = 0; i < count; i++) {
-		if (buf.readUInt32LE(p) !== CEN_SIG) throw new Error("中央目录损坏");
+		if (p + 46 > buf.length || buf.readUInt32LE(p) !== CEN_SIG) throw new Error("中央目录损坏");
 		const method = buf.readUInt16LE(p + 10);
-		const compressedSize = buf.readUInt32LE(p + 20);
-		const size = buf.readUInt32LE(p + 24);
+		let compressedSize = buf.readUInt32LE(p + 20);
+		let size = buf.readUInt32LE(p + 24);
 		const nameLen = buf.readUInt16LE(p + 28);
 		const extraLen = buf.readUInt16LE(p + 30);
 		const commentLen = buf.readUInt16LE(p + 32);
 		const externalAttr = buf.readUInt32LE(p + 38);
-		const localOffset = buf.readUInt32LE(p + 42);
+		let localOffset = buf.readUInt32LE(p + 42);
 		const flags = buf.readUInt16LE(p + 8);
 		// bit 11 = UTF-8 名；pack 脚本恒置位。非 UTF-8 也按 utf8 解（我们只吃自己的包）
 		void flags;
-		const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8");
+		if (p + 46 + nameLen + extraLen + commentLen > buf.length) throw new Error("中央目录条目截断");
+		const rawName = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8");
+		const name = rawName.replace(/\\/g, "/");
+		if (extraLen >= 4 && (size === 0xffffffff || compressedSize === 0xffffffff || localOffset === 0xffffffff)) {
+			let ep = p + 46 + nameLen;
+			const end = ep + extraLen;
+			while (ep + 4 <= end) {
+				const headerId = buf.readUInt16LE(ep);
+				const dataSize = buf.readUInt16LE(ep + 2);
+				ep += 4;
+				if (headerId === 0x0001 && ep + dataSize <= end) {
+					let fp = ep;
+					if (size === 0xffffffff && fp + 8 <= ep + dataSize) {
+						size = Number(buf.readBigUInt64LE(fp));
+						fp += 8;
+					}
+					if (compressedSize === 0xffffffff && fp + 8 <= ep + dataSize) {
+						compressedSize = Number(buf.readBigUInt64LE(fp));
+						fp += 8;
+					}
+					if (localOffset === 0xffffffff && fp + 8 <= ep + dataSize) {
+						localOffset = Number(buf.readBigUInt64LE(fp));
+					}
+					break;
+				}
+				ep += dataSize;
+			}
+		}
 		const mode = (externalAttr >>> 16) & 0o7777;
 		entries.push({
 			name,
@@ -74,15 +116,18 @@ function readCentralDirectory(buf: Buffer): CenEntry[] {
 	return entries;
 }
 
-function entryData(buf: Buffer, e: CenEntry): Buffer {
+function entryData(buf: Buffer, e: CenEntry, maxEntryBytes = MAX_EXTRACT_ENTRY_BYTES): Buffer {
 	const p = e.localOffset;
-	if (buf.readUInt32LE(p) !== LOC_SIG) throw new Error(`local header 损坏：${e.name}`);
+	if (p < 0 || p + 30 > buf.length || buf.readUInt32LE(p) !== LOC_SIG) throw new Error(`local header 损坏：${e.name}`);
 	const nameLen = buf.readUInt16LE(p + 26);
 	const extraLen = buf.readUInt16LE(p + 28);
 	const start = p + 30 + nameLen + extraLen;
+	if (start < 0 || start + e.compressedSize > buf.length) throw new Error(`条目数据截断：${e.name}`);
+	const limit = Math.min(MAX_EXTRACT_ENTRY_BYTES, Math.max(1, maxEntryBytes));
+	if (e.size > limit) throw new Error(`单文件解压尺寸超过安全上限：${e.name}`);
 	const raw = buf.subarray(start, start + e.compressedSize);
 	if (e.method === 0) return Buffer.from(raw);
-	if (e.method === 8) return inflateRawSync(raw);
+	if (e.method === 8) return inflateRawSync(raw, { maxOutputLength: limit });
 	throw new Error(`不支持的压缩方法 ${e.method}：${e.name}`);
 }
 
@@ -99,7 +144,12 @@ export function extractZipFile(zipPath: string, destDir: string): void {
 	const buf = readFileSync(zipPath);
 	const entries = readCentralDirectory(buf);
 	const root = resolve(destDir);
+	let totalBytes = 0;
 	for (const e of entries) {
+		const norm = e.name.replace(/\\/g, "/");
+		if (norm.includes("\0") || /^[a-zA-Z]:/.test(norm) || norm.split("/").some((seg) => seg === "..")) {
+			throw new Error(`zip 条目路径越界：${e.name}`);
+		}
 		const target = resolve(join(root, e.name));
 		if (target !== root && !target.startsWith(root + sep)) {
 			throw new Error(`zip 条目路径越界：${e.name}`);
@@ -107,6 +157,13 @@ export function extractZipFile(zipPath: string, destDir: string): void {
 		if (e.isDir) {
 			mkdirSync(target, { recursive: true });
 			continue;
+		}
+		if (target === root) {
+			throw new Error(`zip 文件条目路径非法：${e.name}`);
+		}
+		totalBytes += e.size;
+		if (totalBytes > MAX_EXTRACT_TOTAL_BYTES) {
+			throw new Error("zip 解压总尺寸超过安全上限");
 		}
 		mkdirSync(dirname(target), { recursive: true });
 		const data = entryData(buf, e);

@@ -130,7 +130,13 @@ export function mergeModelEntries(existing: AgentModelEntry[] | undefined, incom
 	const prev = new Map((existing ?? []).map((m) => [modelEntryKey(m), m]));
 	return incoming.map((m) => {
 		const old = prev.get(modelEntryKey(m));
-		return old ? { ...old, ...m, id: m.id } : m;
+		if (!old) return m;
+		// 保留用户手改的非表单高级字段（compat / thinkingLevelMap / cost / reasoning 等），
+		// 但不复活面板里已显式清空的可编辑数值项（contextWindow / maxTokens），避免删空保存又被旧盘值盖回。
+		const { contextWindow: _cw, maxTokens: _mt, ...preserved } = old;
+		void _cw;
+		void _mt;
+		return { ...preserved, ...m, id: m.id };
 	});
 }
 

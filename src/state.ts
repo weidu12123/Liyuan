@@ -24,6 +24,8 @@ const TOP_KEYS = [
 	"panel_vars",
 ] as const;
 
+const FORBIDDEN_STATE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** 按点路径从 MVU 状态树删除指定键（缺段安全跳过） */
 function deleteMvuPaths(
 	tree: Record<string, unknown>,
@@ -36,10 +38,15 @@ function deleteMvuPaths(
 	for (const rawPath of paths) {
 		const segs = rawPath.split(".").map((s) => s.trim()).filter(Boolean);
 		if (segs.length === 0) continue;
+		if (segs.some((s) => FORBIDDEN_STATE_KEYS.has(s))) {
+			warnings.push(en ? `mvu.${segs.join(".")} forbidden key; skipped` : `mvu.${segs.join(".")} 含非法键名，已跳过`);
+			continue;
+		}
 		let cursor: Record<string, unknown> = next;
 		let found = true;
 		for (let i = 0; i < segs.length - 1; i++) {
-			const cur = cursor[segs[i]!];
+			const seg = segs[i]!;
+			const cur = Object.prototype.hasOwnProperty.call(cursor, seg) ? cursor[seg] : undefined;
 			if (!cur || typeof cur !== "object" || Array.isArray(cur)) {
 				found = false;
 				break;

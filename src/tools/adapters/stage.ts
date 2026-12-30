@@ -6,9 +6,7 @@
  */
 
 import { findTool, toolsFor, type ToolContext, type ToolResult, type ToolSpec } from "../registry.ts";
-import { loreTools, type LoreDeps } from "../lore.ts";
 import { memoryTools, type MemoryDeps } from "../memory.ts";
-import { cardTools, type CardDeps } from "../card.ts";
 import { worldlineTools, type WorldlineDeps } from "../worldline.ts";
 import { panelTools, type PanelDeps } from "../panels.ts";
 
@@ -20,11 +18,11 @@ interface StageToolShape {
 	mode: "read" | "write";
 }
 
-/** 台上统一层依赖（各族依赖包的并集；随里程碑推进逐族扩充） */
-export type UnifiedStageDeps = LoreDeps & MemoryDeps & CardDeps & WorldlineDeps & Partial<PanelDeps>;
+/** 台上统一层依赖（向量检索 / 世界线 / 面板） */
+export type UnifiedStageDeps = MemoryDeps & WorldlineDeps & Partial<PanelDeps>;
 
-/** 台上可见的统一层工具（世界书族 + 向量库族 + 角色库族 + 世界线族 + 面板族） */
-const ALL_TOOLS = [...loreTools, ...memoryTools, ...cardTools, ...worldlineTools, ...panelTools] as ToolSpec<UnifiedStageDeps>[];
+/** 台上可见的统一层工具 */
+const ALL_TOOLS = [...memoryTools, ...worldlineTools, ...panelTools] as ToolSpec<UnifiedStageDeps>[];
 const STAGE_SPECS: ToolSpec<UnifiedStageDeps>[] = toolsFor(ALL_TOOLS, "stage");
 
 const ctxFor = (language: string): ToolContext => ({ surface: "stage", language });
@@ -35,20 +33,6 @@ const ctxFor = (language: string): ToolContext => ({ surface: "stage", language 
  */
 function availableSpecs(deps: UnifiedStageDeps): ToolSpec<UnifiedStageDeps>[] {
 	return STAGE_SPECS.filter((s) => {
-		if (s.name === "lorebook_write") return typeof deps.writeLore === "function";
-		if (s.name === "lorebook_update") return typeof deps.updateLore === "function";
-		if (s.name === "lorebook_delete") return typeof deps.deleteLore === "function";
-		if (s.name === "lorebook_list" || s.name === "lorebook_read") return typeof deps.listLore === "function" && typeof deps.fingerprint === "function";
-		if (s.name === "lorebook_toggle") return typeof deps.toggleLore === "function";
-		if (s.name === "lorebook_files") return typeof deps.listBooks === "function";
-		if (s.name === "lorebook_create") return typeof deps.createBook === "function";
-		if (s.name === "lorebook_mount") return typeof deps.mountBook === "function";
-		if (s.name === "memory_add") return typeof deps.addMemory === "function";
-		if (s.name === "memory_list") return typeof deps.listMemory === "function";
-		if (s.name === "memory_read") return typeof deps.readMemory === "function";
-		if (s.name === "memory_update") return typeof deps.updateMemory === "function";
-		if (s.name === "memory_delete") return typeof deps.deleteMemory === "function";
-		if (s.name === "card_read") return typeof deps.readCard === "function";
 		if (s.name === "worldline_list") return typeof deps.loadWorldline === "function";
 		if (s.name === "worldline_store") return typeof deps.storeSave === "function";
 		if (s.name === "panel_write") return typeof deps.writePanel === "function";

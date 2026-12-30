@@ -24,12 +24,12 @@ services:
     volumes:
       # 持久化 agent 会话 / 用户数据
       - liyuan-agent:/root/.liyuan
+      - liyuan-global:/app/.liyuan-global
       - liyuan-state:/app/.liyuan-state
       - liyuan-uploads:/app/.liyuan-uploads
       - liyuan-media:/app/.liyuan-media
       - liyuan-audio:/app/.liyuan-audio
       - liyuan-artifacts:/app/.liyuan-artifacts
-      - liyuan-codex:/app/.liyuan-codex
       - liyuan-lore:/app/.liyuan-lore
       - liyuan-memory:/app/.liyuan-memory
       - liyuan-skills:/app/.liyuan-skills
@@ -66,12 +66,12 @@ services:
 
 volumes:
   liyuan-agent:
+  liyuan-global:
   liyuan-state:
   liyuan-uploads:
   liyuan-media:
   liyuan-audio:
   liyuan-artifacts:
-  liyuan-codex:
   liyuan-lore:
   liyuan-memory:
   liyuan-skills:

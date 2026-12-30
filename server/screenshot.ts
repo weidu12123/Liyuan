@@ -7,6 +7,8 @@ interface ScreenshotRequest {
 	id: string;
 	/** 只截这一章（文件名）；缺省＝整页稿子 */
 	file?: string;
+	/** "story"（默认，正文区）或 "chat"（正式聊天区最新一条渲染消息含卡前端） */
+	target?: "story" | "chat";
 }
 export interface ScreenshotReport {
 	id: string;

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Liyuan (梨园) · Official Documentation & Architecture Guide</title>
-  <meta name="description" content="Liyuan v1.6.5 Official Documentation: An RP Agent built on pi, bringing coding agent superpowers to role-playing. Featuring dual-mode storytelling, Theme Center, transparent wallpapers, and deterministic memory." />
+  <meta name="description" content="Liyuan V3 Official Documentation: Unified-kernel RP and fiction writing Agent featuring V3 plaintext workspaces, dual roleplay/writing modes, 3-block prompt architecture & snapshots, card frontend scripts & EJS, relay protection, and deterministic memory." />
   <link rel="icon" href="images/logo.png" type="image/png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -19,7 +19,7 @@
       <img class="brand-logo" src="images/logo.png" alt="Liyuan" />
       <div class="brand-title">
         Liyuan <span>(梨园)</span>
-        <span class="badge-version">v1.6.5</span>
+        <span class="badge-version">V3</span>
       </div>
     </div>
 
@@ -153,7 +153,7 @@
           <div class="hero-meta-grid">
             <div class="meta-card">
               <div class="meta-card-label">Version</div>
-              <div class="meta-card-value">v1.6.5</div>
+              <div class="meta-card-value">v1.7.1</div>
             </div>
             <div class="meta-card">
               <div class="meta-card-label">Core Engine</div>
@@ -214,7 +214,7 @@
                 <tr>
                   <td><strong>Rewind / Checkpoint</strong></td>
                   <td>Checkpoints & Snapshot Vault</td>
-                  <td>Content-addressable snapshot vault (<code>历史/</code>) tracking every revision with line-level diffs and instantaneous rollbacks.</td>
+                  <td>Content-addressable unified repository (<code>.liyuan/repo/</code>) tracking every revision with scoped diffs and instantaneous rollbacks.</td>
                 </tr>
                 <tr>
                   <td><strong>Context Compaction</strong></td>
@@ -227,9 +227,9 @@
                   <td>Pauses at critical narrative branches to present interactive choices, letting you decide where the story heads.</td>
                 </tr>
                 <tr>
-                  <td><strong>SYSTEM / AGENTS</strong></td>
-                  <td>Layered Prompts</td>
-                  <td>Transparent prompt layers (engine protocols, user guidelines, card world rules) with item-by-item toggleable controls.</td>
+                  <td><strong>Prompt Pipeline</strong></td>
+                  <td>Three-Block Architecture</td>
+                  <td>Transparent 3-node pipeline (Preload → Reasoning Skills → Clean Drafting) with item toggles and named preset snapshots.</td>
                 </tr>
               </tbody>
             </table>
@@ -241,7 +241,7 @@
           </p>
           <ul>
             <li><strong>🎭 Roleplay Mode</strong>: Focused on character immersion. Background operations and tool calls are enclosed. Story beats stream inside speech bubbles with cast rosters, state ledgers, and alternate worldlines.</li>
-            <li><strong>📖 Agent Mode</strong>: Akin to a coding agent. Discussions and prose are strictly separated: the chat pane serves as your collaborative discussion space, while prose is saved as standalone chapter files (<code>正文/001-Title.md</code>). The model edits files with native tools, supported by snapshots and line-level diffs.</li>
+            <li><strong>📖 Writing (Agent) Mode</strong>: Akin to a coding agent. Discussions and prose are strictly separated: the chat pane serves as your collaborative discussion space, while prose is saved as standalone chapter files (<code>story/001-Title.md</code>). The model pairs off-stage reasoning with clean prose drafting and native file tools, backed by unified version snapshots and line-level diffs.</li>
           </ul>
 
           <h3>1.3 Installation & Deployment Options</h3>
@@ -363,7 +363,7 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
             <div class="step-item">
               <div class="step-title">Step 4: Co-create Characters with the Agent</div>
               <p>
-                Switch to "Work Mode" on the top header and type: <em>"Help me create a cyberpunk detective card with skills and fill steps 01 and 02 in the Studio"</em>. The built-in <code>card-authoring</code> skill will orchestrate tools to create and save the card.
+                Switch to "Writing Mode" in the top bar and type: <em>"Help me create a cyberpunk detective card with lore entries and write it into the workspace"</em>. The built-in <code>card-authoring</code> skill will orchestrate file and preview tools to author and validate the V3 plaintext workspace.
               </p>
             </div>
           </div>
@@ -406,8 +406,20 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                     Deleting a project physically deletes its entire directory (chapters, snapshots, chats, ledger) and triggers true forgetting in persistent memory.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Adaptive Toolbars</strong>
-                    Agent mode automatically switches input tools to Save Checkpoint, Revert, and Upload.
+                    <strong>Adaptive Toolbars & Mobile Safe Layout</strong>
+                    Agent mode automatically switches input tools to Save Checkpoint, Revert, and Upload; mobile layouts preserve safe bottom-bar clearance so the last item in panels remains fully accessible.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Same-Workspace Dual Modes & Standalone Global Sessions</strong>
+                    Switch between Roleplay and Writing (Agent) modes in the same workspace—sharing <code>story/*.md</code> and live world state while isolating sessions—or open Standalone Global Sessions unbound to any workspace for preset authoring and cross-project tasks.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Manual Status Refresh & Roster Tidy-up</strong>
+                    Status panels scroll smoothly on desktop and mobile with a top "Refresh" button to rerun ledger updates on demand; each Cast Roster section includes one-click "Clear inactive" and inline "Merge" actions, while companions automatically follow scene changes.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Partial Prose Retention & Resume-from-Truncation</strong>
+                    If generation is interrupted by a content filter or network drop, partial prose is preserved and automatic retries continue seamlessly from the cutoff point.
                   </li>
                 </ul>
               </div>
@@ -453,19 +465,19 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
                     <strong>One File Per Chapter</strong>
-                    Prose chapters live under <code>正文/001-Title.md</code> sorted alphabetically. Prose is strictly separated from discussion chatter.
+                    Prose chapters live under <code>story/001-Title.md</code> sorted alphabetically and are shared seamlessly across Roleplay and Writing modes.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Snapshot Vault & Line-level Diffs</strong>
-                    Every turn commits a content-addressable snapshot to <code>历史/</code>. The process strip expands to reveal green/red line diffs with instant rollbacks.
+                    <strong>Unified Version Repo &amp; Scoped Diffs</strong>
+                    Every turn commits a content-addressable snapshot to <code>.liyuan/repo/</code> with scoped (story / card / all) green/red line diffs and instant rollbacks.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Cross-project Sandbox Guard</strong>
-                    The file sandbox strictly restricts the model to the current project's workspace, preventing reads or leaks across different story projects.
+                    <strong>Project Workspace & Cross-project Sandbox Guard</strong>
+                    The Project Assets panel exposes all files and subfolders created within the active project; in-workspace reads and writes run smoothly without repetitive prompts while cross-project or out-of-bounds edits remain strictly blocked.
                   </li>
                   <li class="keypoint-item">
                     <strong>Adaptive Dual-pane Layout</strong>
-                    Desktop users can drag the separator between text and discussion (20%~85%); mobile users enjoy smooth horizontal slide navigation.
+                    Desktop users can drag the separator between text and discussion (20%~85%) and drag or resize the Agent preview window freely; mobile users enjoy smooth horizontal slide navigation.
                   </li>
                 </ul>
               </div>
@@ -499,7 +511,11 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                   </li>
                   <li class="keypoint-item">
                     <strong>Max Output Tokens</strong>
-                    Recommended <code>16384</code> to allow lengthy prose chapters without truncation.
+                    Recommended <code>16384</code>; background scribe and compaction calls also follow each secondary model's configured Max Reply limit instead of a fixed cap.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Native Vision Enabled by Default</strong>
+                    Models without an explicit input-capability override default to supporting both text and image inputs out of the box—no manual config editing required.
                   </li>
                 </ul>
               </div>
@@ -508,7 +524,7 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
 
           <!-- 3.5 Layered Prompts -->
           <div id="part3-ui-prompts" style="padding-top: 16px;">
-            <h3>3.5 Layered Prompt System</h3>
+            <h3>3.5 Layered Prompts, Card Frontends & Relay Protection</h3>
             <div class="screen-card">
               <div class="screen-card-header">
                 <div class="screen-badge">
@@ -521,19 +537,23 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                 <img class="screen-img" src="images/05-prompt-system.png" alt="Layered Prompts" />
               </div>
               <div class="screen-card-body">
-                <div class="screen-card-title">Three Independent Prompt Layers</div>
+                <div class="screen-card-title">Three-Block Prompt Pipeline, Snapshots &amp; Relay Shield</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>Global Layer (SYSTEM & APPEND_SYSTEM)</strong>
-                    <code>SYSTEM.md</code> defines base runtime protocols. <code>APPEND_SYSTEM.md</code> manages core writing guidelines with item-by-item toggles.
+                    <strong>1. Preload (SYSTEM &amp; Mode Base Slot)</strong>
+                    <code>SYSTEM.md</code> defines base runtime protocols, paired with <code>APPEND_SYSTEM.md</code> (roleplay) or <code>AGENT_APPEND_SYSTEM.md</code> (writing). Unmodified built-in templates switch losslessly between Chinese and English with UI Language.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Card Archive (AGENTS.md)</strong>
-                    Stores card-specific world rules and persona details. Lorebook entries are dynamically mirrored rather than hardcoded into drafts.
+                    <strong>2. Off-Stage Reasoning Skills &amp; 3. Clean Drafting (RP_WRITER / AGENT_WRITER)</strong>
+                    On-demand reasoning skills guide pre-beat analysis, while Node 3 drafting slots inject modular rules (narrative person, player control, length, input handling, inner thoughts, anti-cliche) directly into the clean prose pass, with one-click Reset / Preset / Save snapshots.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Assembly Layer (Preset Library)</strong>
-                    Parses Tavern presets as clean data, filtering conflicting harnesses and preserving formatting scripts.
+                    <strong>Card Frontend Scripts, EJS Templates &amp; Neutral ST Preset Preview</strong>
+                    Fully supports complex card UI frames, sandboxed interactive scripts, MVU variable syncing, and EJS conditional templates; third-party SillyTavern presets in <code>assets/presets/</code> support compiled net-prompt preview and lossless toggle editing.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Relay Anti-Filter &amp; Self-Healing ("Settings → Engine → Request &amp; Relay Policy")</strong>
+                    Works across all modes with tool-based prose delivery (<code>deliver_prose</code>), context packing, and anti-route shielding; automatically escalates fallback strategies within the same turn on upstream filtering or refusals.
                   </li>
                 </ul>
               </div>
@@ -558,12 +578,12 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                 <div class="screen-card-title">Lorebook Architecture</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>LoreDetailCenter</strong>
-                    On desktop, clicking "Details" expands a wide-screen detail panel in the center pane with comfortable margins, metadata capsules, and quick <code>Esc</code> closing.
+                    <strong>Plaintext Lore Files &amp; Progressive Drawer Editor</strong>
+                    Workspace lorebooks live directly as <code>lore/&lt;book&gt;/*.md</code> plaintext files, edited right inside the workspace lore drawer and 420px detail pane with zero mirroring drift.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Orphan Lore Cleanup</strong>
-                    Removing or switching a lorebook triggers automatic mirroring reconciliation, stripping all obsolete entries and leaving zero orphan residue.
+                    <strong>On-Demand Triggers &amp; 32k Auto-Index Safety Valve</strong>
+                    Trigger entries are read on demand via built-in file tools; constant (blue-light) entries default to a 32k <code>auto</code> safety valve (inline up to 32k, overflow downgraded whole to exact-path index entries), switchable to <code>inline</code> or <code>index</code> per workspace.
                   </li>
                 </ul>
               </div>
@@ -695,16 +715,20 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
                 <div class="screen-card-title">Anti-Drift & Compaction Rules</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>Fixed Compaction Interval (Default 20~30 turns)</strong>
-                    Automatically distills earlier dialogue into narrative recaps, keeping active prompt tokens low.
+                    <strong>Interval & Context-Pressure Compaction</strong>
+                    Roleplay mode supports fixed-interval recaps (default 20~30 turns) plus automatic context-pressure fallback whenever real prompt usage nears the window limit (even with interval set to <code>0</code>); bottom-bar counts track only the active branch, and Project Assets refreshes the Story Recap immediately after compaction.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Keyword Scan Depth (Default 4 turns)</strong>
-                    Restricts passive lorebook triggering to recent turns to avoid reviving stale plot points.
+                    <strong>Full End-to-End English Localization ("UI Language")</strong>
+                    Switching UI Language to English localizes the entire interface, slash commands, activity strips, status & roster panels, desktop menus, built-in system prompts, and tool outputs—while prose and story recaps naturally follow your chat, card, and preset language.
                   </li>
                   <li class="keypoint-item">
-                    <strong>Full Snapshot Backup & Migration</strong>
-                    Export your complete workspace as a single zip archive; imports automatically take pre-restore snapshots to prevent overwrites.
+                    <strong>Turbo Mode ("Agent Behavior")</strong>
+                    Requires explicit confirmation before enabling; removes sandbox directory boundaries, command confirmation prompts, and lorebook/memory write gates for uninterrupted autonomous workflows on personal machines.
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>Keyword Scan Depth & Full Snapshot Backup</strong>
+                    Restricts passive lorebook triggers to recent turns (default 4) to prevent stale plot hits; export full workspace snapshots as zip archives, with pre-restore backup protection on import.
                   </li>
                 </ul>
               </div>
@@ -721,12 +745,11 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
 
           <div class="faq-group">
             <details class="faq-item">
-              <summary class="faq-summary">Q1: What are the differences between Roleplay, Work, and Agent Mode?</summary>
+              <summary class="faq-summary">Q1: What is the difference between Roleplay Mode and Writing (Agent) Mode?</summary>
               <div class="faq-content">
                 <ul>
-                  <li><strong>🎭 Roleplay Mode</strong>: Focused on immersive play. Technical tool calls are hidden, prose streams inside chat bubbles, and the ledger tracks character affinity and state automatically.</li>
-                  <li><strong>📖 Agent Mode</strong>: Tailored for long-form novel and script writing. Discussion and prose are strictly separated; prose saves as chapter files (<code>001-Opening.md</code>) with snapshots and line diffs.</li>
-                  <li><strong>🛠️ Work Mode</strong>: Switch here mid-chat to modify the character card, debug regex scripts, or add entries. Once finished, switch back to Roleplay without polluting story context.</li>
+                  <li><strong>🎭 Roleplay Mode</strong>: Focused on immersive play. Technical tool calls are hidden, prose streams inside chat bubbles, and the ledger tracks character affinity and state automatically while archiving chapters to <code>story/</code>.</li>
+                  <li><strong>📖 Writing (Agent) Mode</strong>: Tailored for long-form novel writing, character card authoring, regex/script debugging, and worldbook editing. Discussion stays separate from <code>story/*.md</code> with full sandboxed file access, scoped checkpoints, and seamless switching back to Roleplay.</li>
                 </ul>
               </div>
             </details>
@@ -734,7 +757,7 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
             <details class="faq-item">
               <summary class="faq-summary">Q2: How does Liyuan ensure multiple projects under the same card don't leak or read each other?</summary>
               <div class="faq-content">
-                Liyuan v1.6.5 enforces physical isolation:
+                Liyuan enforces physical isolation per project:
                 <ol>
                   <li><strong>Sandbox Guard (isOtherChatPath)</strong>: Native tools trying to read, edit, or grep another project's directory are intercepted and <code>DENY</code>-rejected at the sandbox layer.</li>
                   <li><strong>State Block Summary Isolation</strong>: Agent mode state blocks strictly prohibit cross-project resident summaries, ensuring fresh projects start with 0% contamination.</li>
@@ -747,35 +770,43 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
               <div class="faq-content">
                 Yes. Clicking the red trash can in the session tree triggers a 5-step physical cleanup:
                 <ol>
-                  <li>Recursively deletes the project folder (prose, snapshots, chats, ledger, vector store);</li>
-                  <li>Physically deletes the card-level recap file (<code>记忆/局/&lt;id&gt;.md</code>);</li>
-                  <li>Deregisters the project from the manifest and queues it for forgetting, wiping all facts from persistent summaries.</li>
+                  <li>Soft-deletes the workspace folder to trash (prose, version repo, sessions, ledger, vector store);</li>
+                  <li>On chapter deletion or rollback, the unified vector sync automatically removes chunks for vanished <code>story/*.md</code> files by SHA-256;</li>
+                  <li>The shared workspace recap (<code>.liyuan/recap.json</code>) automatically invalidates stale covered files, preventing ghost facts.</li>
                 </ol>
                 Deleting the currently active project automatically transitions you to another project or creates a fresh one smoothly.
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q4: Why must thinking mode be disabled for side models?</summary>
+              <summary class="faq-summary">Q4: How should I configure a side model for state tracking and story recaps?</summary>
               <div class="faq-content">
-                Side models asynchronously update ledgers, inventories, and rosters at the end of each turn. Structured updates must be fast. Enabling thinking causes unnecessary delays of 30-90 seconds per turn. Always set thinking to <code>off</code> for side tasks.
+                Side models asynchronously update ledgers, inventories, rosters, and story recaps. Keep thinking set to <code>off</code> for fast turn-end updates. Starting in v1.7.1, all side-model calls follow each model's configured <strong>Max Reply</strong> limit in Connection (recommended <code>4096</code> or higher, or larger if reasoning is enabled) so ledger JSON or recaps are not truncated mid-response. You can also click <strong>Refresh</strong> at the top of the Status panel anytime to rerun a turn's ledger update.
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q5: How do I troubleshoot HTTP 400 or Invalid Argument errors when connecting an API?</summary>
+              <summary class="faq-summary">Q5: How do I troubleshoot HTTP 400 errors, relay filtering, or mid-stream cutoffs?</summary>
               <div class="faq-content">
-                Verify three common issues:
+                Check the following items:
                 <ol>
-                  <li><strong>Thinking Mode</strong>: Non-reasoning models (e.g. GPT-4o, Claude 3.5 Sonnet) reject thinking parameters; set it to <code>off</code>.</li>
+                  <li><strong>Thinking Mode</strong>: Non-reasoning models reject thinking parameters; set Thinking Mode to <code>off</code>.</li>
                   <li><strong>Base URL Format</strong>: Ensure your reverse proxy URL includes the required <code>/v1</code> or <code>/v1/</code> suffix.</li>
-                  <li><strong>Context Window</strong>: Ensure the specified window does not exceed the model's actual physical limit.</li>
+                  <li><strong>Upstream Input Filtering / Silent Refusals</strong>: Open "Settings → Engine → Request &amp; Relay Policy" to enable tool-based prose delivery, context packing, or anti-route shielding; Liyuan also automatically escalates fallback strategies within the turn.</li>
+                  <li><strong>Mid-generation Cutoffs</strong>: Partial prose is retained automatically and retries continue seamlessly from the interruption point.</li>
                 </ol>
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q6: How can I migrate character cards, sessions, and memory to another machine?</summary>
+              <summary class="faq-summary">Q6: Does switching UI Language to English force story prose or recaps into English?</summary>
+              <div class="faq-content">
+                No. Switching UI Language to English localizes the UI, commands, activity strips, status &amp; roster panels, desktop menus, and unmodified built-in system prompts—while story prose and story recaps follow the language of your dialogue, character card, and preset without engine-forced language overrides.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">Q7: How can I migrate character cards, sessions, and memory to another machine?</summary>
               <div class="faq-content">
                 Liyuan uses physical workspace folders:
                 <ul>
@@ -806,7 +837,7 @@ npm run web          # Launch server on http://127.0.0.1:7620</code></pre>
 
   <!-- ================= Footer ================= -->
   <footer class="site-footer">
-    <p>Liyuan (梨园) v1.6.5 · Built on pi · Bringing Coding Agent Superpowers to Roleplay</p>
+    <p>Liyuan (梨园) V3 · Unified-Kernel RP &amp; Writing Agent · Bringing Coding Agent Superpowers to Roleplay</p>
     <p style="margin-top: 6px; font-size: 0.8rem;">
       <a href="https://github.com/weidu12123/Liyuan" target="_blank" rel="noreferrer">GitHub Repository</a> ·
       <a href="https://github.com/weidu12123/Liyuan/releases/latest" target="_blank" rel="noreferrer">Releases</a> ·

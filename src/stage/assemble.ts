@@ -11,6 +11,9 @@
  * 本模块纯函数、零 pi 依赖、可单测。
  */
 
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
 import { applyMacros } from "../card.ts";
 import { applyCardSkin } from "../cardSkin.ts";
 import { applyDraftOps, type DraftMsgLike } from "../draft.ts";
@@ -23,6 +26,7 @@ import type { DisplayRule } from "../cardfront.ts";
 import { hasDepthLimits, rulesAtDepth } from "../cardfront.ts";
 import type { CharacterCard, LorebookEntry, MacroContext, RpConfig, WorldState } from "../types.ts";
 import type { UserRules } from "../user-rules.ts";
+import { listWorkspaceLoreBooks } from "../workspace-lore.ts";
 
 // ---------------- 分支 → 历史 ----------------
 
@@ -30,6 +34,8 @@ import type { UserRules } from "../user-rules.ts";
 export interface BranchEntryLike {
 	/** 树上条目 id（前情摘要用它锚定「覆盖到哪」） */
 	id?: string;
+	/** 父节点 id（用于变体/分支溯源） */
+	parentId?: string | null;
 	type?: string;
 	customType?: string;
 	content?: unknown;
@@ -39,7 +45,7 @@ export interface BranchEntryLike {
 }
 
 /** 装配产物里的一条历史消息（引擎再转 @liyuan/ai Message） */
-interface BeatMsg {
+export interface BeatMsg {
 	role: "user" | "assistant";
 	text: string;
 }
@@ -101,14 +107,18 @@ const summaryDataOf = (e: BranchEntryLike): RpSummaryData | null => {
  * 兼容旧会话里 pi 写的 `compaction` 条目：覆盖边界取 firstKeptEntryId 的前一条。
  * 返回 cut = 需要从历史里去掉的条目数（分支前缀长度）。
  */
-export function activeSummary(branch: BranchEntryLike[]): { summary: string; cut: number } | null {
+export function activeSummary(branch: BranchEntryLike[]): { summary: string; cut: number; coveredFiles?: string[] } | null {
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const e = branch[i];
 		const data = summaryDataOf(e);
 		if (data) {
 			const at = branch.findIndex((x) => x.id === data.coversThroughId);
 			// 覆盖锚点找不到（异常树）时退守到摘要条目自身之前
-			return { summary: data.summary, cut: at >= 0 ? at + 1 : i };
+			return {
+				summary: data.summary,
+				cut: at >= 0 ? at + 1 : i,
+				...(Array.isArray(data.coveredFiles) && data.coveredFiles.length > 0 ? { coveredFiles: data.coveredFiles } : {}),
+			};
 		}
 		// 旧会话：pi 的 compaction 条目（summary + firstKeptEntryId）
 		if (e.type === "compaction") {
@@ -157,6 +167,11 @@ export function rebuildHistory(
 		if (e.type === "message" && e.message) {
 			const r = e.message.role;
 			if (r === "user" || r === "assistant") {
+				// 扮演模式下的戏外 OOC 答复（liyuanOocReply）不进戏内剧情历史，仅由 shared-view 抽为 OOC 共识
+				if (r === "assistant" && e.message.details?.liyuanOocReply === true) {
+					if (stream.length > 0 && stream[stream.length - 1]?._role === "user") stream.pop();
+					continue;
+				}
 				// A choice answered during the beat belongs to that beat's user input. Dropping
 				// it makes the resulting continuation look like an unrequested model decision.
 				const choices = e.message.details?.rpChoices;
@@ -277,10 +292,16 @@ interface StageSystemOptions {
 	chatMemoryIndex?: string;
 	/**
 	 * 卡档案（刀3，src/card-agents.ts）：`cards/<卡>/AGENTS.md` 全文。
-	 * 非空 ⇒ 文件为准，下方卡 sections（兜底段/蓝灯/卡作者附加指令）整组让位——
-	 * 卡常驻内容只此一份，不双份。空 ⇒ 走今天的投影（遗留预设的 marker 归位照旧）。
+	 * 旧单文件卡非空 ⇒ 文件为准，下方卡 sections（兜底段/蓝灯/卡作者附加指令）整组让位；
+	 * V3 工作区 `additiveCardAgents: true` ⇒ 与 `profile/`、蓝灯 `lore/`、`card.systemPrompt` 并列叠加。
 	 */
 	cardAgents?: string;
+	/** V3 工作区模式：AGENTS.md 与角色卡主体、蓝灯世界书、卡作者附加指令并列叠加而不顶替 */
+	additiveCardAgents?: boolean;
+	/** V3 纯 Agentic RP 模式：瘦身消息流约定（移除酒馆式【相关设定】/【设定集索引】/【登场名录】/【剧情记忆】说明） */
+	v3AgenticRp?: boolean;
+	/** 字节稳定的工作区资料目录导览（列 lore/ 子书与目录位置，供模型用原生只读工具翻阅） */
+	workspaceGuide?: string;
 	/** 可选附加系统片段（如运行时动态兜底或扩展注入的前置片段） */
 	extraSystemFragments?: string[];
 	/** false = 不声明工具协议（M1 前过渡形态；M3 起默认开） */
@@ -292,6 +313,143 @@ interface StageSystemOptions {
 	mcpTools?: Array<{ name: string; description: string }>;
 }
 
+export function buildWorkspaceGuide(
+	wsDir: string,
+	opts?: {
+		includeJsonQuery?: boolean;
+		constantLoreMode?: "auto" | "inline" | "index";
+		constantInlineCount?: number;
+		constantIndexedCount?: number;
+	},
+): string {
+	const en = getUiLocale() === "en";
+	const lines: string[] = [];
+	const loreMode = opts?.constantLoreMode ?? "auto";
+	const hasIndexedConstant = (opts?.constantIndexedCount ?? 0) > 0 || loreMode === "index";
+	try {
+		const books = listWorkspaceLoreBooks(wsDir).sort((a, b) => a.folder.localeCompare(b.folder));
+		if (books.length > 0) {
+			for (const b of books) {
+				const enabledDocs = b.docs.filter((d) => d.enabled !== false);
+				const onDemandCount = enabledDocs.filter((d) => !d.constant).length;
+				const constCount = enabledDocs.length - onDemandCount;
+				const constNoteZh =
+					loreMode === "index"
+						? `${constCount} 条蓝灯为按需索引`
+						: hasIndexedConstant
+							? `${constCount} 条蓝灯（按预算直注/超限进上方索引）`
+							: `${constCount} 条蓝灯已在上方`;
+				const constNoteEn =
+					loreMode === "index"
+						? `${constCount} constant indexed on-demand`
+						: hasIndexedConstant
+							? `${constCount} constant (budgeted inline / overflow indexed above)`
+							: `${constCount} constant already in prompt`;
+				const folderPath = b.folder === "." ? "lore/" : `lore/${b.folder}/`;
+				lines.push(
+					en
+						? `- \`${folderPath}\` — ${b.meta.name} (${enabledDocs.length} active entries: ${constNoteEn}, ${onDemandCount} on-demand)`
+						: `- \`${folderPath}\` — ${b.meta.name}（共 ${enabledDocs.length} 条启用：${constNoteZh}，${onDemandCount} 条按需查阅）`,
+				);
+			}
+		} else {
+			lines.push(en ? "- `lore/` — Worldbook entries (currently empty)" : "- `lore/` — 世界书设定集目录（当前为空）");
+		}
+	} catch {
+		lines.push(en ? "- `lore/` — Worldbook entries" : "- `lore/` — 世界书设定集目录");
+	}
+	const stChatLogs: string[] = [];
+	try {
+		const memDir = join(wsDir, "memory");
+		if (existsSync(memDir)) {
+			const entries = readdirSync(memDir, { withFileTypes: true, encoding: "utf8" }) as Array<{
+				name: string;
+				isFile: () => boolean;
+			}>;
+			for (const entry of entries) {
+				if (entry.isFile() && !entry.name.startsWith(".") && /\.jsonl$/i.test(entry.name)) {
+					stChatLogs.push(entry.name);
+				}
+			}
+			stChatLogs.sort((a, b) => a.localeCompare(b));
+		}
+	} catch {
+		/* 目录不可读时退回默认提示 */
+	}
+	if (stChatLogs.length > 0) {
+		const formatted = stChatLogs.map((n) => `\`${n}\``);
+		lines.push(
+			en
+				? `- \`memory/\` — Workspace docs & artifacts (\`MEMORY.md\` index, ${formatted.join(", ")} ${stChatLogs.length === 1 ? "SillyTavern chat log" : "SillyTavern chat logs"})`
+				: `- \`memory/\` — 工作区文档与产物（\`MEMORY.md\` 索引、${formatted.join("、")}酒馆聊天记录）`,
+		);
+	} else {
+		lines.push(
+			en
+				? "- `memory/` — Workspace docs & artifacts (organize outlines/notes/analysis into separate files or folders; keep `MEMORY.md` as a lightweight index)"
+				: "- `memory/` — 工作区文档与产物（大纲、笔记、分析等按主题自由分文件/子目录存放，`MEMORY.md` 仅作轻量常驻索引）",
+		);
+	}
+	lines.push(en ? "- `profile/` & `greetings/` — Character card profile and openings" : "- `profile/` 与 `greetings/` — 角色卡资料与开场白");
+	// 若工作区根目录存在用户或 Agent 自建的其它产物目录/文件，仅在存在时单行列出（无则 0 字节）
+	const KNOWN_WS_ROOTS = new Set([
+		"card.json",
+		"cover.png",
+		"profile",
+		"greetings",
+		"lore",
+		"story",
+		"memory",
+		"preset",
+		"panels",
+		"ui",
+		"scripts",
+		"skills",
+		"agents.md",
+		"append_system.md",
+	]);
+	const customRootArtifacts: string[] = [];
+	try {
+		const rootEntries = readdirSync(wsDir, { withFileTypes: true, encoding: "utf8" }) as Array<{
+			name: string;
+			isDirectory: () => boolean;
+		}>;
+		for (const entry of rootEntries) {
+			if (entry.name.startsWith(".") || /\.bak(?:\.|$)/i.test(entry.name)) continue;
+			if (KNOWN_WS_ROOTS.has(entry.name.toLowerCase())) continue;
+			customRootArtifacts.push(entry.isDirectory() ? `\`${entry.name}/\`` : `\`${entry.name}\``);
+		}
+		customRootArtifacts.sort((a, b) => a.localeCompare(b));
+	} catch {
+		/* 忽略目录不可读 */
+	}
+	if (customRootArtifacts.length > 0) {
+		const shown = customRootArtifacts.slice(0, 8);
+		const suffix =
+			customRootArtifacts.length > shown.length
+				? en
+					? ` (+${customRootArtifacts.length - shown.length} more)`
+					: ` 等共 ${customRootArtifacts.length} 项`
+				: "";
+		lines.push(
+			en
+				? `- Custom workspace artifacts — ${shown.join(", ")}${suffix}`
+				: `- 工作区自建产物 — ${shown.join("、")}${suffix}`,
+		);
+	}
+	lines.push(en ? "- `panels/` — Custom UI panel templates (if created)" : "- `panels/` — 自定义面板模板源码（如有）");
+	const includeJsonQuery = opts?.includeJsonQuery !== false;
+	const readToolsListEn = includeJsonQuery
+		? "`ls`, `find`, `grep`, `read`, `json_query`"
+		: "`ls`, `find`, `grep`, `read`";
+	const readToolsListZh = includeJsonQuery
+		? "`ls` / `find` / `grep` / `read` / `json_query`"
+		: "`ls` / `find` / `grep` / `read`";
+	return en
+		? `# Workspace Reference Directory\nYou may use read-only file tools (${readToolsListEn}) to inspect these workspace files whenever concrete lore or past notes are needed:\n${lines.join("\n")}`
+		: `# 工作区资料目录\n涉及具体世界设定、人物背景或过往笔记时，可用只读文件工具（${readToolsListZh}）查阅以下工作区资料：\n${lines.join("\n")}`;
+}
+
 export function buildStageSystemPrompt({
 	card,
 	config,
@@ -299,6 +457,9 @@ export function buildStageSystemPrompt({
 	userRules,
 	chatMemoryIndex,
 	cardAgents,
+	additiveCardAgents,
+	v3AgenticRp,
+	workspaceGuide,
 	extraSystemFragments,
 	tools,
 	mcpTools,
@@ -308,6 +469,7 @@ export function buildStageSystemPrompt({
 	const m = (s: string) => applyMacros(s, macro);
 	const sections: string[] = [];
 	const agentsText = cardAgents && cardAgents.trim() ? cardAgents.trim() : "";
+	const replaceCardWithAgents = Boolean(agentsText) && !additiveCardAgents;
 
 	if (extraSystemFragments && extraSystemFragments.length > 0) {
 		for (const frag of extraSystemFragments) {
@@ -315,15 +477,15 @@ export function buildStageSystemPrompt({
 		}
 	}
 
-	// 用户规矩（三级：全局 → 卡级 → 项目级）与项目记忆总索引（MEMORY.md）
-	for (const text of [userRules?.global, userRules?.card, userRules?.chat]) {
+	// 用户规矩（全局 → 工作区手写强约束）与项目记忆总索引（MEMORY.md）
+	for (const text of [userRules?.global, userRules?.card]) {
 		if (text && text.trim()) sections.push(m(text.trim()));
 	}
 	if (chatMemoryIndex && chatMemoryIndex.trim()) {
 		sections.push(m(chatMemoryIndex.trim()));
 	}
 
-	if (agentsText) {
+	if (replaceCardWithAgents) {
 		sections.push(m(agentsText));
 	} else {
 		const charParts: string[] = [];
@@ -350,11 +512,20 @@ export function buildStageSystemPrompt({
 	);
 	sections.push(personaLines.join("\n"));
 
-	if (!agentsText && constantLore.length > 0) {
+	if (!replaceCardWithAgents && constantLore.length > 0) {
 		const loreText = constantLore
 			.map((e) => `- ${e.comment ? (en ? `[${e.comment}] ` : `【${e.comment}】`) : ""}${m(e.content)}`)
 			.join("\n");
 		sections.push(`${en ? "# World Lore (Constant Facts)" : "# 世界设定（常驻事实）"}\n${loreText}`);
+	}
+
+	// V3 并列叠加：工作区手写守则（AGENTS.md）独立落在蓝灯之后
+	if (additiveCardAgents && agentsText) {
+		sections.push(m(agentsText));
+	}
+
+	if (workspaceGuide && workspaceGuide.trim()) {
+		sections.push(workspaceGuide.trim());
 	}
 
 	// skill 全部走标准按需档（8/23）：名字+描述在 skill_read 的工具描述里，正文调了才加载。
@@ -384,27 +555,43 @@ ${index}`,
 		);
 	}
 
-	sections.push(
-		en
-			? `# Message Stream Conventions
+	if (v3AgenticRp) {
+		sections.push(
+			en
+				? `# Message Stream Conventions
+- Messages labeled [Opening] are ${card.name}'s established opening; continue the story from that moment.
+- Messages labeled [World State] are the live factual baseline (time, location, present/absent characters, inventory, and active threads).
+- Messages labeled [Active Panels] carry the live data of active panels (if any).
+- Use \`memory_search\` only when you need fuzzy semantic recall of distant past prose.`
+				: `# 消息流约定
+- 标注【开场】的消息是 ${card.name} 的既定开场白，剧情从那一刻继续。
+- 标注【世界状态】的消息是当前时间、地点、在场与离场角色状态、物品与未结剧情线的实时事实基准。
+- 标注【活跃面板】的消息是当前各活跃面板的实时数据（如有）。
+- 需要跨多轮模糊回忆历史正文时，可调用 \`memory_search\`。`,
+		);
+	} else {
+		sections.push(
+			en
+				? `# Message Stream Conventions
 - Messages labeled [Opening] are ${card.name}'s established opening; continue the story from that moment.
 - Messages labeled [Recap] are continuity summaries of earlier beats and established fact.
 - Messages labeled [World State] are the current factual baseline: if story memory conflicts with it, follow [World State] and reconcile smoothly in-narrative without breaking character to explain.
 - Messages labeled [Roster] list all characters, places, items, and plot threads introduced in this run along with when they first appeared${tools !== false ? "; look up details with `memory_search`" : ""}; only names outside the roster are newly introduced.
 - Messages labeled [Active Panels] hold the current content of each panel (which the user may have edited); treat those facts as authoritative.
-- Messages labeled [Relevant Lore] and [Lorebook Index] list lore entry titles (the former matched keywords this beat, the latter indexes the whole lorebook)${tools !== false ? "; fetch entry bodies with `lorebook_search`" : ""}.
+- Messages labeled [Relevant Lore] and [Lorebook Index] list lore entry titles matched or indexed for this run.
 - Messages labeled [Story Memory] are retrieved excerpts of past prose; draw on them as needed without copying verbatim.`
-			: `# 消息流约定
+				: `# 消息流约定
 - 标注【开场】的消息是 ${card.name} 的既定开场白，剧情从那一刻继续。
 - 标注【前情提要】的消息是更早剧情的接力摘要，是既定事实。
 - 标注【世界状态】的消息是当前事实基准：剧情记忆与它冲突时，以状态为准并在叙事内自然圆回，绝不跳出剧情解释。
 - 标注【登场名录】的消息是本局登场过的人物/地点/物品/剧情线全量名字与首次登场时间${tools !== false ? "，细节可用 `memory_search` 查" : ""}；名录之外的名字才是新登场。
 - 标注【活跃面板】的消息是各面板的当前内容（用户可能手改过），其中事实为准。
-- 标注【相关设定】【设定集索引】的消息都是设定条目的标题（前者本拍关键词命中，后者全库）${tools !== false ? "，正文用 `lorebook_search` 取" : ""}。
+- 标注【相关设定】【设定集索引】的消息列出本局匹配或索引到的设定条目标题。
 - 标注【剧情记忆】的消息是历史正文检索片段，按需取用，勿整段照抄。`,
-	);
+		);
+	}
 
-	if (!agentsText && card.systemPrompt) {
+	if (!replaceCardWithAgents && card.systemPrompt) {
 		sections.push(`${en ? "# Card Author Instructions (Highest Priority)" : "# 卡作者附加指令（优先级最高）"}\n${m(card.systemPrompt)}`);
 	}
 

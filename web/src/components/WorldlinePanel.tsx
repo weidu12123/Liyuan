@@ -7,7 +7,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost } from "../api.ts";
-import { useAction, usePanelData } from "./kit.tsx";
+import { useAction, usePanelData, usePanelTopicTick } from "./kit.tsx";
+import { IconClose } from "./icons.tsx";
 import { t } from "../i18n/index.ts";
 
 export interface AutoWorldlineBookmarkDto {
@@ -69,6 +70,7 @@ interface Props {
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 	runCommand: (text: string) => void;
 	onStore: () => void;
+	streamingBusy?: boolean;
 }
 
 const CARD_W = 196;
@@ -190,9 +192,14 @@ const fmtDateTime = (ts: number) => {
 	return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
-export function WorldlinePanel({ toast, onStore }: Props) {
+export function WorldlinePanel({ toast, onStore, streamingBusy = false }: Props) {
 	const load = useCallback(() => apiGet<WorldlineViewDto>("/api/worldline"), []);
-	const { data, error, loading, reload } = usePanelData(load, { watchAgent: true, cacheKey: "/api/worldline" });
+	const { data, error, loading, refreshing, reload } = usePanelData(load, {
+		watchAgent: true,
+		topics: ["worldline"],
+		cacheKey: "/api/worldline",
+	});
+	const wlTopicTick = usePanelTopicTick("worldline");
 	const { busy, run } = useAction(toast);
 
 	const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -203,6 +210,12 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 	const stageRef = useRef<HTMLDivElement | null>(null);
 	const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 	const centeredOnceRef = useRef(false);
+
+	// 切换会话/世界线重绘时，清理选中并允许自动重新居中到新会话的当前节点
+	useEffect(() => {
+		centeredOnceRef.current = false;
+		setSelectedId(null);
+	}, [wlTopicTick]);
 
 	const graph = data?.graph ?? null;
 	const layout = useMemo(() => (graph && graph.nodes.length > 0 ? layoutAutoGraph(graph) : null), [graph]);
@@ -240,8 +253,11 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 		}
 	}, [layout, graph?.currentNodeId, nodeById, centerOnNode, zoom]);
 
-	const jumpToNode = (node: PlacedNode) => {
-		if (node.isCurrent || busy) return;
+	const jumpToNode = (node: PlacedNode, requireConfirm = false) => {
+		if (node.isCurrent || busy || streamingBusy) return;
+		if (requireConfirm && !window.confirm(t("切换到世界线节点「{label}」？当前进度仍保留在会话树中，可随时切回。", { label: kindLabel(node) }))) {
+			return;
+		}
 		void run(async () => {
 			await apiPost("/api/worldline/jump", { entryId: node.jumpEntryId });
 			setSelectedId(null);
@@ -258,12 +274,18 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 
 	const clampZoom = (z: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 100) / 100));
 
-	const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-		if (!layout) return;
-		e.preventDefault();
-		const delta = e.deltaY > 0 ? -0.08 : 0.08;
-		setZoom((z) => clampZoom(z + delta));
-	};
+	// 使用原生非 passive wheel 监听以允许 preventDefault 缩放画布且避免浏览器控制台 passive 警告
+	useEffect(() => {
+		const el = stageRef.current;
+		if (!el || !layout) return;
+		const onWheel = (e: WheelEvent) => {
+			e.preventDefault();
+			const delta = e.deltaY > 0 ? -0.08 : 0.08;
+			setZoom((z) => clampZoom(z + delta));
+		};
+		el.addEventListener("wheel", onWheel, { passive: false });
+		return () => el.removeEventListener("wheel", onWheel);
+	}, [layout]);
 
 	const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
 		if (e.button !== 0) return;
@@ -323,8 +345,8 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 							＋
 						</button>
 					</div>
-					<button type="button" className="drawer-btn" onClick={reload} disabled={loading}>
-						{t("刷新")}
+					<button type="button" className="drawer-btn" onClick={reload} disabled={loading || refreshing}>
+						{refreshing ? t("刷新中…") : t("刷新")}
 					</button>
 				</div>
 			</div>
@@ -339,7 +361,6 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 				<div
 					ref={stageRef}
 					className={`wl-stage${dragging ? " dragging" : ""}`}
-					onWheel={handleWheel}
 					onPointerDown={handlePointerDown}
 					onPointerMove={handlePointerMove}
 					onPointerUp={handlePointerUp}
@@ -382,7 +403,7 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 									className={`wl-card${n.onCurrentBranch ? " on-branch" : ""}${n.isCurrent ? " current" : ""}${isSelected ? " selected" : ""}`}
 									style={{ left: n.x, top: n.y, width: CARD_W, minHeight: CARD_H }}
 									onClick={() => setSelectedId(isSelected ? null : n.id)}
-									onDoubleClick={() => jumpToNode(n)}
+									onDoubleClick={() => jumpToNode(n, true)}
 								>
 									<div className="wl-card-head">
 										<span className="wl-card-floor">{kindLabel(n)}</span>
@@ -415,7 +436,7 @@ export function WorldlinePanel({ toast, onStore }: Props) {
 							<span className="wl-inspector-time">{fmtDateTime(selectedNode.createdAt)}</span>
 						</div>
 						<button type="button" className="wl-inspector-close" onClick={() => setSelectedId(null)} aria-label={t("关闭")}>
-							×
+							<IconClose size={14} />
 						</button>
 					</div>
 					<div className="wl-inspector-body">

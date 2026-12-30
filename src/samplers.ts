@@ -8,7 +8,7 @@
  *
  * Kimi 固定采样：官方 platform.kimi.ai models-overview 写明 k2.5/k2.6/k2.7/k3
  * 的 temperature/top_p/penalties 固定，传其它值会 4xx；ST 目前仅特判 k2.5，
- * 此处以官方为准覆盖 k3 等新模型（含 opencode 等中转上的同名 id）。
+ * 此处以官方为准覆盖 k3 等新模型（含第三方聚合中转上的同名 id）。
  *
  * 默认对未知自定义中转走 openai-core（与 ST 的 CUSTOM 默认一致：不盲塞 top_k）。
  */
@@ -41,13 +41,15 @@ export type SamplerProfile =
 	| "openrouter-ext"
 	/** 核心 + top_k（Anthropic Messages） */
 	| "anthropic"
+	/** 核心 + top_k（Google Gemini 原生 config.{temperature,topP,topK,frequencyPenalty,presencePenalty}） */
+	| "google"
 	/** 核心 + top_k / repetition_penalty / min_p（本地 textgen / vLLM / Ollama 等） */
 	| "textgen-ext"
 	/** 不发任何采样（o 系列、部分 Kimi 等） */
 	| "none";
 
 interface SamplerTarget {
-	/** 连接配置里的 provider id（cpa / deepseek / openrouter / moonshotai…） */
+	/** 连接配置里的 provider id（openai / deepseek / openrouter / moonshotai…） */
 	provider?: string;
 	/** 模型 id */
 	modelId?: string;
@@ -73,7 +75,37 @@ const EXT_OPENROUTER = new Set<string>([
 	"top_a",
 ]);
 const EXT_ANTHROPIC = new Set<string>([...CORE_SAMPLER_KEYS, "top_k"]);
+const EXT_GOOGLE = new Set<string>([...CORE_SAMPLER_KEYS, "top_k"]);
 const EXT_TEXTGEN = new Set<string>([...CORE_SAMPLER_KEYS, "top_k", "repetition_penalty", "min_p"]);
+
+/** Google 原生 GenerateContentConfig 采样字段映射（snake_case → camelCase） */
+const GOOGLE_CONFIG_SAMPLER_KEYS: Readonly<Record<string, string>> = {
+	temperature: "temperature",
+	top_p: "topP",
+	top_k: "topK",
+	frequency_penalty: "frequencyPenalty",
+	presence_penalty: "presencePenalty",
+};
+
+function isGoogleNativeTarget(target: SamplerTarget, payload?: Record<string, unknown>): boolean {
+	const api = lower(target.api);
+	if (api === "google-generative-ai" || api === "google-vertex" || api === "google-gemini-cli") return true;
+	const provider = lower(target.provider);
+	const base = lower(target.baseUrl);
+	if (provider === "google" || provider === "google-vertex" || base.includes("generativelanguage.googleapis.com")) {
+		return true;
+	}
+	if (
+		payload &&
+		Array.isArray(payload.contents) &&
+		payload.config &&
+		typeof payload.config === "object" &&
+		!Array.isArray(payload.config)
+	) {
+		return true;
+	}
+	return false;
+}
 
 function lower(s: string | undefined): string {
 	return (s ?? "").trim().toLowerCase();
@@ -81,7 +113,7 @@ function lower(s: string | undefined): string {
 
 /**
  * 模型级：不接受（或固定）采样参数 → 请求体完全不带。
- * 匹配 id 本体与带前缀的中转名（如 moonshotai/kimi-k3、opencode 上的 kimi-k3）。
+ * 匹配 id 本体与带前缀的中转名（如 moonshotai/kimi-k3、中转前缀/kimi-k3）。
  */
 function modelForbidsSampling(modelId: string | undefined): boolean {
 	const id = lower(modelId);
@@ -111,6 +143,8 @@ export function resolveSamplerProfile(target: SamplerTarget): SamplerProfile {
 	const base = lower(target.baseUrl);
 
 	if (api === "anthropic-messages" || provider === "anthropic") return "anthropic";
+
+	if (isGoogleNativeTarget(target)) return "google";
 
 	if (
 		provider === "openrouter" ||
@@ -193,6 +227,8 @@ function allowedKeysForProfile(profile: SamplerProfile): Set<string> {
 			return new Set(EXT_OPENROUTER);
 		case "anthropic":
 			return new Set(EXT_ANTHROPIC);
+		case "google":
+			return new Set(EXT_GOOGLE);
 		case "textgen-ext":
 			return new Set(EXT_TEXTGEN);
 		default:
@@ -227,6 +263,22 @@ function normalizeSamplerValue(
 				lower(target.baseUrl).includes("longcat")
 			) {
 				return clamp(value, 0, 1);
+			}
+			// Anthropic / Claude：官方 temperature ∈ [0, 1]，>1 直接 400
+			if (
+				lower(target.api) === "anthropic-messages" ||
+				provider.includes("anthropic") ||
+				lower(target.modelId).includes("claude")
+			) {
+				return clamp(value, 0, 1);
+			}
+			// DeepSeek：走 openai-core 无 top_k 截尾保护，temperature=2.0 会导致解码概率分布坍塌并吐出乱码
+			if (
+				provider.includes("deepseek") ||
+				lower(target.baseUrl).includes("deepseek") ||
+				lower(target.modelId).includes("deepseek")
+			) {
+				return clamp(value, 0, 1.3);
 			}
 			// 常见范围 [0, 2]；超出仍写入但钳一下，避免离谱值
 			return clamp(value, 0, 2);
@@ -304,6 +356,26 @@ export function applyProjectedSamplers(
 	const projected = projectSamplers(samplers, target);
 	const profile = resolveSamplerProfile(target);
 	const out: Record<string, unknown> = { ...payload };
+
+	// Google 原生端点（google-generative-ai / google-vertex / google-gemini-cli）：
+	// 采样字段必须落在 payload.config.{temperature, topP, topK, frequencyPenalty, presencePenalty}，铺在顶层会被 SDK 静默忽略。
+	if (profile === "google" || (profile === "none" && isGoogleNativeTarget(target, payload))) {
+		const rawCfg =
+			out.config && typeof out.config === "object" && !Array.isArray(out.config)
+				? ({ ...(out.config as Record<string, unknown>) })
+				: {};
+		for (const key of [...CORE_SAMPLER_KEYS, ...EXTENDED_SAMPLER_KEYS, ...Object.keys(samplers)]) {
+			delete out[key];
+			const mapped = GOOGLE_CONFIG_SAMPLER_KEYS[key];
+			if (mapped && !(key in projected)) delete rawCfg[mapped];
+		}
+		for (const [key, val] of Object.entries(projected)) {
+			const mapped = GOOGLE_CONFIG_SAMPLER_KEYS[key];
+			if (mapped) rawCfg[mapped] = val;
+		}
+		out.config = rawCfg;
+		return out;
+	}
 
 	for (const key of Object.keys(samplers)) {
 		if (!(key in projected)) delete out[key];

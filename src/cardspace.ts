@@ -24,6 +24,8 @@ import { t } from "./i18n/index.ts";
 
 import { copyPathSafe } from "./fs-copy.ts";
 import { readJsonFile } from "./jsonio.ts";
+import { isV3WorkspaceDir, workspacePaths } from "./workspace.ts";
+import { WS_AGENT_SESSIONS_DIR, WS_META_DIR, WS_SESSIONS_DIR } from "./workspace-types.ts";
 import { buildZipBuffer, extractZipFile } from "./ziplite.ts";
 import {
 	ALL_CHATS_DIRS,
@@ -45,6 +47,8 @@ import {
 	CHATS_AGENT_DIR,
 	CHATS_DIR,
 	CHATS_RP_DIR,
+	DIRS,
+	GLOBAL_SESSIONS_SUBDIR,
 	cardDirOf,
 	cardsRoot,
 	chatDirOf,
@@ -100,8 +104,9 @@ export interface ChatInfo {
 
 // ---------- 卡文件夹 ----------
 
-/** 卡文件夹里的卡本体：排除 `卡.json` 与 `补充设定集.json`，优先匹配与目录同名的 .png/.json，避免用户上传其他文件劫持卡本体 */
+/** 卡文件夹里的卡本体：跳过 V3 工作区，排除 `卡.json` 与 `补充设定集.json`，优先匹配与目录同名的 .png/.json，避免用户上传其他文件劫持卡本体 */
 export function cardFileIn(dirAbs: string): string | null {
+	if (isV3WorkspaceDir(dirAbs)) return null;
 	let names: string[];
 	try {
 		names = readdirSync(dirAbs);
@@ -167,7 +172,7 @@ export function freeCardFolder(cwd: string, preferred: string): string {
 	const base = folderSafe(preferred) || "card";
 	let name = base;
 	let n = 2;
-	while (existsSync(cardDirOf(cwd, name)) && cardFileIn(cardDirOf(cwd, name)) !== null) {
+	while (existsSync(cardDirOf(cwd, name)) && (cardFileIn(cardDirOf(cwd, name)) !== null || isV3WorkspaceDir(cardDirOf(cwd, name)))) {
 		name = `${base}-${n}`;
 		n += 1;
 	}
@@ -538,31 +543,63 @@ export function latestChat(cardDir: string): ChatInfo | null {
 // ---------- 「当前是哪个子项目」——从会话目录反推，不另存状态 ----------
 
 /**
+ * 判断 sessionDir 是否为「无工作区独立会话」目录（`<cwd>/.liyuan-global/sessions`）。
+ */
+export function isGlobalSessionDir(sessionDir: string | undefined): boolean {
+	if (!sessionDir) return false;
+	const norm = sessionDir.replace(/[\\/]+$/, "");
+	return (
+		basename(norm).toLowerCase() === GLOBAL_SESSIONS_SUBDIR.toLowerCase() &&
+		basename(dirname(norm)).toLowerCase() === DIRS.global.toLowerCase()
+	);
+}
+
+/**
  * 会话目录（`<子项目>/会话`）→ 子项目目录。
  *
  * **会话就住在子项目里，所以目录本身就是答案**：不需要在进程里另存一份「当前哪个子项目」，
  * 也不需要把它传遍所有函数——凡是拿得到 `sessionManager.getSessionDir()` 的地方都能自己算出来。
- * 不是这个形状（老布局的 `~/.liyuan/agent/sessions/--<cwd>--/`、内存会话）返回 null。
+ * 不是这个形状（老布局的 `~/.liyuan/agent/sessions/--<cwd>--/`、无工作区独立会话、内存会话）返回 null。
  */
 export function chatDirOfSessionDir(sessionDir: string | undefined): string | null {
 	if (!sessionDir) return null;
+	if (isGlobalSessionDir(sessionDir)) return null;
 	const norm = sessionDir.replace(/[\\/]+$/, "");
-	if (basename(norm) !== CHAT_SESSIONS_DIR) return null;
+	// V3 工作区形态：<workspaceDir>/.liyuan/sessions（扮演）或 .liyuan/agent-sessions（写作）
+	const base = basename(norm);
+	if ((base === WS_SESSIONS_DIR || base === WS_AGENT_SESSIONS_DIR) && basename(dirname(norm)) === WS_META_DIR) {
+		const wsDir = dirname(dirname(norm));
+		if (wsDir && wsDir !== norm && isV3WorkspaceDir(wsDir)) return wsDir;
+	}
+	if (base !== CHAT_SESSIONS_DIR) return null;
 	const parent = dirname(norm);
 	return parent && parent !== norm ? parent : null;
 }
 
-/** 会话目录所属子项目的形态：`写作对话/` 目录或 meta.mode="agent" 返回 "agent"；其余返回 undefined */
+/**
+ * 会话目录所属子项目/工作区的形态：
+ * - 无工作区独立会话（`.liyuan-global/sessions`）→ 恒为 `"agent"`；
+ * - V3 工作区按会话轨道目录判定：`.liyuan/agent-sessions` → `"agent"`，`.liyuan/sessions` → 扮演（不再被 workspace.json.mode 锁死）；
+ * - 旧布局读 `写作对话/` 或 `对话.json`。
+ */
 export function chatModeOfSessionDir(sessionDir: string | undefined): "agent" | undefined {
-	const chatDir = chatDirOfSessionDir(sessionDir);
-	const cardDir = chatDir ? cardDirOfChatDir(chatDir) : null;
-	if (!chatDir || !cardDir) return undefined;
+	if (!sessionDir) return undefined;
+	if (isGlobalSessionDir(sessionDir)) return "agent";
+	const norm = sessionDir.replace(/[\\/]+$/, "");
+	const chatDir = chatDirOfSessionDir(norm);
+	if (!chatDir) return undefined;
+	if (isV3WorkspaceDir(chatDir)) {
+		return basename(norm) === WS_AGENT_SESSIONS_DIR ? "agent" : undefined;
+	}
+	const cardDir = cardDirOfChatDir(chatDir);
+	if (!cardDir) return undefined;
 	if (basename(dirname(chatDir)) === CHATS_AGENT_DIR) return "agent";
 	return readChatMeta(cardDir, basename(chatDir))?.mode;
 }
 
-/** 子项目目录 → 卡文件夹目录（`cards/<卡>/{扮演对话|写作对话|对话}/<id>` 的上两级）；不是这个形状返回 null */
+/** 子项目目录 → 卡文件夹目录；V3 单层工作区直接返回自身 */
 export function cardDirOfChatDir(chatDir: string): string | null {
+	if (isV3WorkspaceDir(chatDir)) return chatDir;
 	const up = dirname(chatDir);
 	if (!isChatsRootDirName(basename(up))) return null;
 	const cardDir = dirname(up);
@@ -594,7 +631,13 @@ export function chatDataPath(
 	kind: ChatDataKind,
 ): string {
 	const chatDir = chatDirOfSessionDir(sessionDir);
-	if (chatDir) return join(chatDir, CHAT_DATA_FILES[kind]);
+	if (chatDir) {
+		if (isV3WorkspaceDir(chatDir)) {
+			const p = workspacePaths(chatDir);
+			return kind === "state" ? p.stateFile : kind === "worldline" ? p.worldlineFile : p.panelsFile;
+		}
+		return join(chatDir, CHAT_DATA_FILES[kind]);
+	}
 	return join(dir(cwd, LEGACY_DIR_KEYS[kind]), `${sessionId}.json`);
 }
 
@@ -615,7 +658,6 @@ export const CARD_LEVEL_KEYS = [
 	"greetingIndex",
 	"disabledLore",
 	"cardSkinOff",
-	"preset",
 	"sandboxAllow",
 	"sandboxBashAllow",
 ] as const satisfies ReadonlyArray<keyof RpConfig>;
@@ -691,14 +733,15 @@ export function readChatSummary(chatDir: string | null | undefined): string | un
 	}
 }
 
-/** 写入项目级跨会话前情提要（`<子项目>/前情提要.md`），供同项目新开会话无缝接力 */
+/** 写入项目级跨会话前情提要（V3：`<ws>/.liyuan/recap.md`；V2：`<子项目>/前情提要.md`），供同项目新开会话无缝接力 */
 export function writeChatSummary(chatDir: string | null | undefined, summary: string): void {
 	if (!chatDir) return;
 	const text = summary.trim();
 	if (!text) return;
 	try {
-		mkdirSync(chatDir, { recursive: true });
-		writeFileSync(chatSummaryPath(chatDir), `${text}\n`, "utf8");
+		const target = chatSummaryPath(chatDir);
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, `${text}\n`, "utf8");
 	} catch {
 		/* 旁路文件写失败不影响主流程 */
 	}
@@ -853,12 +896,13 @@ export function listChatMarkdownAssets(chatDir: string | null | undefined): Chat
 				continue;
 			}
 			if (!st.isFile()) continue;
+			const memPrefix = isV3WorkspaceDir(chatDir) ? "memory/" : `${CHAT_DOCS_MEMORY_DIR}/`;
 			const category: ChatMarkdownAsset["category"] =
 				relPath === "APPEND_SYSTEM.md"
 					? "rules"
 					: relPath === CHAT_SUMMARY_FILE
 						? "summary"
-						: relPath.startsWith(`${CHAT_DOCS_MEMORY_DIR}/`)
+						: relPath.startsWith(memPrefix)
 							? "memory"
 							: "file";
 			out.push({
@@ -871,9 +915,10 @@ export function listChatMarkdownAssets(chatDir: string | null | undefined): Chat
 		}
 	};
 	walk(chatDir, "");
+	const memIndexRel = isV3WorkspaceDir(chatDir) ? `memory/${CHAT_MEMORY_INDEX_FILE}` : `${CHAT_DOCS_MEMORY_DIR}/${CHAT_MEMORY_INDEX_FILE}`;
 	const rank = (a: ChatMarkdownAsset): number => {
 		if (a.relPath === "APPEND_SYSTEM.md") return 0;
-		if (a.relPath === `${CHAT_DOCS_MEMORY_DIR}/${CHAT_MEMORY_INDEX_FILE}`) return 1;
+		if (a.relPath === memIndexRel) return 1;
 		if (a.relPath === CHAT_SUMMARY_FILE) return 2;
 		if (a.category === "memory") return 3;
 		return 4;

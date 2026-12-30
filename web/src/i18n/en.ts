@@ -12,6 +12,7 @@ import { panels } from "./en/panels.ts";
 import { powers } from "./en/powers.ts";
 import { preset } from "./en/preset.ts";
 import { sessions } from "./en/sessions.ts";
+import { workspace } from "./en/workspace.ts";
 
 export const en: Record<string, string> = {
 	...core,
@@ -24,4 +25,5 @@ export const en: Record<string, string> = {
 	...connect,
 	...powers,
 	...panels,
+	...workspace,
 };

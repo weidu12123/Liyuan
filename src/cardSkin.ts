@@ -106,9 +106,31 @@ export function requiredLiteral(source: string): string | null {
 		let width = 1;
 		if (c === "\\") {
 			const n = source[i + 1];
-			width = 2;
-			// \d \s \w \b \n \u… 是类/断言/转义序列，不是字面量；\< \/ \. 这类是
-			lit = n && !/[dDsSwWbBnrtvfkpPxu0-9]/.test(n) ? n : null;
+			if (n === "u") {
+				const brace = /^\\u\{[0-9a-fA-F]+\}/.exec(source.slice(i));
+				const hex4 = /^\\u[0-9a-fA-F]{4}/.exec(source.slice(i));
+				width = brace?.[0].length ?? hex4?.[0].length ?? 2;
+				lit = null;
+			} else if (n === "x") {
+				const hex2 = /^\\x[0-9a-fA-F]{2}/.exec(source.slice(i));
+				width = hex2?.[0].length ?? 2;
+				lit = null;
+			} else if (n === "p" || n === "P") {
+				const prop = /^\\[pP]\{[^}]+\}/.exec(source.slice(i));
+				width = prop?.[0].length ?? 2;
+				lit = null;
+			} else if (n === "k") {
+				const backref = /^\\k<[^>]+>/.exec(source.slice(i));
+				width = backref?.[0].length ?? 2;
+				lit = null;
+			} else if (n === "c" && i + 2 < source.length) {
+				width = 3;
+				lit = null;
+			} else {
+				width = 2;
+				// \d \s \w \b \n \u… 是类/断言/转义序列，不是字面量；\< \/ \. 这类是
+				lit = n && !/[dDsSwWbBnrtvfkpPxu0-9]/.test(n) ? n : null;
+			}
 		} else if (c === "[") {
 			// 字符类整体跳过（类里任一字符都不是「必须出现的那一个」）
 			let j = i + 1;
@@ -121,7 +143,11 @@ export function requiredLiteral(source: string): string | null {
 			neutral = m?.[1] !== "?=";
 		} else if (c === ")") {
 			neutral = true;
-		} else if (c === "." || c === "^" || c === "$" || c === "?" || c === "*" || c === "+" || c === "{") {
+		} else if (c === "{") {
+			const q = /^\{\d+(?:,\d*)?\}/.exec(source.slice(i));
+			width = q?.[0].length ?? 1;
+			lit = null;
+		} else if (c === "." || c === "^" || c === "$" || c === "?" || c === "*" || c === "+") {
 			lit = null;
 		} else {
 			lit = c;
@@ -199,7 +225,7 @@ function structurePieces(text: string): string[] {
 /** 可见字符（剥注释/脚本/样式/标签再去空白）——只用于比对「内容还在不在」，不做渲染 */
 function visibleOf(text: string): string {
 	return text
-		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/<!--[\s\S]*?--!?>/g, "")
 		.replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
 		.replace(/<style\b[\s\S]*?<\/style\s*>/gi, "")
 		.replace(/<[^>]*>/g, "")

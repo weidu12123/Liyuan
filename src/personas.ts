@@ -25,6 +25,8 @@ export interface PersonaStore {
 	current: string | null;
 	/** 按卡锁定：卡路径 → persona id */
 	byCard: Record<string, string>;
+	/** 按 V3 工作区锁定：workspaceId → persona id */
+	byWorkspace?: Record<string, string>;
 }
 
 const storePath = (cwd: string) => join(cwd, PERSONAS_FILE);
@@ -39,20 +41,24 @@ function personaAvatarAbsPath(cwd: string, id: string): string {
 	return join(cwd, personaAvatarRelPath(id));
 }
 
-const EMPTY: PersonaStore = { personas: [], current: null, byCard: {} };
+const EMPTY: PersonaStore = { personas: [], current: null, byCard: {}, byWorkspace: {} };
 
 export function loadPersonas(cwd: string): PersonaStore {
 	const p = storePath(cwd);
-	if (!existsSync(p)) return { ...EMPTY, byCard: {} };
+	if (!existsSync(p)) return { ...EMPTY, byCard: {}, byWorkspace: {} };
 	try {
 		const raw = JSON.parse(readFileSync(p, "utf8")) as Partial<PersonaStore>;
+		const byWorkspace = raw.byWorkspace && typeof raw.byWorkspace === "object"
+			? { ...(raw.byWorkspace as Record<string, string>) }
+			: {};
 		return {
 			personas: Array.isArray(raw.personas) ? raw.personas.filter(isPersona) : [],
 			current: typeof raw.current === "string" ? raw.current : null,
 			byCard: raw.byCard && typeof raw.byCard === "object" ? { ...(raw.byCard as Record<string, string>) } : {},
+			byWorkspace,
 		};
 	} catch {
-		return { ...EMPTY, byCard: {} };
+		return { ...EMPTY, byCard: {}, byWorkspace: {} };
 	}
 }
 
@@ -138,18 +144,64 @@ export function deletePersona(cwd: string, store: PersonaStore, id: string): Per
 	const withClear = findPersona(store, id) ? clearPersonaAvatar(cwd, store, id) : store;
 	const byCard: Record<string, string> = {};
 	for (const [card, pid] of Object.entries(withClear.byCard)) if (pid !== id) byCard[card] = pid;
+	const byWorkspace: Record<string, string> = {};
+	for (const [wsId, pid] of Object.entries(withClear.byWorkspace ?? {})) if (pid !== id) byWorkspace[wsId] = pid;
 	return {
 		...withClear,
 		personas: withClear.personas.filter((p) => p.id !== id),
 		current: withClear.current === id ? null : withClear.current,
 		byCard,
+		byWorkspace,
 	};
 }
 
 export const findPersona = (store: PersonaStore, id: string | null | undefined): Persona | null =>
 	id ? (store.personas.find((p) => p.id === id) ?? null) : null;
 
-/** 打开某卡时应选用的 persona（卡锁定优先，回落全局 current） */
-export function personaForCard(store: PersonaStore, cardPath: string): Persona | null {
-	return findPersona(store, store.byCard[cardPath]) ?? findPersona(store, store.current);
+function extractWorkspaceIdFromRef(cardPath: string): string | null {
+	const norm = cardPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+	if (!norm.startsWith("cards/")) return null;
+	const rest = norm.slice("cards/".length);
+	const first = rest.split("/")[0] ?? "";
+	return first || null;
+}
+
+/** 打开某卡/工作区时应选用的 persona（工作区锁定 / 卡锁定 / 迁移前旧卡引用优先，回落全局 current） */
+export function personaForCard(
+	store: PersonaStore,
+	cardPath: string,
+	workspaceId?: string,
+	legacyCardRef?: string,
+): Persona | null {
+	const wsId = workspaceId || extractWorkspaceIdFromRef(cardPath);
+	const wsLocked = wsId ? store.byWorkspace?.[wsId] : store.byWorkspace?.[cardPath];
+	const legacyLocked = legacyCardRef
+		? (store.byCard[legacyCardRef] ?? store.byCard[legacyCardRef.replace(/\//g, "\\")])
+		: undefined;
+	return (
+		findPersona(store, wsLocked) ??
+		findPersona(store, store.byCard[cardPath]) ??
+		findPersona(store, legacyLocked) ??
+		findPersona(store, store.current)
+	);
+}
+
+/** 仅返回显式锁定到该工作区/卡的 persona（绝不回落全局默认 current；供写作模式防串味） */
+export function explicitPersonaForCard(
+	store: PersonaStore,
+	cardPath: string,
+	workspaceId?: string,
+	legacyCardRef?: string,
+): Persona | null {
+	const wsId = workspaceId || extractWorkspaceIdFromRef(cardPath);
+	const wsLocked = wsId ? store.byWorkspace?.[wsId] : store.byWorkspace?.[cardPath];
+	const legacyLocked = legacyCardRef
+		? (store.byCard[legacyCardRef] ?? store.byCard[legacyCardRef.replace(/\//g, "\\")])
+		: undefined;
+	return (
+		findPersona(store, wsLocked) ??
+		findPersona(store, store.byCard[cardPath]) ??
+		findPersona(store, legacyLocked) ??
+		null
+	);
 }

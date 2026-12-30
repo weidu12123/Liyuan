@@ -13,7 +13,7 @@ test("预览请求：默认第一条开场与卡内初值，greeting/message/var
 	const r = buildCardPreviewRequest("p1", data(), {});
 	assert.equal(r.message, "第一条");
 	assert.deepEqual(r.variables, { hp: 1 });
-	assert.equal(r.wait, 3000);
+	assert.equal(r.wait, 2500);
 	const custom = buildCardPreviewRequest("p2", data(), { greeting: 1, variables: { hp: 9 }, wait: 99999 });
 	assert.equal(custom.message, "第二条");
 	assert.deepEqual(custom.variables, { hp: 9 });
@@ -50,7 +50,7 @@ test("挂起表：没有页面立刻返回说明；有页面等第一份回报�
 	const hub = new CardPreviewHub((r) => { sent = r; return listeners; });
 	const request = buildCardPreviewRequest(hub.nextId(), data(), { wait: 500 });
 	const offline = await hub.run(request);
-	assert.match(offline.note ?? "", /没有连接的页面/);
+	assert.match(offline.note ?? "", /当前没有已连接的浏览器页面|没有连接的页面/);
 	listeners = 1;
 	const pending = hub.run(request, 5000);
 	assert.equal(hub.pending().length, 1);

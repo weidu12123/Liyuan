@@ -342,7 +342,7 @@ test("wire + skin: narrative 先正则后策略，state 变成 HTML 载荷", () 
 		charName: "样本卡",
 		userName: "旅人",
 	};
-	const raw = `她走了过来。\n\n<state1>\n姓名: 白荷\n好感: 60\n</state1>`;
+	const raw = `她走了过来。\n\n<state1>\n姓名: 苏婉\n好感: 60\n</state1>`;
 	const w = toWireMsg(
 		{ role: "assistant", content: [{ type: "text", text: raw }] },
 		names,
@@ -351,7 +351,7 @@ test("wire + skin: narrative 先正则后策略，state 变成 HTML 载荷", () 
 	assert.ok(w);
 	assert.equal(w!.channel, "narrative");
 	assert.ok(!w!.text.includes("<state1>"), "标记须被皮肤吃掉");
-	assert.ok(w!.text.includes("白荷"));
+	assert.ok(w!.text.includes("苏婉"));
 	assert.ok(w!.text.includes("```html") || w!.text.includes("<!DOCTYPE html>"));
 });
 
@@ -471,4 +471,44 @@ test("summarizeToolResult：取首个 text 块并截断", () => {
 	assert.equal(summarizeToolResult({ content: [{ type: "image" }, { type: "text", text: "x".repeat(300) }] }).length, 201);
 	assert.equal(summarizeToolResult({ content: [] }), "");
 	assert.equal(summarizeToolResult(null), "");
+});
+
+test("toWireMsg：扮演时间线含 draft=true 正文时，卡皮肤与旁路前端仅作用于正文段，绝不污染幕后备忘；liyuanOocReply 自动归 backstage", () => {
+	const skin = {
+		rules: [{ name: "替换标记", source: "<tag>([^<]+)</tag>", flags: "g", replace: "【皮肤:$1】" }],
+		charName: "青梧",
+		userName: "沈舟",
+	};
+	const msg = {
+		role: "assistant",
+		content: [{ type: "text", text: "正式正文<tag>状态</tag>" }],
+		details: {
+			rpFrontAddon: "<tag>尾栏</tag>",
+			rpTimeline: [
+				{ kind: "text", text: "步骤一：幕后备忘保留原样<tag>不应被皮肤替换</tag>" },
+				{ kind: "tool", activities: [{ kind: "tool_start", name: "skill_read", detail: "查阅技能" }] },
+				{ kind: "text", text: "正式正文<tag>状态</tag>", draft: true },
+			],
+		},
+	};
+	const w = toWireMsg(msg, names, { skin });
+	assert.ok(w);
+	assert.equal(w!.channel, "narrative");
+	assert.equal(w!.timeline?.length, 3);
+	const prepSeg = w!.timeline![0] as { kind: string; text: string };
+	const proseSeg = w!.timeline![2] as { kind: string; text: string; draft?: boolean };
+	assert.ok(prepSeg.text.includes("<tag>不应被皮肤替换</tag>"), "幕后备忘段不得套用卡皮肤或追加尾栏");
+	assert.ok(!prepSeg.text.includes("尾栏"), "旁路前端不得附加到幕后备忘段");
+	assert.ok(proseSeg.draft === true && proseSeg.text.includes("【皮肤:状态】") && proseSeg.text.includes("【皮肤:尾栏】"), "正式正文段正常套皮肤并附加尾栏");
+
+	const ooc = toWireMsg(
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "已核对冷鹰设定。" }],
+			details: { liyuanOocReply: true, rpTimeline: [{ kind: "text", text: "先查一下设定。" }, { kind: "text", text: "已核对冷鹰设定。" }] },
+		},
+		names,
+		{ skin },
+	);
+	assert.equal(ooc?.channel, "backstage", "自动识别的戏外协作轮应走 backstage 通道");
 });

@@ -73,16 +73,16 @@ test("rebuildHistory：送模侧作者正则（promptOnly/破坏性）剥「作�
 			message: {
 				role: "assistant",
 				content: [
-					{ type: "text", text: "正文一句。\n\n<w2g>选项：1 走 2 停</w2g>\n\n<SexualScene>内容</SexualScene>" },
+					{ type: "text", text: "正文一句。\n\n<w2g>选项：1 走 2 停</w2g>\n\n<HiddenNote>内容</HiddenNote>" },
 				],
 			},
 		},
 	];
 	const promptRulesFixture: DisplayRule[] = [
-		// TG-ai看不见 同款：剥 VariableCheck/SexualScene/Disclaimer/w2g
+		// 隐藏块同款：剥 VariableCheck/HiddenNote/Disclaimer/w2g
 		{
-			name: "TG-ai看不见",
-			source: "<(VariableCheck|SexualScene|Disclaimer|w2g)>([\\s\\S]*?)<\\/\\1>|<!--([\\s\\S]*?)-->",
+			name: "隐藏块规则",
+			source: "<(VariableCheck|HiddenNote|Disclaimer|w2g)>([\\s\\S]*?)<\\/\\1>|<!--([\\s\\S]*?)-->",
 			flags: "g",
 			replace: "",
 		},
@@ -91,10 +91,10 @@ test("rebuildHistory：送模侧作者正则（promptOnly/破坏性）剥「作�
 	const sent = history[history.length - 1].text;
 	assert.ok(sent.includes("正文一句"), "正文保留");
 	assert.ok(!sent.includes("w2g"), "作者 promptOnly 规则剥掉不想让模型看的块");
-	assert.ok(!sent.includes("SexualScene"), "同上");
+	assert.ok(!sent.includes("HiddenNote"), "同上");
 	// 对照组：不传规则 → 块原样进历史（unwrapped 内容仍在）
 	const { history: ctrl } = rebuildHistory(branch);
-	assert.ok(ctrl[ctrl.length - 1].text.includes("SexualScene") || ctrl[ctrl.length - 1].text.includes("内容"), "无规则时不剥");
+	assert.ok(ctrl[ctrl.length - 1].text.includes("HiddenNote") || ctrl[ctrl.length - 1].text.includes("内容"), "无规则时不剥");
 });
 
 test("rebuildHistory：送模侧深度限定——旧状态栏剥掉，最新那条留着当模型的格式模仿源", () => {
@@ -252,7 +252,7 @@ test("末端注入：导演备注——有则成末块（紧贴原话之前）�
 
 // ---------------- 素材装载 ----------------
 
-test("loadStageMaterials：第 1 步清零态——保留 presetDoc（采样与正则），不直接装配或写入预设文本", () => {
+test("loadStageMaterials：旧酒馆 preset.json 彻底素材化——引擎不解析也不注入", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "liyuan-mat-"));
 	try {
 		writeFileSync(
@@ -277,9 +277,6 @@ test("loadStageMaterials：第 1 步清零态——保留 presetDoc（采样与�
 
 		const m = loadStageMaterials(cwd);
 		assert.equal(m.card.name, "云澜");
-		assert.equal(m.presetDoc?.kind, "rp", "旧梨园格式仍能读");
-		assert.equal(m.presetDoc?.name, "preset", "预设名取文件名");
-		assert.equal(m.presetDoc?.samplers.temperature, 0.9, "采样参数从装载的预设取");
 		assert.equal(constantLoreOf(m).length, 0);
 
 		const sp = buildStageSystemPrompt({
@@ -289,20 +286,7 @@ test("loadStageMaterials：第 1 步清零态——保留 presetDoc（采样与�
 			userRules: m.userRules,
 			cardAgents: m.cardAgents,
 		});
-		assert.ok(!sp.includes("文风基调：清冷"), "第 1 步已解除静态转译与直通拼接，预设文本不进 system");
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-	}
-});
-
-test("无预设＝真的无预设：config.preset 空 → presetDoc 为 null", () => {
-	const cwd = mkdtempSync(join(tmpdir(), "liyuan-def-"));
-	try {
-		writeFileSync(join(cwd, "card.json"), JSON.stringify({ data: { name: "云澜", first_mes: "你来了。" } }));
-		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "沈舟" }));
-
-		const m = loadStageMaterials(cwd);
-		assert.equal(m.presetDoc, null, "无预设时 presetDoc 为 null");
+		assert.ok(!sp.includes("文风基调：清冷"), "旧酒馆 preset.json 纯素材化后绝不进 system");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
@@ -373,7 +357,18 @@ test("刀1 · applyHistoryInjections：空片段保持原序列；depth=0/1/2/�
 
 test("三层 .md 装配 · userRules 置前（含宏求值）、preHistory 落于摘要前、after 按 order 升序并剥除末尾预填", () => {
 	const shippedAppend = readFileSync(join(process.cwd(), "assets", "APPEND_SYSTEM.md"), "utf8");
-	assert.ok(shippedAppend.includes("正文是工件"), "随包 APPEND_SYSTEM.md 含完整扮演协议");
+	assert.ok(shippedAppend.includes("正文交付"), "随包 APPEND_SYSTEM.md 含扮演模式正文交付协议");
+
+	const spV3 = buildStageSystemPrompt({
+		card,
+		config,
+		constantLore: [],
+		v3AgenticRp: true,
+	});
+	assert.ok(
+		spV3.includes("【世界状态】") && spV3.includes("【活跃面板】") && spV3.includes("memory_search"),
+		"V3 扮演消息流约定应包含世界状态、活跃面板与 memory_search 通道说明",
+	);
 
 	const sp = buildStageSystemPrompt({
 		card,
@@ -383,7 +378,7 @@ test("三层 .md 装配 · userRules 置前（含宏求值）、preHistory 落�
 		extraSystemFragments: ["【运行时附加系统段】"],
 	});
 	const idxPreset = sp.indexOf("【运行时附加系统段】");
-	const idxGlobal = sp.indexOf("正文是工件");
+	const idxGlobal = sp.indexOf("正文交付");
 	const idxCardRule = sp.indexOf("卡级规矩：只用云澜名。");
 	const idxRules = sp.indexOf("# 消息流约定");
 	assert.ok(idxPreset >= 0 && idxGlobal > idxPreset && idxCardRule > idxGlobal && idxRules > idxCardRule, "system 顺序为：额外前置 → 全局APPEND → 卡级APPEND → 梨园约定");
@@ -393,8 +388,8 @@ test("三层 .md 装配 · userRules 置前（含宏求值）、preHistory 落�
 		{ role: "assistant" as const, text: "旧asst" },
 	];
 	const frags: PromptFragment[] = [
-		{ id: "pre-u", placement: "preHistory", role: "user", text: "破限唤醒" },
-		{ id: "pre-a", placement: "preHistory", role: "assistant", text: "破限承诺" },
+		{ id: "pre-u", placement: "preHistory", role: "user", text: "前置引导" },
+		{ id: "pre-a", placement: "preHistory", role: "assistant", text: "前置确认" },
 		{ id: "a-hi", placement: "after", role: "user", text: "after高权重", order: 200 },
 		{ id: "a-lo", placement: "after", role: "system", text: "after低权重", order: 10 },
 		{ id: "a-prefill", placement: "after", role: "assistant", text: "OUTPUT <think_fox~>", order: 500 },
@@ -405,9 +400,9 @@ test("三层 .md 装配 · userRules 置前（含宏求值）、preHistory 落�
 	});
 
 	assert.equal(out[0]!.role, "user");
-	assert.equal(out[0]!.text, "破限唤醒");
+	assert.equal(out[0]!.text, "前置引导");
 	assert.equal(out[1]!.role, "assistant");
-	assert.equal(out[1]!.text, "破限承诺");
+	assert.equal(out[1]!.text, "前置确认");
 	assert.equal(out[2]!.role, "user");
 	assert.equal(out[2]!.text, "【前情提要】更早的剧情。");
 	assert.equal(out[3]!.role, "user");

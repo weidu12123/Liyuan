@@ -21,10 +21,16 @@ export { isBlockedExternalScriptNode, isCallFromPresetFrameStack, scriptFrameMet
 
 type HostWindow = Window & { [AUTHOR_SCRIPTS_GLOBAL]?: AuthorScript[] };
 
-/** 这些节点是梨园自己的：React 根（及其祖先） */
+/** 这些节点是梨园自己的：React 根（及其祖先）、自定义样式、显式放行脚本及梨园 Portal 弹窗 */
 function isLiyuanOwned(el: Element, root: Element | null): boolean {
-	if (!root) return false;
-	return el === root || el.contains(root);
+	if (root && (el === root || el.contains(root))) return true;
+	if (el.id === "liyuan-user-custom-css" || el.id.startsWith("liyuan-")) return true;
+	if (el.getAttribute("data-liyuan-allow") === "1" || el.hasAttribute("data-liyuan-ui")) return true;
+	const cls = typeof el.className === "string" ? el.className : "";
+	if (/\b(?:modal-backdrop|v3-modal-backdrop|story-modal-backdrop|pp-modal-backdrop|confirm-backdrop)\b/.test(cls)) {
+		return true;
+	}
+	return false;
 }
 
 /**

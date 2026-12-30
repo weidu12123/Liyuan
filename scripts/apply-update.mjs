@@ -8,7 +8,7 @@
  *   卡级配置与全部子项目的会话/账本）、全部 .liyuan-* 数据目录、
  *   node_modules）绝不触碰
  * - 覆盖前把旧代码备份到 .liyuan-cache/backup-<旧版本>/（同白名单），失败按备份回滚
- * - package.json 依赖有变时删 node_modules/.liyuan-deps-ok 标记，启动脚本据此重跑 npm install
+ * - package.json 依赖有变时写 .liyuan-cache/needs-npm-install 标记，启动脚本据此重跑 npm install
  * - 成败都清 pending（失败留 update-failed.log），绝不让启动死循环
  *
  * 退出码恒为 0：更新失败不阻断启动（旧版本继续可用）。
@@ -43,12 +43,16 @@ const CODE_PATHS = [
 	"docs",
 	"package.json",
 	"package-lock.json",
+	"tsconfig.json",
+	"tsconfig.base.json",
 	"start.bat",
 	"start.sh",
 	"start.command",
 	"Dockerfile",
 	"docker-compose.yml",
+	"docker-entrypoint.sh",
 	"README.md",
+	"README_zh.md",
 	"LICENSE",
 	"RELEASE.txt",
 	"liyuan.config.example.json",
@@ -68,10 +72,9 @@ function syncDefaultCards(stagedDir) {
 }
 
 /**
- * assets 根下的 *.md ＝ 提示词槽位底座（SYSTEM.md / APPEND_SYSTEM.md / AUTHORING.md…）。
+ * assets 根下的 *.md/*.txt ＝ 提示词槽位底座（SYSTEM.md / APPEND_SYSTEM.md / AGENT_APPEND_SYSTEM.md…）。
  * 它们是模块按 import.meta.url 直接读的产品文件，不是用户素材（用户的活件在 <agentDir>），
- * 所以按规则整取——**更新一次就该拿到一次**。漏掉的代价是模块读不到文件：1.6.0 桌面版漏了
- * AUTHORING.md，每一拍开演都 ENOENT；原地更新若也不同步，1.5.x 升上来的安装会撞同一个坑。
+ * 所以按规则整取——更新一次就该拿到一次。
  */
 function syncPromptSlots(stagedDir) {
 	const dst = join(cwd, "assets");
@@ -85,6 +88,43 @@ function syncPromptSlots(stagedDir) {
 			continue;
 		}
 		cpSync(from, join(dst, f), { force: true });
+	}
+}
+
+/** Windows 瞬时文件句柄锁容错删除 */
+const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+
+/** 计算根 package.json 与 packages 子包依赖签名，确保任何依赖变更均触发重装 */
+function readDepsSignature(rootDir) {
+	const parts = [];
+	const manifests = [join(rootDir, "package.json")];
+	const pkgDir = join(rootDir, "packages");
+	if (existsSync(pkgDir)) {
+		for (const name of readdirSafe(pkgDir).sort()) {
+			const m = join(pkgDir, name, "package.json");
+			if (existsSync(m)) manifests.push(m);
+		}
+	}
+	for (const m of manifests) {
+		try {
+			const pkg = JSON.parse(readFileSync(m, "utf8"));
+			parts.push(JSON.stringify(pkg.dependencies ?? {}) + JSON.stringify(pkg.devDependencies ?? {}));
+		} catch {
+			/* ignore */
+		}
+	}
+	return parts.join("|");
+}
+
+/** 随仓发行的只读模板目录（不含 assets/presets、assets/cards、assets/lorebooks、assets/personas 用户库） */
+function syncShippedAssetDirs(stagedDir) {
+	for (const sub of ["skills", "brand"]) {
+		const from = join(stagedDir, "assets", sub);
+		if (!existsSync(from)) continue;
+		const to = join(cwd, "assets", sub);
+		rmSync(to, RM_OPTS);
+		mkdirSync(dirname(to), { recursive: true });
+		cpSync(from, to, { recursive: true, force: true });
 	}
 }
 
@@ -123,25 +163,30 @@ function main() {
 	try {
 		const oldPkg = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
 		oldVer = oldPkg.version ?? "unknown";
-		oldDeps = JSON.stringify(oldPkg.dependencies ?? {}) + JSON.stringify(oldPkg.devDependencies ?? {});
 	} catch {
 		/* 保守继续 */
 	}
-	try {
-		const newPkg = JSON.parse(readFileSync(join(staged, "package.json"), "utf8"));
-		newDeps = JSON.stringify(newPkg.dependencies ?? {}) + JSON.stringify(newPkg.devDependencies ?? {});
-	} catch {
-		/* ignore */
-	}
+	oldDeps = readDepsSignature(cwd);
+	newDeps = readDepsSignature(staged);
 
 	log(`应用更新 v${oldVer} → v${pending.version} …`);
 
-	// 1) 备份旧代码（同白名单；已有同名备份先清）
+	// 1) 备份旧代码及随仓产品资产（同白名单；已有同名备份先清）
 	const backupDir = join(cwd, ".liyuan-cache", `backup-${oldVer}`);
 	rmSync(backupDir, { recursive: true, force: true });
 	const backedUp = [];
+	const backupItems = [...CODE_PATHS, "assets/skills", "assets/brand"];
+	for (const f of readdirSafe(join(cwd, "assets"))) {
+		if (!f.endsWith(".md") && !f.endsWith(".txt")) continue;
+		const abs = join(cwd, "assets", f);
+		try {
+			if (statSync(abs).isFile()) backupItems.push(join("assets", f));
+		} catch {
+			/* ignore */
+		}
+	}
 	try {
-		for (const rel of CODE_PATHS) {
+		for (const rel of backupItems) {
 			const from = join(cwd, rel);
 			if (!existsSync(from)) continue;
 			const to = join(backupDir, rel);
@@ -163,19 +208,20 @@ function main() {
 			if (!existsSync(from)) continue; // 新包没有的路径：保留旧的（如 RELEASE.txt 平台差异）
 			const to = join(cwd, rel);
 			// 目录先删后拷，避免旧版残留文件（改名/删除的模块）叠加
-			rmSync(to, { recursive: true, force: true });
+			rmSync(to, RM_OPTS);
 			mkdirSync(dirname(to), { recursive: true });
 			cpSync(from, to, { recursive: true, force: true });
 		}
 		syncDefaultCards(staged);
 		syncPromptSlots(staged);
+		syncShippedAssetDirs(staged);
 	} catch (err) {
 		log(`覆盖失败，回滚到 v${oldVer}：${err?.message ?? err}`);
 		try {
 			for (const rel of backedUp) {
 				const from = join(backupDir, rel);
 				const to = join(cwd, rel);
-				rmSync(to, { recursive: true, force: true });
+				rmSync(to, RM_OPTS);
 				mkdirSync(dirname(to), { recursive: true });
 				cpSync(from, to, { recursive: true, force: true });
 			}

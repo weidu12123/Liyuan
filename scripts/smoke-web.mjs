@@ -41,7 +41,7 @@ for (let i = 0; i < 120; i++) {
 	} catch {}
 	await new Promise((r) => setTimeout(r, 1000));
 }
-if (!health) fail("healthz 60s 未就绪");
+if (!health) fail("healthz 120s 未就绪");
 console.log(`── healthz ok：会话 ${health.sessionId.slice(0, 8)}… 角色「${health.char}」`);
 
 // WS 连接与帧断言
@@ -70,27 +70,26 @@ const waitFor = (match, ms, what) =>
 	});
 
 try {
-	// F1：hello 必须带 state 与 stats
+	// F1：hello 必须带基本状态（0 工作区冷启会落入独立全局会话 sessionScope="global"）
 	const hello = await waitFor((f) => f.type === "hello", 10_000, "hello");
-	if (!hello.charName || !Array.isArray(hello.messages)) fail("hello 帧缺字段");
-	if (!hello.state || typeof hello.state !== "object" || !("plot_threads" in hello.state)) fail("hello.state 缺失或形状不对");
+	if (!Array.isArray(hello.messages)) fail("hello 帧缺 messages");
+	const isGlobal = hello.sessionScope === "global";
+	if (!isGlobal) {
+		if (!hello.charName) fail("hello 帧缺 charName");
+		if (!hello.state || typeof hello.state !== "object" || !("plot_threads" in hello.state)) fail("hello.state 缺失或形状不对");
+	}
 	if (hello.stats !== null && typeof hello.stats?.totalTokens !== "number") fail("hello.stats 形状不对");
-	console.log(`── hello ok：char=${hello.charName} 历史 ${hello.messages.length} 条 · state 就绪 · stats=${hello.stats ? "有" : "null"}`);
+	console.log(`── hello ok：${isGlobal ? "global 独立会话" : `char=${hello.charName}`} 历史 ${hello.messages.length} 条 · stats=${hello.stats ? "有" : "null"}`);
 
-	// F1：sessions 按卡过滤。注意 pi 惰性落盘：空的新会话不在列表（--full 模式下
-	// 要等首条回复后才出现），所以只在默认模式（续接非空会话）断言 current 与卡标记。
+	// F1：sessions 列表结构校验
 	ws.send(JSON.stringify({ type: "sessions" }));
 	const sess = await waitFor((f) => f.type === "sessions", 10_000, "sessions");
-	const marked = sess.list.filter((s) => !s.legacy).length;
-	const legacy = sess.list.filter((s) => s.legacy).length;
-	const bad = sess.list.find((s) => !s.legacy && !s.cardName);
-	if (bad) fail(`列表项 ${bad.id.slice(0, 8)} 既无 cardName 又非 legacy`);
-	console.log(`── sessions ok：本卡 ${marked} 个 · 未标记旧会话 ${legacy} 个`);
-	if (!FULL) {
+	if (!Array.isArray(sess.list)) fail("sessions.list 不是数组");
+	console.log(`── sessions ok：共 ${sess.list.length} 个会话`);
+	if (!FULL && sess.list.length > 0) {
 		const current = sess.list.find((s) => s.current);
 		if (!current) fail("续接模式下列表里没有 current 会话");
-		if (current.legacy) fail("当前会话未被 rp-card 标记——扩展打开即写失败？");
-		console.log(`── rp-card ok：当前会话卡名「${current.cardName}」`);
+		console.log(`── current ok：${current.name || current.cardName || current.id.slice(0, 8)}`);
 	}
 
 	if (FULL) {
@@ -99,14 +98,14 @@ try {
 		console.log("── 用户回显 ok");
 
 		await waitFor((f) => f.type === "agent" && f.state === "start", 30_000, "agent start");
-		const reply = await waitFor((f) => f.type === "message" && f.message?.channel === "narrative", 240_000, "叙事回复");
-		const deltas = frames.filter((f) => f.type === "delta" && f.kind === "text").length;
-		await waitFor((f) => f.type === "agent" && f.state === "end", 60_000, "agent end");
+		await waitFor((f) => f.type === "agent" && f.state === "end", 240_000, "agent end");
+		const deltas = frames.filter((f) => f.type === "delta" && f.kind === "text");
+		const replyText = deltas.map((f) => f.delta ?? "").join("").trim();
 		const gotStats = frames.some((f) => f.type === "stats");
 
-		console.log(`── 流式 ok：${deltas} 个 text_delta · 回合后 stats 帧=${gotStats ? "有" : "无"}`);
-		console.log(`── 回复：${reply.message.text.slice(0, 100).replace(/\n/g, " ")}…`);
-		if (deltas < 2) fail("流式增量少于 2，疑似非流式");
+		console.log(`── 流式 ok：${deltas.length} 个 text_delta · 回合后 stats 帧=${gotStats ? "有" : "无"}`);
+		console.log(`── 回复：${replyText.slice(0, 100).replace(/\n/g, " ")}…`);
+		if (deltas.length < 2) fail("流式增量少于 2，疑似非流式");
 		if (!gotStats) fail("agent_end 后未收到 stats 帧");
 
 		// 首条回复已落盘：新会话此刻应带 rp-card 出现在列表

@@ -74,10 +74,23 @@ export interface TurnWorkspace {
 
 /** 时间线段：与前端 web/src/timeline.ts 的 TurnSegment 同构（跨边界只走 JSON） */
 export type TurnSegment =
-	| { kind: "thinking"; text: string }
+	| { kind: "thinking"; text: string; startedAt?: number; endedAt?: number }
 	/** draft=true 标记「这段是工作区稿件」，重交/改稿时原地替换而非叠加 */
 	| { kind: "text"; text: string; draft?: boolean }
-	| { kind: "tool"; activities: Array<{ kind: string; name: string; detail?: string; isError?: boolean; change?: unknown }> };
+	| {
+			kind: "tool";
+			activities: Array<{
+				kind: string;
+				name: string;
+				detail?: string;
+				isError?: boolean;
+				change?: unknown;
+				choice?: unknown;
+				plan?: unknown;
+			}>;
+			startedAt?: number;
+			endedAt?: number;
+	  };
 
 export function createWorkspace(identity: Partial<Pick<TurnWorkspace, "id" | "sessionId" | "parentId" | "userId">> = {}): TurnWorkspace {
 	return {
@@ -97,26 +110,72 @@ export function createWorkspace(identity: Partial<Pick<TurnWorkspace, "id" | "se
 	};
 }
 
-/** 时间线追加：同类并入末段（连续工具聚成一组），异类开新段 */
+/** 时间线追加：同类并入末段（连续工具聚成一组），异类开新段并结算上段时间戳 */
 export function recordSegment(
 	ws: TurnWorkspace,
 	seg:
 		| { kind: "thinking"; text: string }
-		| { kind: "text"; text: string }
-		| { kind: "tool"; activity: { kind: string; name: string; detail?: string; isError?: boolean } },
+		| { kind: "text"; text: string; draft?: boolean; reset?: boolean }
+		| {
+				kind: "tool";
+				activity: {
+					kind: string;
+					name: string;
+					detail?: string;
+					isError?: boolean;
+					change?: unknown;
+					choice?: unknown;
+					plan?: unknown;
+				};
+		  },
 ): void {
+	const now = Date.now();
 	const last = ws.timeline[ws.timeline.length - 1];
+	const sealPrev = () => {
+		if (last && (last.kind === "thinking" || last.kind === "tool") && last.endedAt === undefined) {
+			last.endedAt = now;
+		}
+	};
 	if (seg.kind === "tool") {
-		if (last && last.kind === "tool") last.activities.push(seg.activity);
-		else ws.timeline.push({ kind: "tool", activities: [seg.activity] });
+		if (last && last.kind === "tool") {
+			last.activities.push(seg.activity);
+			if (seg.activity.kind === "tool_end") last.endedAt = now;
+		} else {
+			sealPrev();
+			ws.timeline.push({ kind: "tool", activities: [seg.activity], startedAt: now });
+		}
 		return;
 	}
 	if (!seg.text) return;
-	// text 记档（尾巴流式等，无 draft 标记）不并入稿段——稿段是 draft_append/resync
-	// 维护的作品分段，尾巴黏进去会让「稿段拼接 ≠ 现稿」，定稿分段同构随之失效。
+	if (seg.kind === "text" && seg.draft === true) {
+		if (seg.reset) {
+			ws.timeline = ws.timeline.filter((s) => !(s.kind === "text" && s.draft === true));
+		}
+		const tail = ws.timeline[ws.timeline.length - 1];
+		if (tail && tail.kind === "text" && tail.draft === true) {
+			tail.text += seg.text;
+		} else {
+			if (tail && (tail.kind === "thinking" || tail.kind === "tool") && tail.endedAt === undefined) {
+				tail.endedAt = now;
+			}
+			ws.timeline.push({ kind: "text", text: seg.text, draft: true });
+		}
+		return;
+	}
+	// text 记档（幕后备忘/尾巴流式，无 draft 标记）不并入稿段——稿段是正式正文分段，
+	// 幕后备忘与正文严格分轨，既不互相污染也能在前端流畅收拢与回看。
 	const mergeable = last && last.kind === seg.kind && !(last.kind === "text" && last.draft === true);
-	if (mergeable) last.text += seg.text;
-	else ws.timeline.push({ kind: seg.kind, text: seg.text });
+	if (mergeable) {
+		last.text += seg.text;
+	} else {
+		sealPrev();
+		ws.timeline.push(seg.kind === "thinking" ? { kind: "thinking", text: seg.text, startedAt: now } : { kind: "text", text: seg.text });
+	}
+}
+
+/** 仅清空已流出的正式稿段（draft=true），完整保留主循环的幕后思考、备忘与工具轨迹 */
+export function clearDraftSegments(ws: TurnWorkspace): void {
+	ws.timeline = ws.timeline.filter((s) => !(s.kind === "text" && s.draft === true));
 }
 
 /**

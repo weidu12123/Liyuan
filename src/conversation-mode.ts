@@ -3,6 +3,14 @@
  * `agent`（docs/PLAN-AGENT-MODE.md）是子项目属性而非树上开关：正文住章文件，树上只有讨论与数据条目。
  */
 import { getUiLocale } from "./i18n/index.ts";
+import {
+	formatTurnAbortedMessage,
+	isEmptyFailedAssistant,
+	KERNEL_ATTEMPT_TYPE,
+	KERNEL_TURN_ABORTED_TYPE,
+	repairUnclosedToolCalls,
+} from "./kernel/ledger.ts";
+import type { TurnAbortedRecord } from "./kernel/types.ts";
 
 export type ConversationMode = "roleplay" | "authoring" | "agent";
 export const CONVERSATION_MODE_TYPE = "liyuan-mode";
@@ -103,15 +111,30 @@ const asAssistant = (text: string): ContextMessage => ({
  * agent 模式的讨论层**（src/stage/discussion.ts 的 agentHistory／讨论压缩，engine 的 agent 轮装配）。
  * 它回放的是「树上的原始过程」，与「谁在写卡」无关——故刀 2 留，不随工作模式删。
  */
-export function authoringHistory(branch: ConversationEntry[]): ContextMessage[] {
+export function authoringHistory(
+	branch: ConversationEntry[],
+	opts?: { excludeLegacyAuthoring?: boolean },
+): ContextMessage[] {
+	const excludeLegacy = opts?.excludeLegacyAuthoring === true;
+	const hiddenAuthoringIds = excludeLegacy ? authoringRequestIds(branch) : null;
 	const messages: ContextMessage[] = [];
 	let rawFinal: ContextMessage | undefined;
 	let hasRecords = false;
 	const results = new Set<string>();
 	for (const e of branch) {
+		if (e.type === "custom" && e.customType === KERNEL_ATTEMPT_TYPE) continue;
+		if (e.type === "custom" && e.customType === KERNEL_TURN_ABORTED_TYPE) {
+			const rec = e.data as Partial<TurnAbortedRecord> | undefined;
+			if (rec && Array.isArray(rec.executedTools) && rec.executedTools.length > 0 && !rec.hadPartialText) {
+				messages.push(formatTurnAbortedMessage(rec as TurnAbortedRecord));
+			}
+			continue;
+		}
 		const record = processRecord(e);
 		if (record) {
+			if (excludeLegacy && (record.mode === "authoring" || hiddenAuthoringIds?.has(record.requestId))) continue;
 			hasRecords = true;
+			if (isEmptyFailedAssistant(record.message)) continue;
 			messages.push(structuredClone(record.message));
 			if (record.message.role === "assistant") rawFinal = record.message;
 			if (record.message.role === "toolResult") results.add(String(record.message.toolCallId));
@@ -119,9 +142,12 @@ export function authoringHistory(branch: ConversationEntry[]): ContextMessage[] 
 		}
 		if (e.type === "message" && e.message) {
 			const m = e.message as ContextMessage;
+			if (excludeLegacy && (messageMode(m) === "authoring" || (m.role === "user" && e.id && hiddenAuthoringIds?.has(e.id)))) {
+				continue;
+			}
 			if (m.role === "user") { rawFinal = undefined; hasRecords = false; results.clear(); }
 			// Display receipts aggregate the same exchanges; replay them only once.
-			if (m.details?.liyuanAuthoringReply) continue;
+			if (m.details?.liyuanAuthoringReply || m.details?.liyuanComposedReply) continue;
 			if (m.role === "assistant" && rawFinal && contextText(m.content) === contextText(rawFinal.content)) continue;
 			if (m.role === "toolResult" && results.has(String(m.toolCallId))) continue;
 			if (["user", "assistant", "toolResult"].includes(m.role)) messages.push(structuredClone(m));
@@ -158,7 +184,7 @@ export function authoringHistory(branch: ConversationEntry[]): ContextMessage[] 
 			if (logs?.length) messages.push(asUser(`【旧会话操作记录】\n${logs.map((r) => `${r.ev}: ${r.data}`).join("\n")}`));
 		}
 	}
-	return messages;
+	return repairUnclosedToolCalls(messages);
 }
 
 /** Annotates a display view without changing canonical user messages. */

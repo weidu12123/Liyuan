@@ -3,7 +3,7 @@
  * 活跃条目由记账自动登记不可删；离场条目可删可改注。系统常驻：空表也渲染占位。
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { apiPut, type StatePatchResult } from "../api.ts";
 import type { WorldState } from "../wire.ts";
 import { IconTrash } from "./icons.tsx";
@@ -28,8 +28,15 @@ export function RosterPanel({
 	state: WorldState | null;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
-	const { run } = useAction(toast);
+	const { busy, run } = useAction(toast);
 	const [merging, setMerging] = useState<{ table: RosterKey; from: string; to: string } | null>(null);
+	useEffect(() => {
+		if (!merging) return;
+		const tbl = state?.roster?.[merging.table];
+		if (!tbl || !(merging.from in tbl) || !(merging.to in tbl)) {
+			setMerging(null);
+		}
+	}, [state?.roster, merging]);
 	const patch = (p: Record<string, unknown>, okMsg?: string) =>
 		run(async () => {
 			const r = await apiPut<StatePatchResult>("/api/state", { patch: p });
@@ -65,6 +72,7 @@ export function RosterPanel({
 							{tb.goneNames.length > 0 && (
 								<ConfirmButton
 									className="roster-clear-btn"
+									disabled={busy}
 									title={t("一键移除本栏全部非活跃条目（共 {n} 条）", { n: tb.goneNames.length })}
 									confirmText={t("确认清理 {n} 条", { n: tb.goneNames.length })}
 									onConfirm={() => {
@@ -108,6 +116,7 @@ export function RosterPanel({
 												<button
 													type="button"
 													className="roster-merge-trigger"
+													disabled={busy}
 													title={t("将「{name}」合并到另一条目", { name })}
 													onClick={() =>
 														setMerging(
@@ -120,6 +129,7 @@ export function RosterPanel({
 											)}
 											{!active && (
 												<ConfirmButton
+													disabled={busy}
 													title={t("从名录移除「{name}」", { name })}
 													aria-label={t("从名录移除")}
 													confirmText={t("删除")}
@@ -146,6 +156,7 @@ export function RosterPanel({
 												<button
 													type="button"
 													className="roster-merge-confirm"
+													disabled={busy}
 													onClick={() => {
 														const { table, from, to } = merging;
 														setMerging(null);

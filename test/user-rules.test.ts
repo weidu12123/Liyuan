@@ -70,19 +70,19 @@ test("用户规矩进 system：全局在前、卡级在后、原文直通无包�
 	assert.ok(!sys2.startsWith("\n"), "空规矩不产生空段");
 });
 
-test("applyConfigPatch：samplers 只收数字键、坏键丢弃、空对象清键；preset 空值删除（转译端点的 config 通道）", async () => {
+test("applyConfigPatch：samplers 只收数字键、坏键丢弃、空对象清键；可选键空值删除", async () => {
 	const { applyConfigPatch } = await import("../server/rest.ts");
 	const next = applyConfigPatch(
-		{ card: "c.png", preset: "assets/presets/旧.json", userName: "沈舟", language: "中文", scanDepth: 4, maxLoreInjections: 3, greeting: true } as never,
+		{ card: "c.png", displayName: "旧别名", userName: "沈舟", language: "中文", scanDepth: 4, maxLoreInjections: 3, greeting: true } as never,
 		{
-			preset: null,
+			displayName: null,
 			samplers: { temperature: 1.2, top_p: 0.95, top_k: 64, junk: "bad", nan: Number.NaN },
 		},
 	);
-	assert.equal((next as { preset?: string }).preset, undefined, "preset 指针清空");
+	assert.equal((next as { displayName?: string }).displayName, undefined, "可选键置 null 应清空");
 	const samplers = (next as { samplers?: Record<string, number> }).samplers ?? {};
 	assert.deepEqual(samplers, { temperature: 1.2, top_p: 0.95, top_k: 64 }, "数字键收下，坏键丢弃");
-	// 空对象 ⇒ 连键删（没带采样参数的预设转译后不留空壳）
+	// 空对象 ⇒ 连键删（清空采样后不留空壳）
 	const next2 = applyConfigPatch({ ...next } as never, { samplers: {} });
 	assert.equal((next2 as { samplers?: unknown }).samplers, undefined, "空 samplers 清键");
 });
@@ -104,24 +104,27 @@ test("applyConfigPatch：compactEveryNTurns 在白名单内，0 表示关主动�
 	assert.equal(applyConfigPatch(base, { scanDepth: 8 }).compactEveryNTurns, 30, "没打补丁保持原值");
 });
 
-test("规矩文件指纹进缓存：改文件后 loadStageMaterials 重算（端到端走真装载）", () => {
+test("全局规矩文件指纹进缓存：改全局槽位后 loadStageMaterials 重算，且忽略工作区根目录旧 APPEND_SYSTEM.md", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "liyuan-rules-"));
 	process.env.LIYUAN_CODING_AGENT_DIR = join(cwd, "agentDir");
 	try {
 		writeFileSync(join(cwd, "card.json"), JSON.stringify({ data: { name: "冷鹰", first_mes: "你来了。" } }));
 		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "怀瑾" }));
 		mkdirSync(join(cwd, "agentDir"), { recursive: true });
-		writeFileSync(join(cwd, "agentDir", "APPEND_SYSTEM.md"), "全局规则。", "utf8");
-		writeFileSync(join(cwd, "APPEND_SYSTEM.md"), "卡级规则。", "utf8");
+		writeFileSync(join(cwd, "agentDir", "APPEND_SYSTEM.md"), "全局扮演规则。", "utf8");
+		writeFileSync(join(cwd, "agentDir", "AGENT_APPEND_SYSTEM.md"), "全局写作规则。", "utf8");
+		writeFileSync(join(cwd, "APPEND_SYSTEM.md"), "卡级旧规则。", "utf8");
 
 		const m1 = loadStageMaterials(cwd);
-		assert.equal(m1.userRules.global, "全局规则。", "全局规矩读到");
-		assert.equal(m1.userRules.card, "卡级规则。", "卡级规矩读到");
+		assert.equal(m1.userRules.global, "全局扮演规则。", "全局扮演规矩读到");
+		assert.equal(m1.userRules.agent, "全局写作规则。", "全局写作规矩读到");
+		assert.equal(m1.userRules.card, "", "工作区/卡级旧 APPEND_SYSTEM.md 不再读取");
 
-		writeFileSync(join(cwd, "APPEND_SYSTEM.md"), "改过的卡级规则。", "utf8");
+		writeFileSync(join(cwd, "agentDir", "AGENT_APPEND_SYSTEM.md"), "改过的全局写作规则。", "utf8");
 		const m2 = loadStageMaterials(cwd);
-		assert.equal(m2.userRules.card, "改过的卡级规则。", "指纹变化 ⇒ 缓存失效重读");
-		assert.equal(m2.userRules.global, "全局规则。", "另一份不受影响");
+		assert.equal(m2.userRules.agent, "改过的全局写作规则。", "全局槽位指纹变化 ⇒ 缓存失效重读");
+		assert.equal(m2.userRules.global, "全局扮演规则。", "另一份不受影响");
+		assert.equal(m2.userRules.card, "");
 	} finally {
 		delete process.env.LIYUAN_CODING_AGENT_DIR;
 		rmSync(cwd, { recursive: true, force: true });

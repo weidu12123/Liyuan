@@ -176,12 +176,12 @@ function Stage-Clean {
     ".github",
     ".claude",
     ".liyuan", ".liyuan-artifacts", ".liyuan-assistant", ".liyuan-cache", ".liyuan-codex",
-    ".liyuan-lore", ".liyuan-media", ".liyuan-memory", ".liyuan-skills", ".liyuan-state",
+    ".liyuan-global", ".liyuan-lore", ".liyuan-media", ".liyuan-memory", ".liyuan-skills", ".liyuan-state",
     ".liyuan-uploads", ".liyuan-audio", ".liyuan-worldline",
     ".rp-media", ".rp-uploads",
     ".playwright-mcp",
     ".superpowers", "superpowers",
-    "scratch", "summaries", "output", "persist", "artifacts", "downloads",
+    "scratch", "summaries", "output", "persist", "artifacts", "downloads", "exports",
     "ab-test", "import-test", "liyuan-profiles",
     "data",
     # 桌面版为独立 Electron 封装（构建产物 app/dist/node_modules），源码包不包含
@@ -299,7 +299,7 @@ function Stage-Clean {
     # 根 AGENTS.md 同为开发者指令（铁律/src 索引/测试命令）；扮演会话的
     # ResourceLoader 已按路径滤掉它，发布包也不再分发（cards/ 内的不受影响）
     "AGENTS.md",
-    "docs\st-ux-inventory.md",
+    "docs\archive",
     "docs\superpowers",
     # 内部架构设计文档：研发过程记录（含逆向分析路径、未修问题定位、
     # 被数据推翻的自我结论），仓库里可见即可，不随发布包分发
@@ -308,10 +308,9 @@ function Stage-Clean {
     "docs\DRAFT-*.md",
     "docs\FINDINGS-*.md",
     "docs\PI-RETURN-*.md",
-    "docs\PRESET-SPLIT-TAXONOMY.md",
-    # 内部文档（含本地绝对路径/会话定位，仅仓库可见）+ 预设装载期生成物（用户数据）
+    # 内部文档（含本地绝对路径/会话定位，仅仓库可见）+ 顶层开发态 skills/（用户自建技能活件；发布包仅带 assets/skills/ 种子源，首启自动播种）
     "docs\READING-THINKING.md",
-    "skills\预设-*"
+    "skills"
   )
   foreach ($g in $dropGlobs) {
     $p = Join-Path $dest $g
@@ -353,18 +352,18 @@ zip_path = Path(r'''$ZipPath''')
 # NOTE: '.liyuan' must NOT be skipped here - the stage only contains
 # .liyuan/extensions (product code); user data dirs were excluded at stage time.
 skip_dirs = {
-  'node_modules', '.git', '.github', '.liyuan-cache',
+  'node_modules', '.git', '.github', '.liyuan-cache', '.liyuan-global',
   '.liyuan-artifacts', '.liyuan-assistant', '.liyuan-codex', '.liyuan-lore',
   '.liyuan-media', '.liyuan-memory', '.liyuan-skills', '.liyuan-state',
   '.liyuan-uploads', '.liyuan-audio', '.liyuan-worldline',
   '.rp-media', '.rp-uploads',
-  'desktop', 'artifacts'
+  'desktop', 'artifacts', 'exports'
 }
 exec_names = {'start.sh', 'start.command', 'install.sh', 'docker-entrypoint.sh'}
 with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for root, dirs, files in os.walk(stage):
-        # Only exclude root-level cards/ (user workspaces); assets/cards holds default demo cards
-        dirs[:] = [d for d in dirs if not (Path(root) == stage and d == 'cards') and d not in skip_dirs]
+        # Only exclude root-level cards/ and skills/ (user/dev mutable data); assets/cards and assets/skills hold shipped defaults
+        dirs[:] = [d for d in dirs if not (Path(root) == stage and d in ('cards', 'skills')) and d not in skip_dirs]
         for f in files:
             if f.endswith(('.log', '.bak', '.tsbuildinfo')):
                 continue
@@ -413,9 +412,33 @@ if not any(n.endswith('server/mcp/vision-server.mjs') for n in names):
     errors.append('MISSING server/mcp/vision-server.mjs (builtin vision MCP would not ship)')
 if not any(n.endswith('assets/cards/default_Qingwu.json') for n in names):
     errors.append('MISSING assets/cards/default_Qingwu.json (default demo card missing)')
-for slot_en in ('assets/SYSTEM.en.md', 'assets/APPEND_SYSTEM.en.md', 'assets/AGENT_APPEND_SYSTEM.en.md', 'assets/BTW_APPEND_SYSTEM.en.md'):
-    if not any(n.endswith(slot_en) for n in names):
-        errors.append(f'MISSING {slot_en} (English built-in prompt template missing)')
+for slot_file in (
+    'assets/SYSTEM.md', 'assets/SYSTEM.en.md',
+    'assets/APPEND_SYSTEM.md', 'assets/APPEND_SYSTEM.en.md',
+    'assets/AGENT_APPEND_SYSTEM.md', 'assets/AGENT_APPEND_SYSTEM.en.md',
+    'assets/RP_WRITER.md', 'assets/RP_WRITER.en.md',
+    'assets/AGENT_WRITER.md', 'assets/AGENT_WRITER.en.md',
+):
+    if not any(n.endswith(slot_file) for n in names):
+        errors.append(f'MISSING {slot_file} (built-in prompt template missing)')
+for shipped in (
+    'assets/skills/card-authoring/SKILL.md',
+    'assets/skills/card-authoring/SKILL.en.md',
+    'assets/skills/liyuan-guide/SKILL.md',
+    'assets/skills/liyuan-guide/SKILL.en.md',
+    'assets/skills/rp-scene-analysis/SKILL.md',
+    'assets/skills/rp-scene-analysis/SKILL.en.md',
+    'assets/skills/rp-scene-analysis-user/SKILL.md',
+    'assets/skills/rp-scene-analysis-user/SKILL.en.md',
+    'assets/skills/scene-character-analysis/SKILL.md',
+    'assets/skills/scene-character-analysis/SKILL.en.md',
+    'assets/skills/scene-character-analysis/references/more-examples.en.md',
+):
+    if not any(n.endswith(shipped) for n in names):
+        errors.append(f'MISSING {shipped} (V3 shipped skill missing)')
+leaked_root_skills = [n for n in names if n.startswith('Liyuan/skills/')]
+if leaked_root_skills:
+    errors.append(f'LEAK root skills/ ({len(leaked_root_skills)} entries, e.g. {leaked_root_skills[0]})')
 catalogs = []
 for kind in ('src', 'dist'):
     prefix = f'Liyuan/packages/ai/{kind}/providers/data/'
@@ -425,10 +448,10 @@ for kind in ('src', 'dist'):
         errors.append(f'MISSING pi model catalogs ({kind})')
 if catalogs[0] != catalogs[1]:
     errors.append('MISMATCH pi source/runtime model catalogs')
-forbidden_dirs = ['.liyuan-memory/', '.liyuan-state/', '.liyuan-uploads/', '.liyuan-lore/',
+forbidden_dirs = ['.liyuan-global/', '.liyuan-memory/', '.liyuan-state/', '.liyuan-uploads/', '.liyuan-lore/',
                   '.liyuan-codex/', '.liyuan-assistant/', '.liyuan-worldline/', '.liyuan-media/',
                   '.liyuan-audio/', '.liyuan-cache/', '.superpowers/', 'scratch/', 'summaries/',
-                  'output/', 'persist/', 'artifacts/', 'downloads/', 'test/', 'assets/presets/', 'assets/personas/',
+                  'output/', 'persist/', 'artifacts/', 'downloads/', 'exports/', 'test/', 'assets/presets/', 'assets/personas/',
                   'assets/.vault/', 'assets/.回收站/']
 for d in forbidden_dirs:
     hits = [n for n in names if ('/' + d) in n]

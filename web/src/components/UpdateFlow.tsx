@@ -8,6 +8,7 @@
 import { useState } from "react";
 import { apiPost } from "../api.ts";
 import type { UpdateWire } from "../wire.ts";
+import { IconClose } from "./icons.tsx";
 import { t } from "../i18n/index.ts";
 
 const fmtMB = (n?: number) => (n && n > 0 ? `${(n / 1024 / 1024).toFixed(1)} MB` : "");
@@ -105,7 +106,7 @@ export function UpdateModal({
 		<div className="card-lore-modal" onClick={onClose}>
 			<div className="card-lore-dialog upd-dialog" onClick={(e) => e.stopPropagation()}>
 				<button type="button" className="icon-btn upd-x" onClick={onClose} aria-label={t("关闭")}>
-					✕
+					<IconClose size={14} />
 				</button>
 				<h3>
 					{t("发现新版本")}{" "}

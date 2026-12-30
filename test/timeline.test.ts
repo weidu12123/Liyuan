@@ -16,9 +16,14 @@ import {
 	concatSegments,
 	dropTrailingText,
 	estimateTokens,
+	extractThinkingPreview,
 	formatTokenCount,
+	groupTimelineSegments,
+	pairToolActivities,
 	pruneEmpty,
 	segmentsFromLegacy,
+	splitRoleplayTimeline,
+	summarizeProcessGroup,
 	textOf,
 	thinkingOf,
 	trailingText,
@@ -214,4 +219,135 @@ test("稿件流替换语义不动非末尾正文（已定稿的前文）", () =>
 	segs = appendActivity(segs, call("draft_write"));
 	segs = appendDelta(segs, "text", "第二轮新稿", true, true);
 	assert.equal(textOf(segs), "第一轮定稿第二轮新稿", "只替换末尾段，前文不动");
+});
+
+test("extractThinkingPreview：流式态取最新已落行，剥离标记且不抖动", () => {
+	assert.equal(
+		extractThinkingPreview("**一、检查人物**\n1. 核对青梧旧伞的来历\n正在写半截", 40, true),
+		"核对青梧旧伞的来历",
+	);
+	assert.equal(extractThinkingPreview("## 定稿核查\n- 检查账本与时间线", 40, false), "检查账本与时间线");
+	assert.equal(extractThinkingPreview("   \n  "), "");
+});
+
+test("groupTimelineSegments：跳过纯空白正文不误切过程组，并完整保留交错正文", () => {
+	const segs: TurnSegment[] = [
+		{ kind: "thinking", text: "构思开局" },
+		{ kind: "text", text: "   \n\n  " },
+		{ kind: "tool", activities: [call("read"), done("read")] },
+		{ kind: "text", text: "我先查完设定，下面开始写。" },
+		{ kind: "tool", activities: [call("write"), done("write")] },
+		{ kind: "text", text: "第一章已落盘。" },
+	];
+	const groups = groupTimelineSegments(segs);
+	assert.deepEqual(
+		groups.map((g) => g.kind),
+		["process", "text", "process", "text"],
+	);
+	assert.equal(groups[0]?.kind === "process" && groups[0].segs.length, 2);
+});
+
+test("summarizeProcessGroup：动静双态语义标题与起止耗时计算", () => {
+	const segs: TurnSegment[] = [
+		{ kind: "thinking", text: "先查听雨轩规矩", startedAt: 1000, endedAt: 3000 },
+		{
+			kind: "tool",
+			startedAt: 3000,
+			endedAt: 6200,
+			activities: [
+				{ kind: "tool_start", name: "read", detail: "查阅 lore/card/001-听雨轩.md" },
+				{ kind: "tool_end", name: "read", detail: "已读完" },
+				{ kind: "tool_start", name: "write", detail: "写入 story/001-雨夜盘查.md" },
+				{ kind: "tool_end", name: "write", detail: "已写入" },
+			],
+		},
+	];
+	const liveSum = summarizeProcessGroup(segs, true, false);
+	assert.equal(liveSum.title, "撰写落盘中");
+	assert.equal(liveSum.detail, "写入 story/001-雨夜盘查.md");
+
+	const doneSum = summarizeProcessGroup(segs, false, false);
+	assert.equal(doneSum.title, "查阅资料与写入文件");
+	assert.equal(doneSum.thinks, 1);
+	assert.equal(doneSum.calls, 2);
+	assert.equal(doneSum.durationSec, 5);
+});
+
+test("pairToolActivities：并行 tool_start/tool_end 合并为单行，成功不泄原始 JSON/Frontmatter，报错保留原因", () => {
+	const paired = pairToolActivities([
+		{ kind: "tool_start", name: "skill_read", detail: "查阅技能「rp-scene-analysis」" },
+		{ kind: "tool_start", name: "read", detail: "查阅 lore/card/030-状态栏.md" },
+		{
+			kind: "tool_end",
+			name: "skill_read",
+			detail: '【skill·rp-scene-analysis】 {"name":"rp-scene-analysis","content":"# 演前心理推演"}',
+		},
+		{
+			kind: "tool_end",
+			name: "read",
+			detail: "--- uid: 35 title: 状态栏 constant: true ---",
+		},
+		{ kind: "tool_start", name: "read", detail: "查阅 lore/card/missing.md" },
+		{ kind: "tool_end", name: "read", detail: '{"error":"文件不存在"}', isError: true },
+		{ kind: "note", name: "stage", detail: "记账完成" },
+	]);
+	assert.equal(paired.length, 4);
+	assert.deepEqual(paired[0], {
+		kind: "call",
+		name: "skill_read",
+		detail: "查阅技能「rp-scene-analysis」",
+		status: "done",
+	});
+	assert.deepEqual(paired[1], {
+		kind: "call",
+		name: "read",
+		detail: "查阅 lore/card/030-状态栏.md",
+		status: "done",
+	});
+	assert.deepEqual(paired[2], {
+		kind: "call",
+		name: "read",
+		detail: "查阅 lore/card/missing.md",
+		status: "error",
+		errorDetail: "文件不存在",
+	});
+	assert.deepEqual(paired[3], { kind: "note", detail: "记账完成", name: "stage" });
+});
+
+test("splitRoleplayTimeline：筹备期交错平铺 → draft=true 出现即切入正文轨；历史章与旧消息兼容", () => {
+	// 1. 流式筹备期（尚无 draft=true）
+	const prepping: TurnSegment[] = [
+		{ kind: "text", text: "步骤一/二：理解角色言行与场面落点。" },
+		{ kind: "tool", activities: [call("skill_read"), done("skill_read")] },
+	];
+	const livePrep = splitRoleplayTimeline(prepping, { live: true });
+	assert.equal(livePrep.hasProse, false);
+	assert.equal(livePrep.prepSegs.length, 2);
+	assert.equal(livePrep.proseSegs.length, 0);
+
+	// 2. stage_perform 流出 draft=true 正式正文后，幕后备忘与正文严格分轨
+	const performing: TurnSegment[] = [
+		...prepping,
+		{ kind: "text", text: "烛火微晃，冷鹰抬眸看向案前。", draft: true },
+	];
+	const liveProse = splitRoleplayTimeline(performing, { live: true });
+	assert.equal(liveProse.hasProse, true);
+	assert.equal(liveProse.prepSegs.length, 2);
+	assert.equal(liveProse.proseSegs.length, 1);
+	assert.equal(liveProse.proseSegs[0]?.text, "烛火微晃，冷鹰抬眸看向案前。");
+
+	// 3. StoryPane 历史章 prepOnly 仅保留幕后筹备（含非 draft 备忘），剔除正文段
+	const prepOnly = splitRoleplayTimeline(performing, { live: false, prepOnly: true });
+	assert.equal(prepOnly.prepSegs.length, 2);
+	assert.equal(prepOnly.proseSegs.length, 0);
+
+	// 4. 旧历史无 draft 标记的扮演消息向下兼容：text 归正文，非 text 归过程
+	const legacy: TurnSegment[] = [
+		{ kind: "thinking", text: "旧思考" },
+		{ kind: "text", text: "旧正文" },
+	];
+	const legacySplit = splitRoleplayTimeline(legacy, { live: false });
+	assert.equal(legacySplit.hasProse, true);
+	assert.equal(legacySplit.prepSegs.length, 1);
+	assert.equal(legacySplit.proseSegs[0]?.text, "旧正文");
 });

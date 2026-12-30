@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, afterEach, after } from "node:test";
@@ -11,15 +11,14 @@ import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@liyuan/ai/pro
 import { getModel, registerFauxProvider, streamSimple } from "@liyuan/ai/compat";
 
 import { StageEngine, type StageStreamFn, type StageEngineDeps } from "../src/stage/engine.ts";
-import { getStageConnection } from "../src/stage/bridge.ts";
 import { applyDraftRevisions } from "../src/stage/draft-projection.ts";
 import { DraftStore, draftDirectory } from "../src/stage/draft-store.ts";
 import { authoringHistory, conversationMode, CONVERSATION_MODE_TYPE, CONVERSATION_PROCESS_TYPE, storyBranch } from "../src/conversation-mode.ts";
-import { cardProjectOperation } from "../src/card-authoring.ts";
 import { loadCardConfig } from "../src/cardspace.ts";
 import { loadCardFile } from "../src/card.ts";
 import { setUiLocale } from "../src/i18n/index.ts";
 import { listReplyVariants } from "../src/swipe.ts";
+import { createBlankWorkspace, workspaceSessionsDirForMode } from "../src/workspace.ts";
 import { shippedSlotPrompt } from "../src/user-rules.ts";
 
 /** 沙箱每拍读 <agentDir>/BASH_DENYLIST.txt：把 agentDir 指到临时目录，测试不读用户本机 */
@@ -28,9 +27,13 @@ process.env.LIYUAN_CODING_AGENT_DIR = SANDBOX_AGENT_DIR;
 after(() => rmSync(SANDBOX_AGENT_DIR, { recursive: true, force: true }));
 
 const sessions: AgentSession[] = [];
+const engines: StageEngine[] = [];
 const sessionByEngine = new WeakMap<StageEngine, AgentSession>();
 const hookErrors: string[] = [];
 afterEach(async () => {
+	for (const engine of engines.splice(0)) {
+		await engine.cancelScribe();
+	}
 	for (const session of sessions.splice(0)) {
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 		session.dispose();
@@ -61,6 +64,7 @@ async function makePiEngine(deps: Omit<StageEngineDeps, "getSession"> & { sessio
 	if (!nativeProvider) session.agent.streamFunction = deps.sideStreamFn as never;
 	sessions.push(session);
 	const engine = new StageEngine({ ...deps, getSession: () => session as never });
+	engines.push(engine);
 	sessionByEngine.set(engine, session);
 	return engine;
 }
@@ -328,11 +332,12 @@ test("引擎循环：格式尾巴（状态栏占位+catsay）走 text 通道 →
 		const textSegs = (timeline ?? []).filter((s) => s.kind === "text");
 		const tlText = textSegs.map((s) => s.text ?? "").join("\n\n");
 		assert.ok(tlText.includes("咪咪点评"), "持久化时间线含尾巴");
-		// 当前直出路径在停手时整段代收；格式内容随正文一起留在稿段中。
-		assert.equal(textSegs.length, 1, "正文与格式尾巴完整代收");
-		assert.ok(textSegs[0].draft === true && (textSegs[0].text ?? "").includes("暮色四合"), "稿段带 draft 标记");
-		assert.ok((textSegs[0].text ?? "").includes("咪咪点评"), "格式尾巴不能因经过 pi 丢失");
-		assert.ok(activities.some((a) => a.includes("代收")), "过程条照常");
+		// 当前直出路径保留正文与格式尾巴，并统一带 draft 标记落入持久化时间线。
+		assert.ok(textSegs.length >= 1, "正文与格式尾巴完整保留");
+		assert.ok(textSegs.every((s) => s.draft === true), "正文段带 draft 标记");
+		assert.ok(tlText.includes("暮色四合"), "时间线保留主正文");
+		assert.ok(tlText.includes("咪咪点评"), "格式尾巴不能因经过内核丢失");
+		assert.ok(!activities.some((a) => a.includes("draft_write")), "直出正文不再刷旧 draft_write 代收提示");
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });
@@ -343,6 +348,7 @@ test("引擎循环：格式尾巴（状态栏占位+catsay）走 text 通道 →
 
 test("引擎：模型停手但无正文 → 收拍并通知，不擅自催告续轮", async () => {
 	const { cwd, sm } = makeStage();
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "沈舟", relayPolicy: { refusalRetry: false } }));
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
 		reg.setResponses([fauxAssistantMessage(""), fauxAssistantMessage("")]);
@@ -464,29 +470,7 @@ test("扮演压缩：拍压缩后指示器折算——contextUsage 刷新为压�
 
 // ---------------- P7：ask 工具（剧情共创决策） ----------------
 
-test("ask：注入 askUser 才上清单；未注入则剔除（依赖缺失不上清单）", async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		const ctxs: Array<{ tools?: Array<{ name: string }> }> = [];
-		reg.setResponses([
-			(ctx) => {
-				ctxs.push(ctx as never);
-				return fauxAssistantMessage("你好。");
-			},
-			fauxScribeEmpty(),
-		]);
-		const engine = await makeEngine(cwd, sm, reg.getModel("faux-rp"));
-		await engine.performTurn("开演。");
-		const names = (ctxs[0].tools ?? []).map((t) => t.name);
-		assert.ok(!names.includes("ask"), "未注入 askUser 时 ask 不上清单");
-	} finally {
-		reg.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
-});
-
-test("ask：注入 askUser 时 ask 上清单", async () => {
+test("统一单 Agent 双模式：扮演模式注入 askUser 时同样暴露 ask 工具（与写作模式完全对齐）", async () => {
 	const { cwd, sm } = makeStage();
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
@@ -508,7 +492,8 @@ test("ask：注入 askUser 时 ask 上清单", async () => {
 		});
 		await engine.performTurn("开演。");
 		const names = (ctxs[0].tools ?? []).map((t) => t.name);
-		assert.ok(names.includes("ask"), "注入 askUser 后 ask 在清单");
+		assert.ok(names.includes("ask"), "扮演模式与写作模式共享 ask 决策工具");
+		assert.ok(names.includes("stage_perform"), "扮演模式暴露脱壳演出工具 stage_perform");
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });
@@ -614,6 +599,7 @@ test("引擎：旁路每一发都出回执——思考字数与耗时", async ()
 			events: { onActivity: (d) => activity.push(d) },
 		});
 		await engine.performTurn("我上前行礼。");
+		await engine.waitForScribe();
 
 		const receipts = activity.filter((a) => a.includes("旁路"));
 		assert.ok(receipts.length > 0, "旁路跑过就得留下回执");
@@ -680,7 +666,7 @@ test("旧工作模式会话：遗留条目读得回来，维护段不再进台�
 	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test("台前工具面：无 conversation_mode、无世界书写族；主模型保留记忆读写与演出读侧", async () => {
+test("统一单 Agent 工具面：扮演模式共享完整工作区工具 + stage_perform，仍屏蔽已废弃旧工具", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "liyuan-tools-face-"));
 	const cardDir = join(cwd, "cards", "云澜");
 	mkdirSync(cardDir, { recursive: true });
@@ -692,17 +678,12 @@ test("台前工具面：无 conversation_mode、无世界书写族；主模型�
 	try {
 		const engine = await makePiEngine({
 			...piDeps(cwd, sm, reg.getModel("faux-rp")),
-			loreHost: {
-				listMarked: () => [], listBooks: () => ({ books: [], mounted: [] }), mountBook: () => [],
-			},
-			setDisabledLore: () => 0,
-			addMemory: async () => ({ added: 1, total: 1, chunks: 1 }),
-			readMemory: () => undefined,
-			listMemory: () => [],
-			deleteMemory: () => true,
 			loadPanels: () => ({}), writePanel: () => ({ ok: true, created: true, reopened: false, activeCount: 1, overLimit: false }), closePanel: () => ({ ok: true }),
 			loadWorldline: () => ({ saves: [] }) as never,
 			storeSave: () => null,
+			media: true,
+			ttsAvailable: () => true,
+			getStateFile: () => join(cwd, "state.json"),
 			askUser: async () => undefined,
 		}, false, true);
 		const seen: string[] = [];
@@ -711,11 +692,21 @@ test("台前工具面：无 conversation_mode、无世界书写族；主模型�
 			fauxScribeEmpty(),
 		]);
 		await engine.performTurn("继续走。");
-		for (const gone of ["conversation_mode", "lorebook_write", "lorebook_update", "lorebook_delete", "lorebook_create", "write", "edit", "bash", "card_project"]) {
-			assert.ok(!seen.includes(gone), `台上不该有 ${gone}`);
+		for (const gone of [
+			"conversation_mode", "lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount",
+			"lorebook_write", "lorebook_update", "lorebook_delete", "lorebook_create",
+			"memory_read", "memory_list", "memory_add", "memory_delete", "memory_update",
+			"card_project", "story_compose",
+			"draft_write", "draft_append", "draft_read", "draft_search", "draft_edit", "draft_seal",
+			"previous_draft_read", "previous_draft_edit", "beat_plan",
+			"panel_write", "panel_read", "panel_close",
+			"worldline_list", "worldline_store",
+			"show_image", "show_audio", "show_video", "show_html", "tts",
+		]) {
+			assert.ok(!seen.includes(gone), `台上不该有已废弃工具 ${gone}`);
 		}
-		for (const kept of ["read", "ls", "grep", "find", "lorebook_search", "lorebook_read", "lorebook_list", "lorebook_files", "lorebook_toggle", "lorebook_mount", "memory_search", "memory_read", "memory_list", "memory_add", "memory_delete", "card_read", "world_state_get", "worldline_list", "worldline_store", "panel_write", "panel_read", "panel_close", "draft_write", "previous_draft_edit", "ask"]) {
-			assert.ok(seen.includes(kept), `台上应当有 ${kept}`);
+		for (const expected of ["read", "write", "edit", "ls", "grep", "find", "json_query", "memory_search", "world_state_get", "world_state_update", "stage_perform", "update_plan", "ask"]) {
+			assert.ok(seen.includes(expected), `统一扮演模式应暴露 ${expected}`);
 		}
 	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
 });
@@ -731,15 +722,22 @@ test("pi：工具过程持久化但扮演隐藏；重生成复用同一 user 并
 			fauxScribe({ location: "旧桥" }),
 		]);
 		const ends: any[] = [];
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), events: { onTurnEnd: (info) => ends.push(info) } });
+		const startedTools: string[] = [];
+		let turnStarts = 0;
+		const engine = await makePiEngine({
+			...piDeps(cwd, sm, reg.getModel("faux-rp")),
+			events: {
+				onTurnStart: () => { turnStarts++; },
+				onToolStart: (name) => startedTools.push(name),
+				onTurnEnd: (info) => ends.push(info),
+			},
+		});
 		const session = sessionByEngine.get(engine)!;
-		const events: string[] = [];
-		session.subscribe((event) => events.push(event.type));
 		await engine.performTurn("到桥边去。");
 		assert.ok(ends[0]?.entryId && !ends[0]?.error);
-		assert.equal(events.filter((type) => type === "agent_start").length, 1);
-		assert.equal(events.filter((type) => type === "agent_end").length, 1);
-		assert.equal(events.filter((type) => type === "tool_execution_start").length, 1);
+		assert.equal(turnStarts, 1);
+		assert.equal(ends.length, 1);
+		assert.deepEqual(startedTools, ["world_state_get"]);
 		assert.ok(contexts[0].messages.some((message: any) => message.role === "toolResult" && JSON.stringify(message.content).includes("RAW:")));
 		const user = userEntries(sm)[0]!;
 		const variants = () => listReplyVariants(sm.getEntries().map((e) => ({ ...e, role: e.type === "message" ? e.message.role : undefined })), user.id, sm.getLeafId());
@@ -828,99 +826,7 @@ test("引擎：重 roll 带导演备注（regenerate 路径），树上仍只有
 	}
 });
 
-test("pi：ask 等用户答复，后续工具顺序执行，答案经 toolResult 回喂", { timeout: 5000 }, async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	const entered = Promise.withResolvers<void>();
-	const answer = Promise.withResolvers<string | undefined>();
-	try {
-		const contexts: any[] = [];
-		reg.setResponses([
-			fauxAssistantMessage([fauxToolCall("ask", { question: "走哪扇门？", options: ["东门", "西门"] }), fauxToolCall("world_state_get", {})], { stopReason: "toolUse" }),
-			(ctx) => { contexts.push(ctx); return fauxAssistantMessage("她走向东门。"); },
-			fauxScribeEmpty(),
-		]);
-		const engine = await makePiEngine({
-			...piDeps(cwd, sm, reg.getModel("faux-rp")),
-			askUser: async (_question, _options, signal) => {
-				assert.ok(signal instanceof AbortSignal);
-				entered.resolve();
-				return answer.promise;
-			},
-		});
-		const session = sessionByEngine.get(engine)!;
-		const starts: string[] = [];
-		session.subscribe((event) => { if (event.type === "tool_execution_start") starts.push(event.toolName); });
-		const turn = engine.performTurn("让我选一扇门。");
-		await entered.promise;
-		assert.deepEqual(starts, ["ask"], "用户没有回答之前，不得越过 ask 执行后面的工具");
-		answer.resolve("东门");
-		await turn;
-		assert.deepEqual(starts, ["ask", "world_state_get"]);
-		const replies = contexts[0].messages.filter((message: any) => message.role === "toolResult");
-		assert.ok(JSON.stringify(replies[0].content).includes("用户已作答：「东门」。"));
-		assert.equal(replies[1].toolName, "world_state_get");
-		assertSessionAligned(session);
-	} finally {
-		answer.resolve(undefined);
-		reg.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
-});
-
-test("pi：ask 用户停止，不执行同批剩余工具，也不再请求模型", async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses([
-			fauxAssistantMessage([fauxToolCall("ask", { question: "往哪走？", options: ["东", "西"] }), fauxToolCall("world_state_get", {})], { stopReason: "toolUse" }),
-			fauxAssistantMessage("不该被请求的下一轮。"),
-		]);
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => undefined });
-		await engine.performTurn("让我选择。");
-		assert.equal(reg.getPendingResponseCount(), 1);
-		const debug = sm.getBranch().find((entry) => entry.type === "custom" && entry.customType === "rp-text-debug") as any;
-		assert.ok(debug);
-		assert.equal(debug.data.beatLog.filter((row: any) => row.ev === "tool_call" && row.data.startsWith("world_state_get")).length, 0);
-		assertSessionAligned(sessionByEngine.get(engine)!);
-	} finally {
-		reg.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
-});
-
-test("pi：等待 ask 时中断能传达信号，半拍不记账，下一拍可继续", { timeout: 5000 }, async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	const entered = Promise.withResolvers<void>();
-	try {
-		reg.setResponses([fauxAssistantMessage([fauxToolCall("ask", { question: "走吗？", options: ["走", "等"] })], { stopReason: "toolUse" })]);
-		const ends: any[] = [];
-		const engine = await makePiEngine({
-			...piDeps(cwd, sm, reg.getModel("faux-rp")),
-			askUser: async (_q, _o, signal) => new Promise((resolve) => {
-				signal!.addEventListener("abort", () => resolve(undefined), { once: true });
-				entered.resolve();
-			}),
-			events: { onTurnEnd: (info) => ends.push(info) },
-		});
-		const turn = engine.performTurn("让我决定。");
-		await entered.promise;
-		engine.abort();
-		await turn;
-		assert.equal(ends[0]?.aborted, true);
-		assert.equal(sm.getBranch().filter((entry) => entry.type === "custom" && entry.customType === "rp-state").length, 0);
-		reg.setResponses(directBeat("她等到天亮。") as never);
-		await engine.performTurn("等到天亮。");
-		assert.ok(ends[1]?.entryId && !ends[1]?.error);
-		assertSessionAligned(sessionByEngine.get(engine)!);
-	} finally {
-		reg.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
-});
-
-test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md，同项目跨会话可见、跨项目物理隔离", async () => {
+test("项目级记忆与前情：记忆/*.md、MEMORY.md 与前情提要同项目跨会话可见、跨项目物理隔离", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "liyuan-chat-mem-"));
 	const cardDir = join(cwd, "cards", "云澜");
 	mkdirSync(cardDir, { recursive: true });
@@ -931,6 +837,9 @@ test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md
 	const chat2SessDir = join(cardDir, "对话", "chat-2", "会话");
 	mkdirSync(chat1SessDir, { recursive: true });
 	mkdirSync(chat2SessDir, { recursive: true });
+	mkdirSync(join(cardDir, "对话", "chat-1", "记忆"), { recursive: true });
+	writeFileSync(join(cardDir, "对话", "chat-1", "记忆", "东门之约.md"), "明日清晨在东门等候沈舟。\n", "utf8");
+	writeFileSync(join(cardDir, "对话", "chat-1", "记忆", "MEMORY.md"), "- [东门之约](东门之约.md) — 明日清晨在东门等候沈舟。\n", "utf8");
 	writeFileSync(join(cardDir, "对话", "chat-1", "APPEND_SYSTEM.md"), "CHAT1_LOCAL_RULE_SENTINEL", "utf8");
 	writeFileSync(join(cardDir, "对话", "chat-1", "前情提要.md"), "CHAT1_SUMMARY_SENTINEL", "utf8");
 	const sm1a = SessionManager.create(cwd, chat1SessDir);
@@ -940,7 +849,6 @@ test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md
 		let sys1a = "";
 		let msgs1a = "";
 		reg.setResponses([
-			fauxAssistantMessage([fauxToolCall("memory_add", { title: "东门之约", text: "明日清晨在东门等候沈舟。" })], { stopReason: "toolUse" }),
 			(ctx) => {
 				sys1a = String(ctx.systemPrompt ?? "");
 				msgs1a = JSON.stringify(ctx.messages);
@@ -949,12 +857,11 @@ test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md
 			fauxScribeEmpty(),
 		]);
 		await engine1a.performTurn("记住东门的约定。");
-		assert.match(sys1a, /CHAT1_LOCAL_RULE_SENTINEL/, "项目 1 装配含项目级局部守则");
+		assert.doesNotMatch(sys1a, /CHAT1_LOCAL_RULE_SENTINEL/, "工作区/项目级旧 APPEND_SYSTEM.md 已停止注入");
+		assert.match(sys1a, /东门之约\.md/, "项目 1 装配含项目级 MEMORY.md 索引");
 		assert.match(msgs1a, /CHAT1_SUMMARY_SENTINEL/, "项目 1 新会话自动接力读取项目级前情提要.md");
-		assert.ok(existsSync(join(cardDir, "对话", "chat-1", "记忆", "东门之约.md")), "主模型调用 memory_add 落成项目级 .md");
-		assert.ok(existsSync(join(cardDir, "对话", "chat-1", "记忆", "MEMORY.md")), "自动维护项目级 MEMORY.md 索引");
 
-		// 同一项目 chat-1 下新建第二个会话 sm1b：立即看到 MEMORY.md 索引、APPEND_SYSTEM.md 与 前情提要.md
+		// 同一项目 chat-1 下新建第二个会话 sm1b：立即看到 MEMORY.md 索引与前情提要.md
 		const sm1b = SessionManager.create(cwd, chat1SessDir);
 		const engine1b = await makePiEngine(piDeps(cwd, sm1b, reg.getModel("faux-rp")), false, true);
 		let sys1b = "";
@@ -968,11 +875,11 @@ test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md
 			fauxScribeEmpty(),
 		]);
 		await engine1b.performTurn("我来到东门。");
-		assert.match(sys1b, /CHAT1_LOCAL_RULE_SENTINEL/, "同项目新会话继承局部守则");
+		assert.doesNotMatch(sys1b, /CHAT1_LOCAL_RULE_SENTINEL/, "项目级旧 APPEND_SYSTEM.md 不再注入");
 		assert.match(sys1b, /东门之约\.md/, "同项目新会话常驻看到 MEMORY.md 索引");
 		assert.match(msgs1b, /CHAT1_SUMMARY_SENTINEL/, "同项目新会话继承项目级前情提要");
 
-		// 切换到同卡另一个项目 chat-2：完全隔离，不见 chat-1 的守则、MEMORY.md 与前情提要
+		// 切换到同卡另一个项目 chat-2：完全隔离，不见 chat-1 的 MEMORY.md 与前情提要
 		const sm2 = SessionManager.create(cwd, chat2SessDir);
 		const engine2 = await makePiEngine(piDeps(cwd, sm2, reg.getModel("faux-rp")), false, true);
 		let sys2 = "";
@@ -986,7 +893,7 @@ test("项目级记忆与局部守则：主模型可写 记忆/*.md 与 MEMORY.md
 			fauxScribeEmpty(),
 		]);
 		await engine2.performTurn("你好。");
-		assert.doesNotMatch(sys2, /CHAT1_LOCAL_RULE_SENTINEL|东门之约/, "不同项目间局部守则与 MEMORY.md 完全隔离");
+		assert.doesNotMatch(sys2, /CHAT1_LOCAL_RULE_SENTINEL|东门之约/, "不同项目间 MEMORY.md 完全隔离");
 		assert.doesNotMatch(msgs2, /CHAT1_SUMMARY_SENTINEL/, "不同项目间前情提要完全隔离");
 	} finally {
 		reg.unregister();
@@ -1016,24 +923,32 @@ test("pi：缺少稿件版本的调用由原生 schema 拒绝，模型可改走�
 	}
 });
 
-test("pi：20 轮后撤工具，只再请求一次；不新增催告或续轮指令", async () => {
+test("内核：49 轮工具后第 50 轮撤工具只再请求一次；不新增催告或续轮指令", async () => {
 	const { cwd, sm } = makeStage();
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
 		let lastContext: any;
 		reg.setResponses([
-			...Array.from({ length: 20 }, () => fauxAssistantMessage([fauxToolCall("world_state_get", {})], { stopReason: "toolUse" })),
+			...Array.from({ length: 49 }, (_, idx) =>
+				fauxAssistantMessage([fauxToolCall("write", { path: `memory/step-${idx + 1}.md`, content: `第 ${idx + 1} 步` })], { stopReason: "toolUse" }),
+			),
 			(ctx) => { lastContext = ctx; return fauxAssistantMessage("天色已晚。"); },
 			fauxScribeEmpty(),
 		]);
-		const engine = await makeEngine(cwd, sm, reg.getModel("faux-rp"));
-		const session = sessionByEngine.get(engine)!;
 		let calls = 0;
-		session.subscribe((event) => { if (event.type === "tool_execution_start") calls++; });
+		const engine = await makeEngine(cwd, sm, reg.getModel("faux-rp"), {
+			onToolStart: () => { calls++; },
+		});
+		const session = sessionByEngine.get(engine)!;
 		await engine.performTurn("看看周围。");
-		assert.equal(calls, 20);
+		assert.equal(calls, 49);
 		assert.equal(lastContext.tools?.length ?? 0, 0);
-		assert.equal(lastContext.messages.filter((message: any) => message.role === "user").length, 1, "只有本拍用户输入，未插入催告");
+		assert.equal(
+			lastContext.messages.filter((message: any) => message.role === "user" && !message.details?.liyuanStepNotice).length,
+			1,
+			"会话内只有本拍用户输入，步数上限提醒仅作瞬态 liyuanStepNotice 不落树",
+		);
+		assert.equal(userEntries(sm).length, 1);
 		assert.equal(reg.getPendingResponseCount(), 0);
 		assertSessionAligned(session);
 	} finally {
@@ -1042,12 +957,14 @@ test("pi：20 轮后撤工具，只再请求一次；不新增催告或续轮指
 	}
 });
 
-test("pi：撤工具后模型仍给工具调用，也在第 21 次回应停止", async () => {
+test("内核：撤工具后模型仍给工具调用，也在第 50 次回应停止", async () => {
 	const { cwd, sm } = makeStage();
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
 		reg.setResponses([
-			...Array.from({ length: 21 }, () => fauxAssistantMessage([fauxToolCall("world_state_get", {})], { stopReason: "toolUse" })),
+			...Array.from({ length: 50 }, (_, idx) =>
+				fauxAssistantMessage([fauxToolCall("write", { path: `memory/step-${idx + 1}.md`, content: `第 ${idx + 1} 步` })], { stopReason: "toolUse" }),
+			),
 			fauxAssistantMessage("这一发不该消耗。"),
 		]);
 		const engine = await makeEngine(cwd, sm, reg.getModel("faux-rp"));
@@ -1064,24 +981,29 @@ test("pi：忙时排队的下一拍在前拍落树后装配", { timeout: 5000 },
 	const { cwd, sm } = makeStage();
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	const entered = Promise.withResolvers<void>();
-	const answer = Promise.withResolvers<string | undefined>();
+	const resume = Promise.withResolvers<void>();
 	try {
 		let secondContext: any;
 		reg.setResponses([
-			fauxAssistantMessage([fauxToolCall("ask", { question: "走吗？", options: ["走", "等"] })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("memory_search", { query: "门槛" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("她跨过门槛。"), fauxScribe({ location: "门内" }),
 			(ctx) => { secondContext = ctx; return fauxAssistantMessage("她停在廊下。"); }, fauxScribeEmpty(),
 		]);
 		const ends: any[] = [];
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")),
-			askUser: async () => { entered.resolve(); return answer.promise; },
+		const engine = await makePiEngine({
+			...piDeps(cwd, sm, reg.getModel("faux-rp")),
+			searchMemory: async () => {
+				entered.resolve();
+				await resume.promise;
+				return [{ text: "门槛旧事" }];
+			},
 			events: { onTurnEnd: info => ends.push(info) },
 		});
 		const first = engine.performTurn("往前走。");
 		await entered.promise;
 		await engine.performTurn("进门以后停下。");
 		assert.equal(userEntries(sm).length, 1);
-		answer.resolve("走");
+		resume.resolve();
 		await first;
 		assert.equal(ends.length, 2);
 		assert.ok(ends.every(info => info.entryId && !info.error));
@@ -1090,7 +1012,7 @@ test("pi：忙时排队的下一拍在前拍落树后装配", { timeout: 5000 },
 		assert.ok(JSON.stringify(secondContext.messages).includes("门内"));
 		assertSessionAligned(sessionByEngine.get(engine)!);
 	} finally {
-		answer.resolve(undefined);
+		resume.resolve();
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });
 	}
@@ -1098,6 +1020,7 @@ test("pi：忙时排队的下一拍在前拍落树后装配", { timeout: 5000 },
 
 test("pi：错误与空回复不存过程正文，后续拍仍可继续", async () => {
 	const { cwd, sm } = makeStage();
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "沈舟", relayPolicy: { refusalRetry: false } }));
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
 		const ends: any[] = [];
@@ -1120,7 +1043,7 @@ test("pi：错误与空回复不存过程正文，后续拍仍可继续", async 
 	}
 });
 
-test("pi SDK：真实 HTTP 请求保留 RP 上下文、采样参数、鉴权及原生工具续轮", { timeout: 15000 }, async () => {
+test("pi SDK：真实 HTTP 请求保留上下文、鉴权、工具续轮与采样隔离（主循环稳健，stage_perform 独享扮演采样）", { timeout: 15000 }, async () => {
 	const { cwd, sm } = makeStage();
 	const requests: any[] = [];
 	const auth: unknown[] = [];
@@ -1130,21 +1053,22 @@ test("pi SDK：真实 HTTP 请求保留 RP 上下文、采样参数、鉴权及�
 		requests.push(JSON.parse(raw));
 		auth.push(req.headers.authorization);
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
-		const tool = requests.length === 1;
-		const delta = tool
-			? { role: "assistant", tool_calls: [{ index: 0, id: "call-native", type: "function", function: { name: "world_state_get", arguments: "{}" } }] }
-			: { role: "assistant", content: "她收起了地图。" };
-		for (const [part, reason] of [[delta, null], [{}, tool ? "tool_calls" : "stop"]]) {
-			res.write(`data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "native-test", choices: [{ index: 0, delta: part, finish_reason: reason }] })}\n\n`);
+		const idx = requests.length;
+		const delta =
+			idx === 1
+				? { role: "assistant", tool_calls: [{ index: 0, id: "call-native", type: "function", function: { name: "world_state_get", arguments: "{}" } }] }
+				: idx === 2
+					? { role: "assistant", tool_calls: [{ index: 0, id: "call-perform", type: "function", function: { name: "stage_perform", arguments: JSON.stringify({ instruction: "她收起地图。" }) } }] }
+					: { role: "assistant", content: "她收起了地图。" };
+		const reason = idx <= 2 ? "tool_calls" : "stop";
+		for (const [part, fin] of [[delta, null], [{}, reason]]) {
+			res.write(`data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "native-test", choices: [{ index: 0, delta: part, finish_reason: fin }] })}\n\n`);
 		}
 		res.end("data: [DONE]\n\n");
 	});
 	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
 	try {
-		writeFileSync(join(cwd, "preset.json"), JSON.stringify({ blocks: [{ id: "style", channel: "system", enabled: true, content: "固定测试文案。" }], samplers: { temperature: 0.37, top_p: 0.71 } }));
-		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "沈舟", preset: "preset.json" }));
-		// 装载态不直接喂预设：正文经服务端同步落成卡档案里的（预设）条目（这里手写同一形态），采样参数仍从预设文档取
-		writeFileSync(join(cwd, "AGENTS.md"), ["## style（预设）", "固定测试文案。", ""].join("\n"));
+		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "沈舟", samplers: { temperature: 0.37, top_p: 0.71 } }));
 		const model = { ...getModel("openai", "gpt-4o-mini")!, api: "openai-completions", provider: "native-test", id: "native-test", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1` };
 		const side: StageStreamFn = () => ({ async *[Symbol.asyncIterator]() { yield { type: "done", message: fauxScribeEmpty() }; }, result: async () => fauxScribeEmpty() });
 		const ends: any[] = [];
@@ -1152,16 +1076,21 @@ test("pi SDK：真实 HTTP 请求保留 RP 上下文、采样参数、鉴权及�
 		await engine.performTurn("收起地图。");
 		assert.equal(ends[0].error, undefined);
 		assert.ok(ends[0].entryId && !ends[0].error);
-		assert.equal(requests.length, 2);
-		assert.deepEqual(auth, ["Bearer test-key", "Bearer test-key"]);
-		for (const body of requests) {
-			assert.equal(body.temperature, 0.37);
-			assert.equal(body.top_p, 0.71);
+		assert.equal(requests.length, 3);
+		assert.deepEqual(auth, ["Bearer test-key", "Bearer test-key", "Bearer test-key"]);
+		// 主 Agent 两跳保持稳健采样（不污染扮演预设激进采样），同时保留工具续轮与角色卡设定
+		for (const body of requests.slice(0, 2)) {
+			assert.equal(body.temperature, undefined);
+			assert.equal(body.top_p, undefined);
 			assert.ok(body.tools.some((tool: any) => tool.function.name === "world_state_get"));
-			assert.ok(JSON.stringify(body.messages).includes("固定测试文案"));
+			assert.ok(JSON.stringify(body.messages).includes("沈舟的师姐"));
 			assert.ok(JSON.stringify(body.messages).includes("收起地图"));
 		}
 		assert.ok(requests[1].messages.some((message: any) => message.role === "tool" && message.tool_call_id === "call-native"));
+		// 第 3 跳为脱壳纯文本 stage_perform 子代理：零工具，独享扮演采样参数（0.37 / 0.71）
+		assert.equal(requests[2].tools, undefined);
+		assert.equal(requests[2].temperature, 0.37);
+		assert.equal(requests[2].top_p, 0.71);
 		assertSessionAligned(sessionByEngine.get(engine)!);
 	} finally {
 		await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -1169,36 +1098,78 @@ test("pi SDK：真实 HTTP 请求保留 RP 上下文、采样参数、鉴权及�
 	}
 });
 
-test("pi：媒体只在正文之后落一份，保留 toolCallId，下一拍不重放媒体工具过程", async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+test("双端工具清场：扮演与写作模式均不再暴露媒体交付（show_image/audio/video/html/tts）、旧面板（panel_*）与 card_list，写作保留 V3 核心工具", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-tool-prune-both-")));
+	const ws = createBlankWorkspace(cwd, { name: "云澜", description: "{{user}}的师姐", firstMes: "你来了。" });
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+	const rpSessDir = join(ws.dir, ".liyuan", "sessions");
+	const agSessDir = join(ws.dir, ".liyuan", "agent-sessions");
+	mkdirSync(rpSessDir, { recursive: true });
+	mkdirSync(agSessDir, { recursive: true });
+	const rpSm = SessionManager.create(cwd, rpSessDir);
+	const agSm = SessionManager.create(cwd, agSessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-clean" }] });
 	try {
-		const call = fauxToolCall("show_html", { html: "<p>临时地图</p>", title: "地图" });
-		let nextContext: any;
+		const rpSeen: string[] = [];
+		const agSeen: string[] = [];
+		const sharedExtra = {
+			media: true,
+			ttsAvailable: () => true,
+			applyStatePatch: () => ({ state: defaultState(), applied: [], warnings: [] }),
+			askUser: async () => "ok",
+			loadPanels: () => ({}),
+			writePanel: () => ({ ok: true as const, created: true, reopened: false, activeCount: 1, overLimit: false }),
+			closePanel: () => ({ ok: true }),
+			authoring: {
+				project: async () => ({ ok: true }),
+				createCard: () => ({ name: "x", path: "cards/x/card.json" }),
+				listCards: () => ({ cards: [], current: "" }),
+			},
+			projectControl: { discover: () => [], call: async () => ({ ok: true, status: 200, body: {} }) },
+		};
 		reg.setResponses([
-			fauxAssistantMessage([call], { stopReason: "toolUse" }),
-			fauxAssistantMessage("她展开地图。"), fauxScribeEmpty(),
-			(ctx) => { nextContext = ctx; return fauxAssistantMessage("她指向东面。"); }, fauxScribeEmpty(),
-		]);
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), media: true });
-		await engine.performTurn("给我看地图。");
-		const messages = sm.getBranch().filter(entry => entry.type === "message");
-		assert.deepEqual(messages.map(entry => entry.message.role), ["user", "assistant", "toolResult"]);
-		const media = messages[2].message as any;
-		assert.equal(media.toolCallId, call.id);
-		assert.equal(media.details.rpHtml.html, "<p>临时地图</p>");
-		assert.ok(sm.getBranch().findIndex(e => e.id === messages[1].id) > sm.getBranch().findIndex(e => e.id === messages[0].id));
-		assertSessionAligned(sessionByEngine.get(engine)!);
-		await engine.performTurn("东面有什么？");
-		assert.ok(!nextContext.messages.some((message: any) => message.role === "toolResult"));
-		assertSessionAligned(sessionByEngine.get(engine)!);
+			(ctx: any) => {
+				rpSeen.push(...(ctx.tools ?? []).map((t: any) => t.name));
+				return fauxAssistantMessage("她展开地图。");
+			},
+			fauxScribeEmpty(),
+			(ctx: any) => {
+				agSeen.push(...(ctx.tools ?? []).map((t: any) => t.name));
+				return fauxAssistantMessage("工具面已就绪。");
+			},
+		] as never);
+
+		const rpEngine = await makePiEngine({ ...piDeps(cwd, rpSm, reg.getModel("faux-clean")), ...sharedExtra }, false, true);
+		await rpEngine.performTurn("给我看地图。");
+		await rpEngine.waitForScribe();
+
+		const agEngine = await makePiEngine({ ...piDeps(cwd, agSm, reg.getModel("faux-clean")), ...sharedExtra }, false, true);
+		await agEngine.performTurn("核对工具清单。");
+
+		const removedBoth = [
+			"show_image", "show_audio", "show_video", "show_html", "tts",
+			"panel_write", "panel_read", "panel_close",
+			"card_list",
+		];
+		for (const gone of removedBoth) {
+			assert.ok(!rpSeen.includes(gone), `扮演模式不应暴露 ${gone}`);
+			assert.ok(!agSeen.includes(gone), `写作模式不应暴露 ${gone}`);
+		}
+		for (const keep of [
+			"story_compose", "update_plan", "ask", "project_control",
+			"world_state_get", "world_state_update", "memory_search",
+			"card_overview", "card_check", "card_preview", "card_create",
+			"read", "write", "edit", "ls", "find", "grep", "bash", "json_query",
+		]) {
+			assert.ok(agSeen.includes(keep), `写作模式应保留核心工具 ${keep}`);
+		}
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
 
-test("pi：reload 重绑同一会话的 RP 连接，之后仍走原生循环", async () => {
+test("内核：session.reload 后无需外部连接重绑，仍照常走统一内核循环", async () => {
 	const { cwd, sm } = makeStage();
 	const model = getModel("anthropic", "claude-sonnet-4-5")!;
 	const responses = [fauxAssistantMessage("她翻开第一页。"), fauxScribeEmpty(), fauxAssistantMessage("她翻到第二页。"), fauxScribeEmpty()];
@@ -1211,11 +1182,7 @@ test("pi：reload 重绑同一会话的 RP 连接，之后仍走原生循环", a
 		const engine = await makePiEngine({ ...piDeps(cwd, sm, model), sideStreamFn: stream, events: { onTurnEnd: info => ends.push(info) } });
 		const session = sessionByEngine.get(engine)!;
 		await engine.performTurn("打开书。");
-		const before = getStageConnection(sm.getSessionId());
-		assert.ok(before);
 		await session.reload();
-		assert.ok(getStageConnection(sm.getSessionId()));
-		assert.notEqual(getStageConnection(sm.getSessionId()), before);
 		await engine.performTurn("翻一页。");
 		assert.ok(ends.every(info => info.entryId && !info.error));
 		assert.equal(ends.length, 2);
@@ -1225,450 +1192,20 @@ test("pi：reload 重绑同一会话的 RP 连接，之后仍走原生循环", a
 	}
 });
 
-const draftTool = (name: string, args: Record<string, unknown>) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
-
-test("第三刀·收笔遵循 pi 终止语义：单独调用不再续轮，混合批次仍能一致落稿", async () => {
-	for (const mixed of [false, true]) {
-		const { cwd, sm } = makeStage();
-		const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-		try {
-			let scribeSeen = false;
-			reg.setResponses([
-				draftTool("draft_write", { version: 0, content: "她合上了书。" }),
-				fauxAssistantMessage([
-					...(mixed ? [fauxToolCall("draft_read", {})] : []),
-					fauxToolCall("draft_seal", { version: 1 }),
-				], { stopReason: "toolUse" }),
-				...(mixed ? [fauxAssistantMessage("")] : []),
-				(ctx) => {
-					assert.equal(ctx.tools?.length ?? 0, 0, "收笔之后应直接进入场记");
-					scribeSeen = true;
-					return fauxScribeEmpty();
-				},
-			]);
-			const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-			await engine.performTurn("合上书。");
-			assert.equal(scribeSeen, true);
-			assert.equal(reg.state.callCount, mixed ? 4 : 3);
-			assert.equal(engine.getWorkspace()?.phase, "sealed");
-			assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "她合上了书。");
-			assertSessionAligned(sessionByEngine.get(engine)!);
-		} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-	}
-});
-
-test("第三刀·原生循环：探索门禁、分段、ask 改道、精确修改与收笔共用同一工件", async () => {
-	const { cwd, sm } = makeStage();
-	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		let gateResult: any, askResult: any;
-		reg.setResponses([
-			draftTool("beat_plan", { _: true, mode: "explore", steps: [{ id: "gate", text: "去西门" }] }),
-			draftTool("draft_write", { version: 0, content: "探索期不应落笔" }),
-			(ctx) => { gateResult = ctx.messages.findLast((m: any) => m.role === "toolResult"); return draftTool("beat_plan", { mode: "write" }); },
-			draftTool("draft_write", { version: 0, content: "她停在路口。" }),
-			draftTool("ask", { question: "往哪走？", options: ["东门", "西门"] }),
-			(ctx) => { askResult = ctx.messages.findLast((m: any) => m.role === "toolResult"); return draftTool("beat_plan", { steps: [{ id: "gate", text: "去西门", status: "cancelled" }, { id: "east", text: "去东门", status: "in_progress" }] }); },
-			draftTool("draft_append", { version: 1, content: "她向东门快走。" }),
-			draftTool("draft_read", { _: true }),
-			draftTool("draft_edit", { version: 2, edits: [{ old: "快走", new: "缓步而行" }] }),
-			draftTool("draft_seal", { version: 3 }),
-			fauxScribeEmpty(),
-		]);
-		const ends: any[] = [];
-		let engine: StageEngine;
-		engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => {
-			assert.equal(engine.getWorkspace()?.draft, "她停在路口。");
-			assert.equal(engine.getWorkspace()?.phase, "waiting");
-			return "东门";
-		}, events: { onTurnEnd: (info) => ends.push(info) } });
-		await engine.performTurn("到路口再由我选方向。");
-		assert.equal(gateResult.isError, true);
-		assert.ok(JSON.stringify(askResult).includes("东门"));
-		const ws = engine.getWorkspace()!;
-		assert.equal(ws.draft, "她停在路口。\n\n她向东门缓步而行。");
-		assert.equal(ws.phase, "sealed");
-		assert.equal(ws.version, 3);
-		assert.equal(ws.explicitWrites, 3);
-		assert.equal(ws.directWrites, 0);
-		assert.equal(ws.plan[1].status, "in_progress", "未勾完计划仍可收笔");
-		assert.equal(ends[0].error, undefined);
-		assert.equal(reg.getPendingResponseCount(), 0);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, ws.draft);
-		assert.equal(ws.timeline.filter((s) => s.kind === "text").map((s) => s.text).join(""), ws.draft);
-		const activities = ws.timeline.flatMap((s) => s.kind === "tool" ? s.activities : []);
-		assert.equal(activities.filter((a) => a.kind === "tool_start").length, activities.filter((a) => a.kind === "tool_end").length);
-		assertSessionAligned(sessionByEngine.get(engine)!);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·参数流中停止：未执行的半段落盘，重新创建引擎仍可读取", async () => {
-	for (const append of [false, true]) {
-		const { cwd, sm } = makeStage();
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
-		let requests = 0;
-		const partialText = "她拿起桌上的";
-		const partial = fauxAssistantMessage([fauxToolCall(append ? "draft_append" : "draft_write", { version: append ? 1 : 0, content: partialText })], { stopReason: "aborted" });
-		const stream: StageStreamFn = () => {
-			requests++;
-			if (append && requests === 1) {
-				const first = draftTool("draft_write", { version: 0, content: "门开了。" });
-				return { async *[Symbol.asyncIterator]() { yield { type: "done", message: first }; }, result: async () => first };
-			}
-			return { async *[Symbol.asyncIterator]() {
-				yield { type: "start", partial: { ...partial, content: [], stopReason: "pending" } };
-				await new Promise((resolve) => setTimeout(resolve, 270));
-				yield { type: "toolcall_delta", contentIndex: 0, delta: partialText, partial };
-				yield { type: "error", error: partial };
-			}, result: async () => partial };
-		};
-		try {
-			let engine: StageEngine;
-			engine = await makePiEngine({ ...piDeps(cwd, sm, model), sideStreamFn: stream, events: { onWorkspace: (ws) => {
-				if (ws.preview?.content === partialText) engine.abort();
-			} } });
-			await engine.performTurn("继续。");
-			const ws = engine.getWorkspace()!;
-			assert.equal(ws.draft, (append ? "门开了。\n\n" : "") + partialText);
-			assert.equal(ws.phase, "stopped");
-			assert.equal(ws.explicitWrites, append ? 1 : 0, "半截工具调用没有执行");
-			assert.equal(ws.directWrites, 1, "中断文本由宿主保存，单独计数");
-			assert.equal(requests, append ? 2 : 1, "停止后没有场记调用");
-			assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, ws.draft);
-			const reopened = new StageEngine({ ...piDeps(cwd, sm, model), getSession: () => sessionByEngine.get(engine)! as never });
-			assert.deepEqual(reopened.getWorkspace(), ws);
-		} finally { rmSync(cwd, { recursive: true, force: true }); }
-	}
-});
-
-test("第三刀·探索直出不越过写入阶段，普通工具两侧的直接正文仍保留", async () => {
+test("扮演直出：只读工具查档两侧的直接正文完整保留", async () => {
 	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
 	try {
-		reg.setResponses([draftTool("beat_plan", { mode: "explore" }), fauxAssistantMessage("这里只是探索结论。")]);
-		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-		await engine.performTurn("先探索。");
-		assert.equal(engine.getWorkspace()?.draft, "");
-		assert.equal(engine.getWorkspace()?.version, 0);
-		assert.equal(engine.getWorkspace()?.sealed, false);
 		reg.setResponses([
 			fauxAssistantMessage([{ type: "text", text: "她握住窗闩。" }, fauxToolCall("world_state_get", {})], { stopReason: "toolUse" }),
 			fauxAssistantMessage("她推开窗。"), fauxScribeEmpty(),
 		]);
+		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
 		await engine.performTurn("继续演。");
-		assert.equal(engine.getWorkspace()?.draft, "她握住窗闩。她推开窗。");
-		assert.equal(engine.getWorkspace()?.timeline.filter((s) => s.kind === "text").map((s) => s.text).join(""), "她握住窗闩。她推开窗。");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·停止：ask 前已写文本保留，同批续写不执行，场记不运行", async () => {
-	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses([
-			draftTool("draft_write", { version: 0, content: "她打开了门。" }),
-			fauxAssistantMessage([fauxToolCall("ask", { question: "进去吗？", options: ["进去", "等"] }), fauxToolCall("draft_append", { version: 1, content: "不该执行" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("不该请求"),
-		]);
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => undefined });
-		await engine.performTurn("开门，等我决定。");
-		assert.equal(engine.getWorkspace()?.draft, "她打开了门。");
-		assert.equal(engine.getWorkspace()?.phase, "stopped");
-		assert.equal(reg.getPendingResponseCount(), 1);
-		assert.ok(!sm.getBranch().some((e) => e.type === "custom" && e.customType === "rp-state"));
-		assertSessionAligned(sessionByEngine.get(engine)!);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·直出兼容：提问前的直接正文与回答后的直接续文都保存", async () => {
-	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses([
-			fauxAssistantMessage([{ type: "text", text: "她打开了门。" }, fauxToolCall("ask", { question: "进去吗？", options: ["进去", "等"] })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("她走进屋里。"), fauxScribeEmpty(),
-		]);
-		let engine: StageEngine;
-		engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => {
-			assert.equal(engine.getWorkspace()?.draft, "她打开了门。"); return "进去";
-		} });
-		await engine.performTurn("开门，等我决定。");
-		assert.equal(engine.getWorkspace()?.draft, "她打开了门。\n\n她走进屋里。");
-		assert.equal(engine.getWorkspace()?.phase, "sealed");
-		assert.equal(engine.getWorkspace()?.explicitWrites, 0);
-		assert.equal(reg.getPendingResponseCount(), 0);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·真实完成状态：写了稿但未收笔时保留工件，不用口头完成冒充收笔", async () => {
-	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses([draftTool("draft_write", { version: 0, content: "她停在门外。" }), fauxAssistantMessage(""), fauxScribeEmpty()]);
-		const ends: any[] = [];
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), events: { onTurnEnd: (info) => ends.push(info) } });
-		await engine.performTurn("继续。");
-		assert.equal(ends[0].error, "unsealed-draft");
-		assert.equal(engine.getWorkspace()?.phase, "stopped");
-		assert.equal(engine.getWorkspace()?.draft, "她停在门外。");
-		assert.equal(reg.getPendingResponseCount(), 1, "不启动未收笔稿件的场记");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·等待时用户恢复版本：旧版本写入失败，模型读取新版本后继续", async () => {
-	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		let stale: any;
-		reg.setResponses([
-			draftTool("draft_write", { version: 0, content: "她留下了。" }),
-			draftTool("draft_write", { version: 1, content: "她离开了。" }),
-			draftTool("ask", { question: "接着走吗？", options: ["留下", "走"] }),
-			draftTool("draft_append", { version: 2, content: "过期续写" }),
-			(ctx) => { stale = ctx.messages.findLast((m: any) => m.role === "toolResult"); return draftTool("draft_read", {}); },
-			draftTool("draft_append", { version: 3, content: "她坐到桌边。" }),
-			draftTool("draft_seal", { version: 4 }), fauxScribeEmpty(),
-		]);
-		let engine: StageEngine;
-		engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => {
-			const ws = engine.getWorkspace()!;
-			assert.equal(ws.version, 2);
-			assert.equal(engine.restoreDraft(ws.id, 1, 2).version, 3);
-			assert.equal(engine.getWorkspace()?.draft, "她留下了。");
-			return "留下";
-		} });
-		await engine.performTurn("到门口等我决定。");
-		assert.equal(stale.isError, true, JSON.stringify(stale));
-		assert.equal(engine.getWorkspace()?.draft, "她留下了。\n\n她坐到桌边。");
-		assert.equal(engine.getWorkspace()?.version, 4);
-		assert.equal(engine.getWorkspace()?.phase, "sealed");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("第三刀·用户恢复留档中断：重建引擎补记一次，未收笔状态不被抹掉", async () => {
-	const { cwd, sm } = makeStage(); const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses([draftTool("draft_write", { version: 0, content: "第一稿" }), draftTool("draft_write", { version: 1, content: "第二稿" }), fauxAssistantMessage("")]);
-		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-		await engine.performTurn("改稿。");
-		const ws = engine.getWorkspace()!;
-		const append = sm.appendCustomEntry.bind(sm);
-		sm.appendCustomEntry = (type, data) => {
-			if (type === "rp-draft-revision") throw new Error("模拟会话文件不可写");
-			return append(type, data);
-		};
-		assert.throws(() => engine.restoreDraft(ws.id, 1, 2), /不可写/);
-		sm.appendCustomEntry = append;
-		const reopened = new StageEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), getSession: () => sessionByEngine.get(engine)! as never });
-		assert.equal(reopened.getWorkspace()?.draft, "第一稿");
-		assert.equal(reopened.getWorkspace()?.phase, "stopped");
-		assert.equal(reopened.getWorkspace()?.version, 3);
-		assert.equal(reopened.getWorkspace()?.restorePending, undefined);
-		assert.equal(sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-draft-revision").length, 1);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "第一稿");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·原生循环：连续回改同一回复、原文后半保留，续演上下文没有过期改稿指令", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		const original = "她推开门。‘进来。’\n\n她把干椅子放在桌边。\n\n后半段：窗下那本旧簿仍旧摊着，门边的竹盘没有移动。";
-		const ends: any[] = [], refreshes: string[] = [];
-		reg.setResponses(directBeat(original));
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), events: {
-			onTurnEnd: (info) => ends.push(info),
-			onReplyRevised: (id) => { refreshes.push(id); assert.ok(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text.includes("来，里面坐。")); },
-		} });
-		await engine.performTurn("我敲了敲门。");
-		const source = engine.getWorkspace()!, sourceStore = new DraftStore(draftDirectory(cwd, sm.getSessionDir(), sm.getSessionId()), source.id);
-		const sourceBytes = readFileSync(sourceStore.file, "utf8");
-		let expected = original;
-		for (const [index, old, replacement] of [[0, "进来。", "来，里面坐。"], [1, "干椅子", "干净的椅子"]] as const) {
-			reg.setResponses([
-				fauxAssistantMessage([{ type: "text", text: "我先看看上一拍。" }, fauxToolCall("previous_draft_read", {})], { stopReason: "toolUse" }),
-				(ctx) => {
-					const read = ctx.messages.findLast((m: any) => m.role === "toolResult") as any;
-					assert.equal(read.isError, false);
-					const data = JSON.parse(read.content[0].text);
-					assert.equal(data.content, expected);
-					assert.equal(data.version, index + 1);
-					return draftTool("previous_draft_edit", { version: data.version, edits: [{ old, new: replacement }] });
-				},
-				fauxScribe({ time: "修订不能推进的时刻" }),
-			]);
-			await engine.performTurn(`第${index + 1}次改稿请求：只改措辞，其余保留。`);
-			expected = expected.replace(old, replacement);
-			assert.equal(reg.getPendingResponseCount(), 1, "修订工具原生终止，不发另一条回复或场记");
-			assert.equal(ends.at(-1).error, undefined);
-			assert.equal(ends.at(-1).entryId, undefined);
-			assert.equal(ends.at(-1).revisedEntryId, source.entryId);
-			const ws = engine.getWorkspace()!;
-			assert.equal(ws.draft, expected);
-			assert.equal(ws.entryId, source.entryId);
-			assert.equal(ws.version, index + 2);
-			assert.equal(new DraftStore(draftDirectory(cwd, sm.getSessionDir(), sm.getSessionId()), ws.id).read()?.draft, expected);
-			assert.equal(engine.getWorkspaces().filter((w) => w.entryId === source.entryId).length, 1, "只展示当前分支的有效稿件");
-			assert.equal(sm.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant").length, 1);
-			assert.equal(sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-state").length, 0);
-			const history = rebuildHistory(sm.getBranch() as BranchEntryLike[]).history;
-			assert.deepEqual(history.slice(-2).map((m) => m.text), ["我敲了敲门。", expected]);
-			assert.deepEqual(history.filter((m) => m.role === "user").map((m) => m.text), ["我敲了敲门。"]);
-			assert.equal(readFileSync(sourceStore.file, "utf8"), sourceBytes);
-			assertSessionAligned(sessionByEngine.get(engine)!);
-		}
-		assert.deepEqual(refreshes, [source.entryId, source.entryId]);
-		const reopened = new StageEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), getSession: () => sessionByEngine.get(engine)! as never });
-		assert.equal(reopened.getWorkspace()?.draft, expected);
-		reg.setResponses([
-			(ctx) => {
-				const texts = ctx.messages.filter((m: any) => m.role === "assistant").map((m: any) => m.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join(""));
-				assert.ok(texts.includes(expected), "下一发模型收到修后的整拍，含后半段");
-				assert.ok(!JSON.stringify(ctx.messages).includes("次改稿请求"));
-				return fauxAssistantMessage("她翻到了下一页。");
-			}, fauxScribeEmpty(),
-		]);
-		await engine.performTurn("接着翻下一页。");
-		assert.equal(reg.getPendingResponseCount(), 0);
-		assert.ok(ends.at(-1).entryId);
-		assert.equal(ends.at(-1).revisedEntryId, undefined);
-		assert.equal(sm.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant").length, 2);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·世界线：从共享回复开两条分支，各自修订，返回原点仍是原稿", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses(directBeat("她合上书。后半段原样保留。"));
-		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-		await engine.performTurn("合上书。");
-		const session = sessionByEngine.get(engine)!, rootLeaf = sm.getLeafId()!, original = engine.getWorkspace()!;
-		const leaves: string[] = [], drafts: string[] = [];
-		for (const next of ["册子", "书册"]) {
-			session.setLeaf(rootLeaf);
-			assert.equal(engine.getWorkspace()?.draft, original.draft);
-			reg.setResponses([draftTool("previous_draft_read", {}), draftTool("previous_draft_edit", { version: 1, edits: [{ old: "书", new: next }] })]);
-			await engine.performTurn(`只把书换成${next}。`);
-			leaves.push(sm.getLeafId()!); drafts.push(engine.getWorkspace()!.id);
-			assert.equal(engine.getWorkspace()?.draft, `她合上${next}。后半段原样保留。`);
-		}
-		assert.notEqual(drafts[0], drafts[1]);
-		session.setLeaf(leaves[0]);
-		assert.equal(engine.getWorkspace()?.id, drafts[0]);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "她合上册子。后半段原样保留。");
-		assert.ok(!engine.getWorkspaces().some((w) => w.id === drafts[1]));
-		session.setLeaf(rootLeaf);
-		assert.equal(engine.getWorkspace()?.draft, original.draft);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, original.draft);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·混合工具批次：成功修订后，额外直出和同批新稿不能变成另一拍", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses(directBeat("窗边有灯。后半还在。"));
-		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-		await engine.performTurn("环顾屋里。");
-		reg.setResponses([
-			draftTool("previous_draft_read", {}),
-			fauxAssistantMessage([fauxToolCall("world_state_get", {}), fauxToolCall("previous_draft_edit", { version: 1, edits: [{ old: "窗边", new: "窗下" }] }), fauxToolCall("draft_append", { version: 2, content: "不该续写的故事。" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("已修改，接下来她走出了门。"), fauxScribeEmpty(),
-		]);
-		await engine.performTurn("只润色上一拍，别推进。");
-		assert.equal(engine.getWorkspace()?.draft, "窗下有灯。后半还在。");
-		assert.equal(reg.getPendingResponseCount(), 1);
-		assert.equal(sm.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant").length, 1);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "窗下有灯。后半还在。");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·同步中断：修订稿先持久化，重建引擎只补记一次，不生成替代回复", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses(directBeat("她说：进来。后半段。"));
-		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")));
-		await engine.performTurn("进门。");
-		const source = engine.getWorkspace()!;
-		const append = sm.appendCustomEntry.bind(sm);
-		sm.appendCustomEntry = (type, data) => { if (type === "rp-draft-revision") throw new Error("模拟回执同步中断"); return append(type, data); };
-		reg.setResponses([draftTool("previous_draft_read", {}), draftTool("previous_draft_edit", { version: 1, edits: [{ old: "进来", new: "请进" }] }), fauxAssistantMessage("同步尚未成功。")]);
-		await engine.performTurn("只润色台词。");
-		sm.appendCustomEntry = append;
-		const reopened = new StageEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), getSession: () => sessionByEngine.get(engine)! as never });
-		assert.equal(reopened.getWorkspace()?.draft, "她说：请进。后半段。");
-		assert.equal(reopened.getWorkspace()?.restorePending, undefined);
-		assert.equal(reopened.getWorkspace()?.entryId, source.entryId);
-		assert.equal(sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-draft-revision").length, 1);
-		assert.equal(sm.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant").length, 1);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "她说：请进。后半段。");
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·停止：已成功落回原回复的修订保留，不追加半拍或记账", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		reg.setResponses(directBeat("她说：进来。后半段。"));
-		let engine: StageEngine;
-		engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), events: { onReplyRevised: () => engine.abort() } });
-		await engine.performTurn("进门。");
-		reg.setResponses([draftTool("previous_draft_read", {}), draftTool("previous_draft_edit", { version: 1, edits: [{ old: "进来", new: "请进" }] }), fauxScribeEmpty()]);
-		await engine.performTurn("只润色台词。");
-		assert.equal(engine.getWorkspace()?.phase, "sealed");
-		assert.equal(engine.getWorkspace()?.draft, "她说：请进。后半段。");
-		assert.equal(reg.getPendingResponseCount(), 1);
-		assert.equal(sm.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant").length, 1);
-		const projected = applyDraftRevisions(sm.getBranch());
-		assert.ok(JSON.stringify(projected.find((e) => e.type === "message" && e.message.role === "assistant")).includes("请进"));
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·选择归属：ask 回答与原拍持久化，下一拍历史和读稿都保留实际用户决定", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		const answer = "改变主意，先回屋取伞。";
-		reg.setResponses([
-			fauxAssistantMessage([{ type: "text", text: "她在路口等你。" }, fauxToolCall("ask", { question: "走哪边？", options: ["去渡口", "去石桥"] })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("她随你回了屋。"), fauxScribeEmpty(),
-		]);
-		const engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), askUser: async () => answer });
-		await engine.performTurn("到了路口让我选。");
-		assert.deepEqual(engine.getWorkspace()?.choices, [{ question: "走哪边？", answer }]);
-		const first = sm.getBranch().find((e) => e.type === "message" && e.message.role === "user") as any;
-		assert.equal(first.message.content[0].text, "到了路口让我选。", "原始 user 仍只有一条原文");
-		reg.setResponses([
-			(ctx) => {
-				assert.ok(ctx.messages.some((m: any) => m.role === "user" && JSON.stringify(m.content).includes(answer)), "选择作为历史用户输入进入下一发");
-				return draftTool("previous_draft_read", {});
-			},
-			(ctx) => {
-				const read = ctx.messages.findLast((m: any) => m.role === "toolResult") as any;
-				const data = JSON.parse(read.content[0].text);
-				assert.deepEqual(data.userChoices, [{ question: "走哪边？", answer }]);
-				return draftTool("previous_draft_edit", { version: data.version, edits: [{ old: "路口", new: "岔路口" }] });
-			},
-		]);
-		await engine.performTurn("只改第一句，其他不动。");
-		assert.equal(engine.getWorkspace()?.draft, "她在岔路口等你。\n\n她随你回了屋。");
-		assert.deepEqual(engine.getWorkspace()?.choices, [{ question: "走哪边？", answer }]);
-		assert.equal(reg.getPendingResponseCount(), 0);
-	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("上一拍·发布守卫：落稿后切走分支，不把回执写到别的世界线", async () => {
-	const { cwd, sm } = makeStage(), reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	try {
-		let rootLeaf: string | undefined, editLeaf: string | undefined, switched = false, engine: StageEngine;
-		reg.setResponses(directBeat("她点头。后半段。"));
-		engine = await makePiEngine({ ...piDeps(cwd, sm, reg.getModel("faux-rp")), events: { onWorkspace: (ws) => {
-			if (rootLeaf && ws.revision && ws.restorePending && !switched) {
-				switched = true; editLeaf = sm.getLeafId()!;
-				// Simulate a low-level host/tree change; AgentSession itself forbids UI navigation while streaming.
-				sm.branch(rootLeaf);
-			}
-		} } });
-		await engine.performTurn("点头。"); rootLeaf = sm.getLeafId()!;
-		reg.setResponses([draftTool("previous_draft_read", {}), draftTool("previous_draft_edit", { version: 1, edits: [{ old: "点头", new: "颔首" }] }), fauxAssistantMessage("同步等待恢复。")]);
-		await engine.performTurn("润色第一句。");
-		assert.equal(switched, true);
-		assert.equal(sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-draft-revision").length, 0);
-		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "她点头。后半段。");
-		sessionByEngine.get(engine)!.setLeaf(editLeaf!);
-		assert.equal(engine.getWorkspace()?.draft, "她颔首。后半段。");
-		assert.equal(sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-draft-revision").length, 1);
+		const lastAsst = [...(sm.getBranch() as any[])].reverse().find((e) => e.type === "message" && e.message?.role === "assistant");
+		const persisted = (lastAsst?.message?.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("");
+		assert.equal(persisted, "她握住窗闩。\n\n她推开窗。");
+		const tl = (lastAsst?.message?.details?.rpTimeline ?? []) as Array<{ kind: string; text?: string }>;
+		assert.equal(tl.filter((s) => s.kind === "text").map((s) => s.text).join(""), "她握住窗闩。她推开窗。");
 	} finally { reg.unregister(); rmSync(cwd, { recursive: true, force: true }); }
 });
 
@@ -1842,9 +1379,9 @@ test("刀1 · getPromptFragments 经 StageEngine 真实送模链路精确注入 
 		]);
 		await engine.performTurn("第二拍用户输入。");
 
-		const roleIdx = capturedSys.indexOf("# 你扮演的角色");
+		const roleIdx = capturedSys.indexOf("# 扮演模式");
 		const fragIdx = capturedSys.indexOf("KNIFE1_SYS_FRAG");
-		assert.ok(fragIdx > 0 && roleIdx > fragIdx, "system 片段进入 stage systemPrompt 最前沿（位于角色段之前）");
+		assert.ok(fragIdx >= 0 && roleIdx > fragIdx, "system 片段进入统一 systemPrompt 最前沿（位于模式说明之前）");
 		const d1Idx = capturedMsgs.findIndex((m) => m.text.includes("KNIFE1_DEPTH1_FRAG"));
 		const u2Idx = capturedMsgs.findIndex((m) => m.text.includes("第二拍用户输入"));
 		assert.ok(d1Idx >= 0 && u2Idx > d1Idx, "depth=1 片段落于第二拍用户输入之前");
@@ -1922,6 +1459,7 @@ test("引擎：旁路场记遵循模型条目 maxTokens（不再硬锁 2048）�
 			events: { onActivity: (d) => activities.push(d) },
 		});
 		await engine.performTurn("我上前行礼。");
+		await engine.waitForScribe();
 
 		assert.equal(sideMaxTokens.length, 1);
 		assert.equal(sideMaxTokens[0], 16000, "场记应遵循模型配置的 maxTokens，而非硬编码 2048");
@@ -1991,6 +1529,7 @@ test("引擎压缩：compactEveryNTurns=0 时，上下文吃紧自动触发被�
 		);
 
 		await engine.performTurn("第二拍：询问战报。");
+		await engine.waitForScribe();
 		const summaries = sm.getBranch().filter((e) => e.type === "custom" && e.customType === "rp-summary");
 		assert.equal(summaries.length, 1, "上下文吃紧应自动落一条 rp-summary");
 		assert.ok(engine.contextUsage(), "压缩后应刷新估算 contextUsage");
@@ -2048,6 +1587,7 @@ test("引擎：uiLanguage=en 下真实送模链路（主请求+工具+场记+活
 			events: { onActivity: (d) => activities.push(d) },
 		});
 		await engine.performTurn("I step onto the balcony.");
+		await engine.waitForScribe();
 
 		assert.equal(capturedMain.length, 1);
 		assert.equal(capturedSide.length, 1);
@@ -2071,12 +1611,19 @@ test("引擎：uiLanguage=en 下真实送模链路（主请求+工具+场记+活
 	}
 });
 
-test("Issue #18：旁路助手 btwToolkit 可调用 world_state_update 修改标准字段与 mvu.任务栏，且扮演主模型不暴露该工具", async () => {
-	const { cwd, sm } = makeStage();
+test("Issue #18：写作与扮演统一双模式均可调用 world_state_update 修改标准字段与 mvu.任务栏", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "liyuan-eng-mvu-"));
 	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
-	const stateFile = join(cwd, "state.json");
 	try {
-		sm.appendCustomEntry("rp-state", {
+		const ws = createBlankWorkspace(cwd, { name: "云澜", description: "{{user}}的师姐", firstMes: "你来了。" });
+		writeFileSync(
+			join(cwd, "liyuan.config.json"),
+			JSON.stringify({ configVersion: 3, workspace: ws.id, card: `cards/${ws.id}`, userName: "沈舟" }),
+		);
+		const stateFile = join(ws.dir, ".liyuan", "state", "state.json");
+		const agentSm = SessionManager.create(cwd, workspaceSessionsDirForMode(ws.dir, "agent"));
+		const rpSm = SessionManager.create(cwd, workspaceSessionsDirForMode(ws.dir, "roleplay"));
+		const initState = {
 			time: "午后",
 			location: "罗玛利亚城门",
 			characters: {},
@@ -2091,9 +1638,25 @@ test("Issue #18：旁路助手 btwToolkit 可调用 world_state_update 修改标
 					},
 				},
 			},
-		});
+		};
+		agentSm.appendCustomEntry("rp-state", initState);
+		rpSm.appendCustomEntry("rp-state", initState);
+		const agentToolsSeen: string[][] = [];
 		const mainToolsSeen: string[][] = [];
 		reg.setResponses([
+			(ctx) => {
+				agentToolsSeen.push(((ctx.tools ?? []) as Array<{ name: string }>).map((t) => t.name));
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("world_state_update", {
+							location: "冒险者公会",
+							mvu_patch: { "任务栏.初入罗玛利亚.状态": "已完成" },
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("已把任务栏中的初入罗玛利亚更新为已完成，并移动到冒险者公会。"),
 			(ctx) => {
 				mainToolsSeen.push(((ctx.tools ?? []) as Array<{ name: string }>).map((t) => t.name));
 				return fauxAssistantMessage("城门守卫挥手放行。");
@@ -2101,36 +1664,36 @@ test("Issue #18：旁路助手 btwToolkit 可调用 world_state_update 修改标
 			fauxScribeEmpty(),
 		] as never);
 
-		const engine = await makePiEngine({
-			...piDeps(cwd, sm, reg.getModel("faux-rp")),
+		const agentEngine = await makePiEngine({
+			...piDeps(cwd, agentSm, reg.getModel("faux-rp")),
 			getStateFile: () => stateFile,
 		});
 
-		// 1. 旁路助手工具集包含 world_state_update，且能直接改 mvu.任务栏并落盘+写树
-		const kit = engine.btwToolkit();
-		assert.ok(kit.tools.some((t) => t.name === "world_state_update"), "旁路助手工具清单应包含 world_state_update");
-		const res = await kit.execute("world_state_update", "call-btw-1", {
-			location: "冒险者公会",
-			mvu_patch: { "任务栏.初入罗玛利亚.状态": "已完成" },
-		});
-		assert.equal(res.isError, false);
-		const afterBranch = stateFromBranch(sm.getBranch() as never);
+		// 1. 写作模式工具集包含 world_state_update，且能直接改 mvu.任务栏并落盘+写树
+		await agentEngine.performTurn("把任务栏初入罗玛利亚改成已完成并切到冒险者公会。");
+		assert.equal(agentToolsSeen.length, 1);
+		assert.ok(agentToolsSeen[0]!.includes("world_state_update"), "写作模式工具清单应包含 world_state_update");
+		const afterBranch = stateFromBranch(agentSm.getBranch() as never);
 		assert.equal(afterBranch.location, "冒险者公会");
 		assert.deepEqual((afterBranch.mvu as any).任务栏.初入罗玛利亚.状态, ["已完成", "进行中/已完成"]);
 		const afterDisk = JSON.parse(readFileSync(stateFile, "utf8"));
 		assert.deepEqual(afterDisk.mvu.任务栏.初入罗玛利亚.状态, ["已完成", "进行中/已完成"]);
 
-		// 2. 扮演主模型仍不暴露 world_state_update（铁律：主模型不自己记账）
-		await engine.performTurn("我走进城门。");
+		// 2. 扮演模式与写作模式统一为同一个 Agent，同样可调用 world_state_update 处理玩家 OOC 改账
+		const rpEngine = await makePiEngine({
+			...piDeps(cwd, rpSm, reg.getModel("faux-rp")),
+			getStateFile: () => stateFile,
+		});
+		await rpEngine.performTurn("我走进城门。");
 		assert.equal(mainToolsSeen.length, 1);
-		assert.equal(mainToolsSeen[0]!.includes("world_state_update"), false, "扮演主模型不得暴露 world_state_update");
+		assert.equal(mainToolsSeen[0]!.includes("world_state_update"), true, "统一扮演模式应可处理玩家 OOC 改账");
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
 
-test("扮演模式只读文件能力：可直接 read .liyuan-uploads 附件与卡目录真实相对路径，严禁 write/edit/bash", async () => {
+test("扮演模式文件查阅能力：可直接 read .liyuan-uploads 附件与卡目录真实相对路径", async () => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-read-")));
 	const cardDir = join(cwd, "cards", "云澜");
 	const chatDir = join(cardDir, "扮演对话", "chat-read-1");
@@ -2165,6 +1728,706 @@ test("扮演模式只读文件能力：可直接 read .liyuan-uploads 附件与�
 		await engine.performTurn("看看这封信 @cards/云澜/AGENTS.md\n（附件：.liyuan-uploads/clue.txt）");
 		assert.ok(readUploadResult.includes("密信内容：三更时分城南集合"), `扮演模式应能读取 .liyuan-uploads 文件，实际：${readUploadResult}`);
 		assert.ok(readCardResult.includes("暗河之约"), `扮演模式应能读取 @cards/云澜/AGENTS.md，实际：${readCardResult}`);
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("统一内核（roleplay）：彻底不依赖 roleplayExtension 与 AgentSession.prompt 仍可完整演出与调用工具", async () => {
+	const { cwd, sm } = makeStage();
+	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+	try {
+		const model = reg.getModel("faux-rp")!;
+		// 最小结构宿主：只提供 SessionManager 落盘，不含 prompt/abort，也未挂载任何 pi 扩展
+		const bareSession = {
+			sessionManager: sm,
+			appendMessage: (msg: unknown) => sm.appendMessage(msg as never),
+			getAllTools: () => [],
+			setActiveToolsByName: () => {},
+		};
+		const started: string[] = [];
+		let endInfo: { aborted: boolean; entryId?: string; error?: string } | undefined;
+		const engine = new StageEngine({
+			cwd,
+			getSession: () => bareSession as never,
+			getModel: () => model as never,
+			getAuth: async () => ({}),
+			sideStreamFn: streamSimple as unknown as StageStreamFn,
+			events: {
+				onToolStart: (name) => started.push(name),
+				onTurnEnd: (info) => { endInfo = info; },
+			},
+		});
+		engines.push(engine);
+
+		reg.setResponses([
+			fauxAssistantMessage([fauxToolCall("world_state_get", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("云澜收剑入鞘，抬眸望来。"),
+			fauxScribeEmpty(),
+		] as never);
+
+		await engine.performTurn("上前见礼。");
+		assert.deepEqual(started, ["world_state_get"]);
+		assert.ok(endInfo && !endInfo.aborted && !endInfo.error && endInfo.entryId, "零扩展宿主应正常定稿落树");
+		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "云澜收剑入鞘，抬眸望来。");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("统一内核（roleplay）：连续 10 跳纯只读触发 read-budget 撤只读工具，重复读触发 repeat-guard 熔断", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-budget-")));
+	const cardDir = join(cwd, "cards", "云澜");
+	const chatDir = join(cardDir, "扮演对话", "chat-budget");
+	const sessDir = join(chatDir, "会话");
+	mkdirSync(sessDir, { recursive: true });
+	mkdirSync(join(cwd, ".liyuan"), { recursive: true });
+	writeFileSync(join(cardDir, "云澜.json"), JSON.stringify({ data: { name: "云澜", description: "{{user}}的师姐", first_mes: "你来了。" } }));
+	for (let i = 1; i <= 10; i++) writeFileSync(join(cardDir, `f${i}.md`), `设定${i}`, "utf8");
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "cards/云澜/云澜.json", userName: "沈舟" }));
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+	try {
+		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")), false, true);
+		let step11Tools: string[] = [];
+		let repeatFeedback = "";
+		reg.setResponses([
+			// 第 1 跳：读 f1.md
+			fauxAssistantMessage([fauxToolCall("read", { path: "cards/云澜/f1.md" })], { stopReason: "toolUse" }),
+			// 第 2 跳：重复读 f1.md（触发 repeat-guard）+ 读 f2.md
+			fauxAssistantMessage(
+				[fauxToolCall("read", { path: "cards/云澜/f1.md" }), fauxToolCall("read", { path: "cards/云澜/f2.md" })],
+				{ stopReason: "toolUse" },
+			),
+			// 第 3 跳：捕获 repeat-guard 提醒并读 f3.md
+			(ctx: any) => {
+				const trs = ctx.messages.filter((m: any) => m.role === "toolResult");
+				repeatFeedback = JSON.stringify(trs.slice(-2));
+				return fauxAssistantMessage([fauxToolCall("read", { path: "cards/云澜/f3.md" })], { stopReason: "toolUse" });
+			},
+			// 第 4–10 跳：继续连续只读达统一上限 10 跳
+			...Array.from({ length: 7 }, (_, k) =>
+				fauxAssistantMessage([fauxToolCall("read", { path: `cards/云澜/f${k + 4}.md` })], { stopReason: "toolUse" }),
+			),
+			// 第 11 跳：read-budget 应撤除全部只读工具，仅留写/演出工具或直接落笔
+			(ctx: any) => {
+				step11Tools = (ctx.tools ?? []).map((t: any) => t.name);
+				return fauxAssistantMessage("她将十页手记合上，轻声开口。");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		await engine.performTurn("查清十份线索后再演。");
+		assert.match(repeatFeedback, /重复|已读取|未变化|already read|unchanged|repeat/i, "重复读取未变化文件应触发 repeat-guard 提醒");
+		assert.equal(step11Tools.includes("read"), false, "连读 10 跳后第 11 跳应撤除只读工具 read");
+		assert.equal(step11Tools.includes("world_state_get"), false, "连读 10 跳后第 11 跳应撤除只读工具 world_state_get");
+		assert.equal(step11Tools.includes("stage_perform"), true, "撤除只读工具后保留 stage_perform 演出工具");
+		assert.equal(rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text, "她将十页手记合上，轻声开口。");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("统一内核（roleplay）：跨轮重读同一 skill_read 不被 repeat-guard 误拦（因往拍过程不进历史流）", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-skill-repeat-")));
+	const ws = createBlankWorkspace(cwd, { name: "云澜", description: "{{user}}的师姐", firstMes: "你来了。" });
+	const skillDir = join(cwd, "skills", "rp-test-skill");
+	mkdirSync(skillDir, { recursive: true });
+	writeFileSync(
+		join(skillDir, "SKILL.md"),
+		"---\nname: rp-test-skill\ndescription: 扮演测试技能\nmode: roleplay\n---\n\n# 扮演技能正文\nSENTINEL_RP_SKILL_BODY\n",
+		"utf8",
+	);
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-rp" }] });
+	try {
+		const engine = await makePiEngine(piDeps(cwd, sm, reg.getModel("faux-rp")), false, true);
+		let turn1Result = "";
+		let turn2Result = "";
+		reg.setResponses([
+			// 第 1 拍：读取 rp-test-skill → 输出正文
+			fauxAssistantMessage([fauxToolCall("skill_read", { name: "rp-test-skill" })], { stopReason: "toolUse" }),
+			(ctx: any) => {
+				const tr = ctx.messages.filter((m: any) => m.role === "toolResult").at(-1);
+				turn1Result = JSON.stringify(tr);
+				return fauxAssistantMessage("第一拍演完。");
+			},
+			fauxScribeEmpty(),
+			// 第 2 拍：再次读取同一个 rp-test-skill，必须拿到真实正文，绝不能被 repeat-guard 跨轮短路
+			fauxAssistantMessage([fauxToolCall("skill_read", { name: "rp-test-skill" })], { stopReason: "toolUse" }),
+			(ctx: any) => {
+				const tr = ctx.messages.filter((m: any) => m.role === "toolResult").at(-1);
+				turn2Result = JSON.stringify(tr);
+				return fauxAssistantMessage("第二拍演完。");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		await engine.performTurn("第一拍重场戏。");
+		await engine.waitForScribe();
+		await engine.performTurn("第二拍重场戏。");
+		await engine.waitForScribe();
+
+		assert.ok(turn1Result.includes("SENTINEL_RP_SKILL_BODY"), "第 1 拍应读到完整 skill 正文");
+		assert.ok(turn2Result.includes("SENTINEL_RP_SKILL_BODY"), "第 2 拍重读同一 skill 必须拿到完整正文，不可被 repeat-guard 跨轮误拦");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SYSTEM.md 双端共享底盘：扮演与写作共用 SYSTEM.md，模式追加槽各自隔离（APPEND_SYSTEM vs AGENT_APPEND_SYSTEM）", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-sys-iso-")));
+	const ws = createBlankWorkspace(cwd, { name: "云澜", description: "{{user}}的师姐", firstMes: "你来了。" });
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+	const sysPath = join(SANDBOX_AGENT_DIR, "SYSTEM.md");
+	const loaderSysPath = join(cwd, ".pi-test", "SYSTEM.md");
+	const appPath = join(SANDBOX_AGENT_DIR, "APPEND_SYSTEM.md");
+	const agentAppPath = join(SANDBOX_AGENT_DIR, "AGENT_APPEND_SYSTEM.md");
+	const reg = registerFauxProvider({ models: [{ id: "faux-iso" }] });
+	try {
+		mkdirSync(join(cwd, ".pi-test"), { recursive: true });
+		const sysSentinel = "SHARED_SYSTEM_SENTINEL：双端共享工程底盘。\n\n## 工作区模型与文件路由\n- project_control";
+		writeFileSync(sysPath, sysSentinel, "utf8");
+		writeFileSync(loaderSysPath, sysSentinel, "utf8");
+		writeFileSync(appPath, "RP_APPEND_SENTINEL：扮演专属规则。", "utf8");
+		writeFileSync(agentAppPath, "AGENT_APPEND_SENTINEL：写作专属规则。", "utf8");
+
+		// 1) 扮演模式：共享 SYSTEM.md + 吃 APPEND_SYSTEM.md，不混入 AGENT_APPEND_SYSTEM.md
+		const rpSessDir = join(ws.dir, ".liyuan", "sessions");
+		mkdirSync(rpSessDir, { recursive: true });
+		const rpSm = SessionManager.create(cwd, rpSessDir);
+		const rpEngine = await makePiEngine(piDeps(cwd, rpSm, reg.getModel("faux-iso")), false, true);
+		let rpSys = "";
+		reg.setResponses([
+			(ctx: any) => {
+				rpSys = String(ctx.systemPrompt ?? "");
+				return fauxAssistantMessage("云澜抬眸看了一眼檐下雨。");
+			},
+			fauxScribeEmpty(),
+		] as never);
+		await rpEngine.performTurn("推门进来。");
+		assert.ok(rpSys.includes("SHARED_SYSTEM_SENTINEL"), "扮演模式与写作模式共享 SYSTEM.md 底盘");
+		assert.ok(rpSys.includes("RP_APPEND_SENTINEL"), "扮演模式加载 APPEND_SYSTEM.md");
+		assert.ok(!rpSys.includes("AGENT_APPEND_SENTINEL"), "扮演模式不混入写作 AGENT_APPEND_SYSTEM.md");
+		assert.ok(rpSys.includes("云澜"), "扮演模式保留角色卡主体");
+
+		// 2) 写作模式：共享 SYSTEM.md + 吃 AGENT_APPEND_SYSTEM.md，不混入扮演 APPEND_SYSTEM.md
+		const agentSessDir = join(ws.dir, ".liyuan", "agent-sessions");
+		mkdirSync(agentSessDir, { recursive: true });
+		const agentSm = SessionManager.create(cwd, agentSessDir);
+		const agentEngine = await makePiEngine(piDeps(cwd, agentSm, reg.getModel("faux-iso")), false, true);
+		let agentSys = "";
+		reg.setResponses([
+			(ctx: any) => {
+				agentSys = String(ctx.systemPrompt ?? "");
+				return fauxAssistantMessage("好的，先看工作区目录。");
+			},
+		] as never);
+		await agentEngine.performTurn("检查一下工作区结构。");
+		assert.ok(agentSys.includes("SHARED_SYSTEM_SENTINEL"), "写作模式共享 SYSTEM.md 工程底盘");
+		assert.ok(agentSys.includes("AGENT_APPEND_SENTINEL"), "写作模式保留 AGENT_APPEND_SYSTEM.md");
+		assert.ok(!agentSys.includes("RP_APPEND_SENTINEL"), "写作模式不混入扮演 APPEND_SYSTEM.md");
+	} finally {
+		rmSync(sysPath, { force: true });
+		rmSync(appPath, { force: true });
+		rmSync(agentAppPath, { force: true });
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演统一双层架构端到端：主 Agent 写 memory/rp-notes/ 推演单 → 脱壳演员 stage_perform 冷热分区零工具流式演出（支持独立 actorModel）并立即收拍", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-dir-e2e-")));
+	const ws = createBlankWorkspace(cwd, { name: "冷鹰", description: "监察院使。", firstMes: "你回来了。" });
+	const loreFile = join(ws.dir, "lore", "card", "01-烂柯寺.md");
+	mkdirSync(join(ws.dir, "lore", "card"), { recursive: true });
+	writeFileSync(loreFile, "---\nname: 烂柯寺\nconstant: false\n---\n\n城南烂柯寺乃大慈恩寺下院。", "utf8");
+	writeFileSync(
+		join(cwd, "liyuan.config.json"),
+		JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }),
+	);
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-director" }, { id: "faux-actor" }] });
+	try {
+		const directorModel = reg.getModel("faux-director");
+		const actorModel = reg.getModel("faux-actor");
+		const sid = sm.getSessionId().slice(0, 8);
+		const noteRel = `memory/rp-notes/${sid}/current-beat.md`;
+
+		let directorTools: string[] = [];
+		let actorSawTools: unknown = "UNSET";
+		let actorSawModel = "";
+		let actorAllMsgsText = "";
+		let actorTailText = "";
+		let directorCalls = 0;
+		const streamedToUi: string[] = [];
+
+		reg.setResponses([
+			// 主 Agent 第 1 跳：先查世界书并落盘演前推演单
+			(ctx: any) => {
+				directorCalls++;
+				directorTools = (ctx.tools ?? []).map((t: any) => t.name);
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("read", { path: "lore/card/01-烂柯寺.md" }),
+						fauxToolCall("write", { path: noteRel, content: "1.玩家意图：试探底线\n2.认知墙：冷鹰不知背后真相\n3.禁口：不提旧案\n4.落点：推匣收口" }),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			// 主 Agent 第 2 跳：调用 stage_perform 交由脱壳纯文本演员演出
+			() => {
+				directorCalls++;
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("stage_perform", {
+							instruction: "冷鹰压住心绪，借案卷接住试探。",
+							include_files: [noteRel, "lore/card/01-烂柯寺.md"],
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			// 演员调用（零工具 + 独立 actorModel）
+			(ctx: any) => {
+				actorSawTools = ctx.tools;
+				actorSawModel = actorModel.id;
+				actorAllMsgsText = JSON.stringify(ctx.messages ?? []);
+				actorTailText = String(ctx.messages?.at(-1)?.content?.[0]?.text ?? ctx.messages?.at(-1)?.content ?? "");
+				return fauxAssistantMessage("冷鹰指尖按住玄漆薄匣，朝前一推：“三日之内，本官要结果。”");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, directorModel),
+				getActorEntry: () => ({ model: actorModel, thinking: "off", label: "neon-actor" }),
+				events: {
+					onDelta: (kind, d) => {
+						if (kind === "text") streamedToUi.push(d);
+					},
+				},
+			},
+			false,
+			true,
+		);
+
+		const end = await engine.performTurn("我直视冷鹰，问起城南烂柯寺的差事。");
+		await engine.waitForScribe();
+
+		assert.equal(end.error, undefined);
+		assert.equal(directorCalls, 2, "stage_perform 成功后应由 concludesTurn 立即收拍，主 Agent 不得多跑第 3 跳");
+		assert.ok(directorTools.includes("stage_perform") && directorTools.includes("write"), "主 Agent 工具应含 stage_perform 与工作区写能力");
+		assert.equal(actorSawTools, undefined, "脱壳演员调用必须零工具");
+		assert.equal(actorSawModel, "faux-actor", "应通过 getActorEntry 路由至独立演员模型");
+		assert.ok(actorTailText.includes("本拍水下演前推演"), "演员末尾热区应直接收到主 Agent 刚落盘的演前推演单");
+		assert.ok(actorAllMsgsText.includes("城南烂柯寺乃大慈恩寺下院"), "演员冷背景区应收到主 Agent 点名的局部世界书");
+		assert.ok(streamedToUi.join("").includes("三日之内，本官要结果"), "演员正文应实时流式推送给前台");
+		assert.equal(
+			rebuildHistory(sm.getBranch() as BranchEntryLike[]).history.at(-1)?.text,
+			"冷鹰指尖按住玄漆薄匣，朝前一推：“三日之内，本官要结果。”",
+		);
+		assert.ok(readFileSync(join(ws.dir, noteRel), "utf8").includes("玩家意图：试探底线"), "演前推演单应真实落盘于工作区 memory/rp-notes/");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("共享主 Agent 视角端到端（roleplay）：双端同步加载全局自定义 APPEND_SYSTEM 规则并忽略工作区根目录旧 APPEND_SYSTEM/AGENTS，且不传 include_files 时自动共享刚 read 的 lore/ 与刚 write 的演前笔记", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-shared-e2e-")));
+	const ws = createBlankWorkspace(cwd, { name: "冷鹰", description: "揽客司提辖", firstMes: "烛火摇曳，冷鹰将玄漆薄匣搁上案头。" });
+	mkdirSync(join(ws.dir, "lore", "card"), { recursive: true });
+	writeFileSync(join(ws.dir, "lore", "card", "01-烂柯寺.md"), "城南烂柯寺藏着一册失落旧账。", "utf8");
+	writeFileSync(join(ws.dir, "APPEND_SYSTEM.md"), "RP_LEGACY_WS_APPEND_SENTINEL", "utf8");
+	writeFileSync(join(ws.dir, "AGENTS.md"), "RP_LEGACY_WS_AGENTS_SENTINEL", "utf8");
+	const globalAppendPath = join(SANDBOX_AGENT_DIR, "APPEND_SYSTEM.md");
+	writeFileSync(globalAppendPath, "RP_GLOBAL_APPEND_SENTINEL", "utf8");
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "faux-main" }, { id: "faux-actor" }] });
+	try {
+		const mainModel = reg.getModel("faux-main");
+		const actorModel = reg.getModel("faux-actor");
+		const sid = sm.getSessionId();
+		const noteRel = `memory/rp-notes/${sid}/beat-1.md`;
+
+		let mainSystemPrompt = "";
+		let actorSystemPrompt = "";
+		let actorAllMsgsText = "";
+		let actorTailText = "";
+
+		reg.setResponses([
+			(ctx: any) => {
+				mainSystemPrompt = String(ctx.systemPrompt ?? "");
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("read", { path: "lore/card/01-烂柯寺.md" }),
+						fauxToolCall("write", { path: noteRel, content: "水下笔记：冷鹰压着旧账不表，只借差事试探。" }),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			// 注意：此处刻意不传 include_files，检验共享视角投影器自动共享主 Agent 刚读的 lore/ 与刚写的演前笔记
+			() =>
+				fauxAssistantMessage(
+					[
+						fauxToolCall("stage_perform", {
+							instruction: "冷鹰借差事试探沈舟反应。",
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+			(ctx: any) => {
+				actorSystemPrompt = String(ctx.systemPrompt ?? "");
+				actorAllMsgsText = JSON.stringify(ctx.messages ?? []);
+				actorTailText = String(ctx.messages?.at(-1)?.content?.[0]?.text ?? ctx.messages?.at(-1)?.content ?? "");
+				return fauxAssistantMessage("冷鹰指节轻叩案面：“城南这趟差事，世子打算带几个人？”");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, mainModel),
+				getActorEntry: () => ({ model: actorModel, thinking: "off", label: "actor" }),
+			},
+			false,
+			true,
+		);
+
+		const end = await engine.performTurn("我拱手接过腰牌，顺口问起城南烂柯寺的差事。");
+		await engine.waitForScribe();
+
+		assert.equal(end.error, undefined);
+		assert.ok(mainSystemPrompt.includes("RP_GLOBAL_APPEND_SENTINEL"), "扮演主 Agent 必须吃进全局自定义 APPEND_SYSTEM 规则");
+		assert.ok(actorSystemPrompt.includes("RP_GLOBAL_APPEND_SENTINEL"), "stage_perform 演员同步吃进全局自定义 APPEND_SYSTEM 规则");
+		assert.ok(!mainSystemPrompt.includes("RP_LEGACY_WS_APPEND_SENTINEL") && !mainSystemPrompt.includes("RP_LEGACY_WS_AGENTS_SENTINEL"), "扮演主 Agent 不再吃工作区根目录旧 APPEND_SYSTEM/AGENTS");
+		assert.ok(!actorSystemPrompt.includes("RP_LEGACY_WS_APPEND_SENTINEL") && !actorAllMsgsText.includes("RP_LEGACY_WS_AGENTS_SENTINEL"), "stage_perform 演员不再吃工作区根目录旧 APPEND_SYSTEM/AGENTS");
+		assert.ok(actorAllMsgsText.includes("城南烂柯寺藏着一册失落旧账"), "不填 include_files 时主 Agent 刚 read 的 lore/ 自动进入演员冷背景");
+		assert.ok(actorTailText.includes("冷鹰压着旧账不表，只借差事试探"), "不填 include_files 时主 Agent 刚写的演前笔记自动进入演员热区");
+	} finally {
+		rmSync(globalAppendPath, { force: true });
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演模式戏外 OOC 讨论不污染 story/、不触发场记，并在下一拍 stage_perform 自动作为戏外共识共享", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-ooc-e2e-")));
+	const ws = createBlankWorkspace(cwd, {
+		name: "青云志",
+		description: "冷鹰性情冷峻，执掌绣衣卫。",
+		firstMes: "雨夜书房，冷鹰抬眸看向你。",
+	});
+	const sDir = join(ws.dir, "story");
+	mkdirSync(sDir, { recursive: true });
+	writeFileSync(join(sDir, "000-开场白.md"), "雨夜书房，冷鹰抬眸看向你。", "utf8");
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "main-ooc-e2e" }] });
+	try {
+		const mainModel = reg.getModel("main-ooc-e2e");
+		let scribeCalls = 0;
+		let stagePerformMsgsJson = "";
+		let stagePerformMsgCount = 0;
+
+		reg.setResponses([
+			// 第 1 轮：戏外 OOC 对话，主 Agent 不调 stage_perform 直接回复
+			() => fauxAssistantMessage("明白，后续演冷鹰时保持克制平实，不写冷笑。"),
+			// 第 2 轮：正式戏内拍，主 Agent 先写笔记再调 stage_perform
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "memory/notes/beat-001.md", content: "冷鹰按约定克制回应。" })],
+					{ stopReason: "toolUse" },
+				),
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("stage_perform", { instruction: "承接问话自然续演。" })],
+					{ stopReason: "toolUse" },
+				),
+			(ctx: any) => {
+				stagePerformMsgCount = Array.isArray(ctx.messages) ? ctx.messages.length : 0;
+				stagePerformMsgsJson = JSON.stringify(ctx.messages ?? []);
+				return fauxAssistantMessage("冷鹰放下茶盏，目光平稳：“城南那桩案卷，今早才递到我案头。”");
+			},
+			fauxScribeEmpty(),
+		] as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, mainModel),
+				events: {
+					onActivity: (d) => {
+						if (d.includes("记账旁路")) scribeCalls++;
+					},
+				},
+			},
+			false,
+			true,
+		);
+
+		// 第 1 轮：戏外 OOC
+		const r1 = await engine.performTurn("OOC：后面冷鹰对白尽量克制，别老写她冷笑。");
+		await engine.waitForScribe();
+		assert.equal(r1.error, undefined);
+		assert.deepEqual(readdirSync(sDir).sort(), ["000-开场白.md"], "戏外 OOC 轮绝不能污染 story/*.md");
+		assert.equal(scribeCalls, 0, "戏外 OOC 轮不应触发场记");
+		const branchAfterOoc = sm.getBranch() as Array<{ type?: string; message?: { role?: string; details?: Record<string, unknown> } }>;
+		const oocAssistant = [...branchAfterOoc].reverse().find((e) => e.type === "message" && e.message?.role === "assistant");
+		assert.equal(oocAssistant?.message?.details?.liyuanOocReply, true, "戏外答复应标记 liyuanOocReply");
+		assert.equal(oocAssistant?.message?.details?.storyFile, undefined, "戏外答复不应分配 storyFile");
+
+		// 第 2 轮：正式戏内演出
+		const r2 = await engine.performTurn("我放下茶盏，问起城南案卷的来路。");
+		await engine.waitForScribe();
+		assert.equal(r2.error, undefined);
+		const storyFilesAfter2 = readdirSync(sDir).sort();
+		assert.equal(storyFilesAfter2.length, 2, "正式戏内拍应归档进 story/*.md");
+		assert.ok(scribeCalls >= 1, "正式戏内拍应正常触发场记");
+		assert.ok(stagePerformMsgsJson.includes("戏外讨论共识") && stagePerformMsgsJson.includes("别老写她冷笑"), "下一拍 stage_perform 必须自动带入戏外 OOC 共识");
+		assert.equal(stagePerformMsgCount, 3, "OOC 轮不得混进戏内交替消息流（仅冷背景+开场白+本拍末条 user）");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演模式不打 OOC 前缀直接交办杂活（调用工作区工具且未调 stage_perform）自动识别为戏外协作轮，不污染 story/ 也不触发场记", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-unprefixed-ooc-")));
+	const ws = createBlankWorkspace(cwd, {
+		name: "青云志",
+		description: "冷鹰性情冷峻，执掌绣衣卫。",
+		firstMes: "雨夜书房，冷鹰抬眸看向你。",
+	});
+	const sDir = join(ws.dir, "story");
+	mkdirSync(sDir, { recursive: true });
+	writeFileSync(join(sDir, "000-开场白.md"), "雨夜书房，冷鹰抬眸看向你。", "utf8");
+	writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟" }));
+
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "main-unprefixed-ooc" }] });
+	try {
+		const mainModel = reg.getModel("main-unprefixed-ooc");
+		let scribeCalls = 0;
+
+		reg.setResponses([
+			// 用户不写 OOC 前缀，直接问设定；主 Agent 调用 read 查完直接口头汇报，不调 stage_perform
+			() => fauxAssistantMessage([fauxToolCall("read", { path: "profile/description.md" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage("已核对档案：冷鹰性情冷峻，执掌绣衣卫。"),
+		] as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, mainModel),
+				events: {
+					onActivity: (d) => {
+						if (d.includes("记账旁路")) scribeCalls++;
+					},
+				},
+			},
+			false,
+			true,
+		);
+
+		const r1 = await engine.performTurn("帮我查一下冷鹰的设定档案里写了什么。");
+		await engine.waitForScribe();
+		assert.equal(r1.error, undefined);
+		assert.deepEqual(readdirSync(sDir).sort(), ["000-开场白.md"], "未带 OOC 前缀的杂活轮绝不能污染 story/*.md");
+		assert.equal(scribeCalls, 0, "未带 OOC 前缀的杂活轮不应触发场记");
+		const branch = sm.getBranch() as Array<{ type?: string; message?: { role?: string; details?: Record<string, unknown> } }>;
+		const lastAssistant = [...branch].reverse().find((e) => e.type === "message" && e.message?.role === "assistant");
+		assert.equal(lastAssistant?.message?.details?.liyuanOocReply, true, "应自动标为 liyuanOocReply");
+		assert.equal(lastAssistant?.message?.details?.storyFile, undefined, "不应分配 storyFile");
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演模式 stage_perform 失败时主 Agent 道歉回复绝不落盘进 story/*.md 也不触发场记", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-perform-fail-")));
+	const ws = createBlankWorkspace(cwd, {
+		name: "青云志",
+		description: "冷鹰性情冷峻。",
+		firstMes: "雨夜书房。",
+	});
+	const sDir = join(ws.dir, "story");
+	mkdirSync(sDir, { recursive: true });
+	writeFileSync(join(sDir, "000-开场白.md"), "雨夜书房。", "utf8");
+	writeFileSync(
+		join(cwd, "liyuan.config.json"),
+		JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟", rpDelayGuard: false }),
+	);
+
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "main-perform-fail" }] });
+	try {
+		const mainModel = reg.getModel("main-perform-fail");
+		let scribeCalls = 0;
+
+		let mainStep = 0;
+		const router = (ctx: any) => {
+			const hasStagePerform = ((ctx.tools ?? []) as Array<{ name: string }>).some((t) => t.name === "stage_perform");
+			if (!hasStagePerform) {
+				// 脱壳子调用（含全部重试）一律上游 502 失败
+				return fauxAssistantMessage([], {
+					stopReason: "error",
+					errorMessage: "upstream 502 bad gateway",
+				});
+			}
+			mainStep += 1;
+			if (mainStep === 1) {
+				return fauxAssistantMessage([fauxToolCall("stage_perform", { instruction: "承接开场" })], { stopReason: "toolUse" });
+			}
+			return fauxAssistantMessage("抱歉，刚才演出接口返回 502，请稍后重试。");
+		};
+		reg.setResponses(Array.from({ length: 12 }, () => router) as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, mainModel),
+				events: {
+					onActivity: (d) => {
+						if (d.includes("记账旁路")) scribeCalls++;
+					},
+				},
+			},
+			false,
+			true,
+		);
+
+		const res = await engine.performTurn("我推门走了进去。");
+		await engine.waitForScribe();
+		assert.equal(res.error, undefined);
+		assert.deepEqual(readdirSync(sDir).sort(), ["000-开场白.md"], "stage_perform 失败的道歉语绝不能写入 story/*.md");
+		assert.equal(scribeCalls, 0, "stage_perform 失败时不应触发场记");
+		const branch = sm.getBranch() as Array<{ type?: string; message?: { role?: string; details?: Record<string, unknown> } }>;
+		const lastAssistant = [...branch].reverse().find((e) => e.type === "message" && e.message?.role === "assistant");
+		assert.equal(lastAssistant?.message?.details?.storyFile, undefined);
+	} finally {
+		reg.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("扮演模式双轨时间线：主循环步骤一/二/三幕后备忘保留进 rpTimeline，stage_perform 正式正文以 draft=true 流式直出且不污染 story/*.md", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "liyuan-rp-dual-track-")));
+	const ws = createBlankWorkspace(cwd, {
+		name: "青云志",
+		description: "冷鹰性情冷峻。",
+		firstMes: "雨夜书房，冷鹰抬眸看向你。",
+	});
+	const sDir = join(ws.dir, "story");
+	mkdirSync(sDir, { recursive: true });
+	writeFileSync(join(sDir, "000-开场白.md"), "雨夜书房，冷鹰抬眸看向你。", "utf8");
+	writeFileSync(
+		join(cwd, "liyuan.config.json"),
+		JSON.stringify({ card: `cards/${ws.id}/card.json`, workspace: ws.id, userName: "沈舟", rpDelayGuard: false }),
+	);
+
+	const sessDir = join(ws.dir, ".liyuan", "sessions");
+	mkdirSync(sessDir, { recursive: true });
+	const sm = SessionManager.create(cwd, sessDir);
+	const reg = registerFauxProvider({ models: [{ id: "main-dual-track" }] });
+	try {
+		const mainModel = reg.getModel("main-dual-track");
+		const deltaLog: Array<{ kind: string; text: string; draft?: boolean; reset?: boolean }> = [];
+		let streamClears = 0;
+
+		let mainStep = 0;
+		const router = (ctx: any) => {
+			const hasStagePerform = ((ctx.tools ?? []) as Array<{ name: string }>).some((t) => t.name === "stage_perform");
+			if (!hasStagePerform) {
+				return fauxAssistantMessage("烛火一跳，冷鹰指尖扣住案角，目光冷沉。");
+			}
+			mainStep += 1;
+			if (mainStep === 1) {
+				return fauxAssistantMessage(
+					[
+						{ type: "text", text: "步骤一/二：沈舟问权限是在试探边界，本拍点将冷鹰，查设定后入戏推演。" },
+						fauxToolCall("read", { path: "profile/description.md" }),
+					],
+					{ stopReason: "toolUse" },
+				);
+			}
+			return fauxAssistantMessage(
+				[
+					{ type: "text", text: "已核对冷鹰冷峻底色，直接开演。" },
+					fauxToolCall("stage_perform", {}),
+				],
+				{ stopReason: "toolUse" },
+			);
+		};
+		reg.setResponses(Array.from({ length: 8 }, () => router) as never);
+
+		const engine = await makePiEngine(
+			{
+				...piDeps(cwd, sm, mainModel),
+				events: {
+					onDelta: (kind, text, draft, reset) => deltaLog.push({ kind, text, draft, reset }),
+					onStreamClear: () => streamClears++,
+				},
+			},
+			false,
+			true,
+		);
+
+		const res = await engine.performTurn("卑职领命，只是不知权限到哪一步？");
+		await engine.waitForScribe();
+		assert.equal(res.error, undefined);
+		assert.equal(streamClears, 0, "进入 stage_perform 不得调用 onStreamClear 抹掉幕后备忘");
+		const prepStreamText = deltaLog
+			.filter((d) => d.kind === "text" && !d.draft)
+			.map((d) => d.text)
+			.join("");
+		const draftStreamText = deltaLog
+			.filter((d) => d.kind === "text" && d.draft === true)
+			.map((d) => d.text)
+			.join("");
+		assert.ok(prepStreamText.includes("步骤一/二"), "主循环幕后备忘应作为非 draft 文本流式推给前端筹备区");
+		assert.ok(
+			draftStreamText.includes("冷鹰指尖扣住案角"),
+			`stage_perform 正式正文应打标 draft=true 触发前端自动收拢筹备区，实际 draftStream=${JSON.stringify(draftStreamText)}`,
+		);
+
+		const storyFiles = readdirSync(sDir).sort();
+		assert.equal(storyFiles.length, 2);
+		const beatMd = readFileSync(join(sDir, storyFiles[1]!), "utf8");
+		assert.ok(beatMd.includes("冷鹰指尖扣住案角"), "story/*.md 应包含正式正文");
+		assert.ok(!beatMd.includes("步骤一/二") && !beatMd.includes("已核对冷鹰"), "story/*.md 绝不可混入幕后备忘");
+
+		const branch = sm.getBranch() as Array<{ type?: string; message?: { role?: string; content?: unknown; details?: Record<string, unknown> } }>;
+		const lastAssistant = [...branch].reverse().find((e) => e.type === "message" && e.message?.role === "assistant");
+		const tl = (lastAssistant?.message?.details?.rpTimeline ?? []) as Array<{ kind: string; text?: string; draft?: boolean }>;
+		assert.ok(
+			tl.some((s) => s.kind === "text" && s.draft !== true && s.text?.includes("步骤一/二")),
+			"定稿 rpTimeline 应保留步骤一/二幕后备忘供展开回看",
+		);
+		assert.ok(
+			tl.some((s) => s.kind === "text" && s.draft === true && s.text?.includes("冷鹰指尖扣住案角")),
+			"定稿 rpTimeline 末尾应保留 draft=true 的正式正文段",
+		);
 	} finally {
 		reg.unregister();
 		rmSync(cwd, { recursive: true, force: true });

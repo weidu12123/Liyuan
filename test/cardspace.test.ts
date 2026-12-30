@@ -101,18 +101,18 @@ test("建卡文件夹：同名不覆盖，非法字符换掉，卡本体搬进�
 	try {
 		const src = join(cwd, "assets", "cards", "原卡.png");
 		writeFileSync(src, "PNGDATA");
-		const a = createCardSpace(cwd, src, "《道渊》:v5.2", { move: true });
-		assert.equal(a.folder, "《道渊》_v5.2", "非法字符换成 _");
+		const a = createCardSpace(cwd, src, "《苍岚》:v5.2", { move: true });
+		assert.equal(a.folder, "《苍岚》_v5.2", "非法字符换成 _");
 		assert.ok(existsSync(a.cardFile), "卡本体应已搬进卡文件夹");
 		assert.ok(!existsSync(src), "move=true 时源文件应已不在");
 
 		const src2 = join(cwd, "assets", "cards", "原卡2.png");
 		writeFileSync(src2, "PNGDATA2");
-		const b = createCardSpace(cwd, src2, "《道渊》:v5.2", { copy: copyFileSync });
-		assert.equal(b.folder, "《道渊》_v5.2-2", "同名让位，不覆盖已有卡");
+		const b = createCardSpace(cwd, src2, "《苍岚》:v5.2", { copy: copyFileSync });
+		assert.equal(b.folder, "《苍岚》_v5.2-2", "同名让位，不覆盖已有卡");
 		assert.ok(existsSync(src2), "copy 时源文件仍在（导入语义）");
 
-		assert.equal(freeCardFolder(cwd, "《道渊》:v5.2"), "《道渊》_v5.2-3");
+		assert.equal(freeCardFolder(cwd, "《苍岚》:v5.2"), "《苍岚》_v5.2-3");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
@@ -188,15 +188,15 @@ test("卡级配置：只收跟卡走的字段，写 null 等于回到继承全�
 		const dirAbs = mkCard(cwd, "某卡");
 		assert.deepEqual(loadCardConfig(dirAbs), {}, "没有卡.json ＝ 这张卡没有自己的意见");
 
-		saveCardConfig(dirAbs, { userName: "明月", language: "英文", scanDepth: 99 });
+		saveCardConfig(dirAbs, { userName: "沈舟", language: "英文", scanDepth: 99 });
 		const got = loadCardConfig(dirAbs);
-		assert.deepEqual(got, { userName: "明月" }, "全局字段（language/scanDepth）不许落进卡级");
+		assert.deepEqual(got, { userName: "沈舟" }, "全局字段（language/scanDepth）不许落进卡级");
 
-		saveCardConfig(dirAbs, { greetingIndex: 1, preset: "assets/presets/x.json" });
-		assert.deepEqual(loadCardConfig(dirAbs), { userName: "明月", greetingIndex: 1, preset: "assets/presets/x.json" });
+		saveCardConfig(dirAbs, { greetingIndex: 1, userPersona: "书生" });
+		assert.deepEqual(loadCardConfig(dirAbs), { userName: "沈舟", greetingIndex: 1, userPersona: "书生" });
 
-		saveCardConfig(dirAbs, { preset: null });
-		assert.equal(loadCardConfig(dirAbs).preset, undefined, "null ＝ 删掉这条意见");
+		saveCardConfig(dirAbs, { userPersona: null });
+		assert.equal(loadCardConfig(dirAbs).userPersona, undefined, "null ＝ 删掉这条意见");
 
 		// 坏文件：当成没有意见，不抛
 		writeFileSync(join(dirAbs, "卡.json"), "{ 坏");
@@ -208,8 +208,8 @@ test("卡级配置：只收跟卡走的字段，写 null 等于回到继承全�
 
 test("卡级配置：逐字段赢者独占，卡级盖全局；没写的继承", () => {
 	const global: RpConfig = { ...DEFAULT_CONFIG, userName: "旅人", language: "中文", scanDepth: 4, greetingIndex: 0 };
-	const merged = mergeCardConfig(global, { userName: "明月", greetingIndex: 1 });
-	assert.equal(merged.userName, "明月", "卡级盖全局");
+	const merged = mergeCardConfig(global, { userName: "沈舟", greetingIndex: 1 });
+	assert.equal(merged.userName, "沈舟", "卡级盖全局");
 	assert.equal(merged.greetingIndex, 1);
 	assert.equal(merged.language, "中文", "卡级没写 ⇒ 继承全局");
 	assert.equal(merged.scanDepth, 4);
@@ -224,7 +224,7 @@ test("卡级配置：逐字段赢者独占，卡级盖全局；没写的继承",
 
 test("卡级字段清单：card 留在全局（「当前打开哪张卡」不是某张卡的属性）", () => {
 	assert.ok(!(CARD_LEVEL_KEYS as readonly string[]).includes("card"));
-	for (const k of ["language", "scanDepth", "maxLoreInjections", "backendControl", "compactEveryNTurns", "sideModel", "creationMode", "importStripTags"]) {
+	for (const k of ["language", "scanDepth", "maxLoreInjections", "backendControl", "compactEveryNTurns", "sideModel"]) {
 		assert.ok(!(CARD_LEVEL_KEYS as readonly string[]).includes(k), `${k} 应留在全局`);
 	}
 	assert.equal(new Set(CARD_LEVEL_KEYS).size, CARD_LEVEL_KEYS.length, "清单不许有重复");

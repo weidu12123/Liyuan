@@ -9,7 +9,6 @@ import {
 	extractSaves,
 	findSave,
 	formatAutoWorldlineText,
-	formatWorldlineText,
 	planNewSave,
 	RP_SAVE_TYPE,
 	softDeleteSave,
@@ -194,7 +193,6 @@ test("extractSaves + softDelete + findSave + view", () => {
 	const view = buildWorldlineView(saves, meta, branch, "e2");
 	assert.equal(view.lines.length, 1);
 	assert.equal(view.currentSaveId, "s2");
-	assert.ok(formatWorldlineText(view).includes("进城"));
 });
 
 test("defaultSaveName 非空", () => {
@@ -282,4 +280,40 @@ test("buildAutoWorldlineGraph：报错/中止/空回复不生成节点，toolUse
 	assert.equal(graph.nodes[0].jumpEntryId, "a1");
 	assert.equal(graph.nodes[0].replyPreview, "第一章已写好，请查收。");
 	assert.equal(graph.nodes[0].isCurrent, true);
+});
+
+test("buildAutoWorldlineGraph：写作模式折叠 liyuan-story-checkpoint 与 rp-save 书签，jumpEntryId 对齐检查点尾端", () => {
+	const entries: AutoTreeEntry[] = [
+		{ id: "u1", parentId: null, type: "message", role: "user", text: "起草第一章大纲", timestamp: "2026-12-01T10:01:00Z" },
+		{ id: "a1", parentId: "u1", type: "message", role: "assistant", text: "大纲已定稿。", stopReason: "stop", timestamp: "2026-12-01T10:01:10Z" },
+		{ id: "u2", parentId: "a1", type: "message", role: "user", text: "按大纲写第一章", timestamp: "2026-12-01T10:02:00Z" },
+		{ id: "tu2", parentId: "u2", type: "message", role: "assistant", text: "", stopReason: "toolUse", timestamp: "2026-12-01T10:02:05Z" },
+		{ id: "tr2", parentId: "tu2", type: "message", role: "toolResult", text: "written story/001.md", timestamp: "2026-12-01T10:02:06Z" },
+		{ id: "a2", parentId: "tr2", type: "message", role: "assistant", text: "已完成第一章写作。", stopReason: "stop", timestamp: "2026-12-01T10:02:15Z" },
+		{ id: "cp2", parentId: "a2", type: "custom", customType: "liyuan-story-checkpoint", data: { id: "commit-2" }, timestamp: "2026-12-01T10:02:16Z" },
+		{
+			id: "sv2",
+			parentId: "cp2",
+			type: "custom",
+			customType: RP_SAVE_TYPE,
+			data: { id: "s2", name: "第一章定稿", worldlineId: "wl-main", worldlineName: "主线", createdAt: 200 },
+			timestamp: "2026-12-01T10:02:17Z",
+		},
+		// 回退到第 1 轮（检查点之前）另起一条分支
+		{ id: "u2b", parentId: "a1", type: "message", role: "user", text: "换一种悬疑开局写第一章", timestamp: "2026-12-01T10:03:00Z" },
+		{ id: "a2b", parentId: "u2b", type: "message", role: "assistant", text: "已按悬疑开局重写。", stopReason: "stop", timestamp: "2026-12-01T10:03:15Z" },
+	];
+
+	const graph = buildAutoWorldlineGraph(entries, { deletedSaveIds: [], worldlineNames: {} }, "a2b");
+	assert.equal(graph.nodes.length, 3);
+	assert.equal(graph.branchCount, 2);
+	const n1 = graph.nodes.find((n) => n.id === "u1")!;
+	const n2 = graph.nodes.find((n) => n.id === "u2")!;
+	const n2b = graph.nodes.find((n) => n.id === "u2b")!;
+	assert.equal(n1.jumpEntryId, "a1");
+	assert.equal(n2.jumpEntryId, "sv2");
+	assert.equal(n2.bookmark?.name, "第一章定稿");
+	assert.equal(n2.onCurrentBranch, false);
+	assert.equal(n2b.onCurrentBranch, true);
+	assert.equal(n2b.isCurrent, true);
 });

@@ -28,6 +28,7 @@ export interface McpStageTool {
 	name: string;
 	description: string;
 	parameters: Record<string, unknown>;
+	mode?: "read" | "write";
 }
 
 /** 工具执行结果（与 tools.ts 的返回同形：text 进对话，activity 进过程条） */
@@ -96,6 +97,7 @@ export function mcpStageTools(deps?: McpStageDeps): McpStageTool[] {
 		name: t.qualifiedName,
 		description: `[MCP:${t.serverId}] ${t.description || t.name}`.slice(0, 1024),
 		parameters: parametersFromMcpSchema(t.inputSchema) as unknown as Record<string, unknown>,
+		mode: t.readOnly === true ? "read" : "write",
 	}));
 }
 

@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
+import { discoverControlCatalog } from "../server/inprocess-api.ts";
+import { compileStPresetFile, patchStPresetFileToggles } from "../server/rest-workspace.ts";
+import { inspectJsonFile } from "../src/json-explorer.ts";
+import { createJsonQueryKernelTool } from "../src/kernel/json-query-tool.ts";
 import {
 	assemble,
 	assembleRpPreset,
 	assembleStPreset,
+	compileStPresetPreview,
+	isStPresetRaw,
 	rpEntries,
 	stEntries,
+	type RpPreset,
 } from "../src/preset-assemble.ts";
-import type { RpPreset } from "../src/preset.ts";
 
 /** 一份最小酒馆预设：覆盖 marker 归位、开关权威源、跨块变量、深度注入、缺失定义 */
 const stPreset: Record<string, unknown> = {
@@ -195,4 +204,211 @@ test("装配：清单外宏原样保留并上报，不静默删作者的字", ()
 	);
 	assert.equal(r.before[0]?.text, "前{{noSuchMacro::x}}后");
 	assert.deepEqual(r.unsupported, ["nosuchmacro"]);
+});
+
+test("compileStPresetPreview：含 EJS + 宏双向同步、末尾 assistant 预填剥离与附带正则摘要", async () => {
+	const raw = {
+		temperature: 1.1,
+		top_p: 0.95,
+		min_p: 0.05,
+		prompts: [
+			{ identifier: "init", name: "初始化", role: "system", content: "{{setvar::tone::清冷}}" },
+			{ identifier: "main", name: "核心规则", role: "system", content: "基调：<%- getvar('tone') %>；角色 {{char}}。" },
+			{ identifier: "off", name: "未启用模块", role: "system", content: "不应出现的内容" },
+			{ identifier: "chatHistory", name: "Chat History", marker: true },
+			{ identifier: "tail", name: "末端提醒", role: "system", content: "保持叙事节制。" },
+			{ identifier: "prefill", name: "预填", role: "assistant", content: "好的，我明白了：" },
+		],
+		prompt_order: [
+			{
+				character_id: 100001,
+				order: [
+					{ identifier: "init", enabled: true },
+					{ identifier: "main", enabled: true },
+					{ identifier: "off", enabled: false },
+					{ identifier: "chatHistory", enabled: true },
+					{ identifier: "tail", enabled: true },
+					{ identifier: "prefill", enabled: true },
+				],
+			},
+		],
+		extensions: {
+			regex_scripts: [
+				{
+					id: "rx1",
+					scriptName: "隐藏草稿",
+					disabled: false,
+					placement: [2],
+					markdownOnly: true,
+					promptOnly: false,
+					findRegex: "<draft>[\\s\\S]*?</draft>",
+					replaceString: "",
+				},
+			],
+		},
+	};
+	assert.equal(isStPresetRaw(raw), true);
+	const preview = await compileStPresetPreview(raw);
+	assert.equal(preview.before.length, 1);
+	assert.equal(preview.before[0]?.text, "基调：清冷；角色 {{char}}。");
+	assert.equal(preview.after.length, 1);
+	assert.equal(preview.after[0]?.id, "tail");
+	assert.equal(preview.prefill.length, 1);
+	assert.equal(preview.prefill[0]?.id, "prefill");
+	assert.ok(preview.compiledText.includes("基调：清冷；角色 {{char}}。"));
+	assert.ok(!preview.compiledText.includes("不应出现的内容"));
+	assert.ok(!preview.compiledText.includes("好的，我明白了："), "末尾连续 assistant 预填应从编译净稿剥离");
+	assert.equal(preview.samplers.temperature, 1.1);
+	assert.equal(preview.samplers.min_p, 0.05);
+	assert.equal(preview.regexScripts.length, 1);
+	assert.equal(preview.regexScripts[0]?.name, "隐藏草稿");
+	assert.equal(preview.stats.activeBlocks, 3);
+	assert.equal(preview.stats.disabledBlocks, 1);
+	assert.equal(preview.stats.emptyBlocks, 1);
+});
+
+test("单一事实源闭环：拨开关无损写回 prompt_order → 编译预览与 json_query(compile_preset) 同步生效", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "liyuan-preset-compile-loop-"));
+	try {
+		const fp = join(dir, "sample.json");
+		const original = {
+			temperature: 0.9,
+			customExtKeep: { version: 42 },
+			prompts: [
+				{ identifier: "a", name: "常驻块", role: "system", content: "常驻规则甲" },
+				{ identifier: "b", name: "可选模块", role: "system", content: "可选风格乙" },
+				{ identifier: "chatHistory", name: "Chat History", marker: true },
+			],
+			prompt_order: [
+				{
+					character_id: 100001,
+					order: [
+						{ identifier: "a", enabled: true },
+						{ identifier: "b", enabled: false },
+						{ identifier: "chatHistory", enabled: true },
+					],
+				},
+			],
+		};
+		writeFileSync(fp, `${JSON.stringify(original, null, 2)}\n`, "utf8");
+
+		// 1. inspect 自动识别酒馆预设
+		const inspected = inspectJsonFile(fp);
+		assert.equal(inspected.isStPreset, true);
+
+		// 2. json_query(compile_preset) 初始不含关闭块 b
+		const tool = createJsonQueryKernelTool({ cwd: dir });
+		const r1 = await tool.execute("t1", { path: "sample.json", action: "compile_preset" });
+		const text1 = r1.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+		assert.ok(text1.includes("常驻规则甲"));
+		assert.ok(!text1.includes("可选风格乙"));
+
+		// 3. 拨开 b 开关，无损写回原 JSON
+		const patched = await patchStPresetFileToggles(dir, fp, "sample.json", [{ id: "b", enabled: true }]);
+		assert.equal(patched.ok, true);
+		const diskJson = JSON.parse(readFileSync(fp, "utf8")) as Record<string, unknown>;
+		assert.deepEqual(diskJson.customExtKeep, { version: 42 }, "未点名第三方字段必须原样保留");
+
+		// 4. 再次调 compileStPresetFile 与 json_query(compile_preset) 立刻读到新开启的模块 b
+		const recompiled = await compileStPresetFile(fp, "sample.json");
+		assert.ok(String(recompiled.compiledText).includes("可选风格乙"));
+		const r2 = await tool.execute("t2", { path: "sample.json", action: "compile_preset" });
+		const text2 = r2.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+		assert.ok(text2.includes("可选风格乙"), "json_query(compile_preset) 应直接反映刚拨好的开关");
+
+		// 5. 按需读单块原文接口
+		const single = await compileStPresetFile(fp, "sample.json", { blockId: "b" });
+		assert.equal((single.block as { content?: string })?.content, "可选风格乙");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("json_query(compile_preset) 支持 includeDetails 展开开关目录与正则明细，且保留默认精简输出", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "liyuan-preset-details-"));
+	try {
+		const fp = join(dir, "with-regex.json");
+		writeFileSync(
+			fp,
+			JSON.stringify({
+				temperature: 1.0,
+				prompts: [
+					{ identifier: "on1", name: "开启主规则", role: "system", content: "保持精炼叙述" },
+					{ identifier: "off1", name: "已关备选块", role: "system", content: "绝不该进净稿" },
+					{ identifier: "chatHistory", name: "Chat History", marker: true },
+				],
+				prompt_order: [
+					{
+						character_id: 100001,
+						order: [
+							{ identifier: "on1", enabled: true },
+							{ identifier: "off1", enabled: false },
+							{ identifier: "chatHistory", enabled: true },
+						],
+					},
+				],
+				extensions: {
+					regex_scripts: [
+						{
+							id: "rx-1",
+							scriptName: "去除思维标签",
+							disabled: false,
+							placement: [2],
+							markdownOnly: true,
+							promptOnly: false,
+							findRegex: "/<think>[\\s\\S]*?<\\/think>/g",
+							replaceString: "",
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+		const tool = createJsonQueryKernelTool({ cwd: dir });
+
+		// 默认精简模式：含净稿、正则名与作用域、提示 includeDetails，不倾倒完整开关清单与正则正文
+		const rCompact = await tool.execute("d1", { path: "with-regex.json", action: "compile_preset" });
+		const tCompact = rCompact.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+		assert.ok(tCompact.includes("保持精炼叙述"));
+		assert.ok(!tCompact.includes("绝不该进净稿"));
+		assert.ok(tCompact.includes("去除思维标签"));
+		assert.ok(tCompact.includes("includeDetails=true"));
+		assert.ok(!tCompact.includes("[OFF] off1"));
+
+		// includeDetails=true：附带完整开关目录（含关闭块 ID）与正则明细
+		const rFull = await tool.execute("d2", { path: "with-regex.json", action: "compile_preset", includeDetails: true });
+		const tFull = rFull.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+		assert.ok(tFull.includes("[ON] on1"));
+		assert.ok(tFull.includes("[OFF] off1"));
+		assert.ok(tFull.includes("去除思维标签"));
+		assert.ok(tFull.includes("<think>"));
+		assert.ok(!tFull.includes("绝不该进净稿"), "即使 includeDetails=true 也不应把关闭块正文混入编译净稿");
+
+		// charLimit=0 + includeDetails=true：仅返回开关目录与正则明细，不重复倾倒正文
+		const rDetailsOnly = await tool.execute("d3", {
+			path: "with-regex.json",
+			action: "compile_preset",
+			includeDetails: true,
+			charLimit: 0,
+		});
+		const tDetailsOnly = rDetailsOnly.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+		assert.ok(tDetailsOnly.includes("[OFF] off1") && tDetailsOnly.includes("去除思维标签"));
+		assert.ok(!tDetailsOnly.includes("保持精炼叙述"), "charLimit=0 应跳过正文，避免重复占上下文");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("提示词与控制面目录一致路由酒馆预设到 compile_preset，并保留原件检索与开关接口", () => {
+	const sysZh = readFileSync(join(process.cwd(), "assets", "SYSTEM.md"), "utf8");
+	const sysEn = readFileSync(join(process.cwd(), "assets", "SYSTEM.en.md"), "utf8");
+	assert.ok(sysZh.includes('json_query(action="compile_preset")') && sysZh.includes("inspect"));
+	assert.ok(sysEn.includes('json_query(action="compile_preset")') && sysEn.includes("inspect"));
+
+	const compileApi = discoverControlCatalog("preset-compile", "fs");
+	const toggleApi = discoverControlCatalog("preset-toggles", "fs");
+	assert.equal(compileApi.length, 1);
+	assert.equal(compileApi[0]?.method, "GET");
+	assert.equal(toggleApi.length, 1);
+	assert.equal(toggleApi[0]?.method, "PUT");
 });

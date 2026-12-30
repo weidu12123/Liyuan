@@ -25,6 +25,21 @@ function mkProject() {
 	writeFileSync(join(cwd, ".liyuan-memory", "scopes", "x", "chunks.jsonl"), "hello\n");
 	mkdirSync(join(cwd, "assets", "cards"), { recursive: true });
 	writeFileSync(join(cwd, "assets", "cards", "a.png"), "PNGDATA");
+	mkdirSync(join(cwd, "cards", "青梧", "profile"), { recursive: true });
+	writeFileSync(join(cwd, "cards", "青梧", "profile", "description.md"), "青梧工作区设定");
+	mkdirSync(join(cwd, "cards", "青梧", ".liyuan", "sessions"), { recursive: true });
+	writeFileSync(join(cwd, "cards", "青梧", ".liyuan", "workspace.json"), '{"id":"青梧","name":"青梧"}');
+	writeFileSync(join(cwd, "cards", "青梧", ".liyuan", "sessions", "s1.jsonl"), '{"type":"session"}\n');
+	// V3 瞬时/版本对象仓与临时文件：均应排除在整站备份之外
+	mkdirSync(join(cwd, "cards", "青梧", ".liyuan", "repo", "objects"), { recursive: true });
+	writeFileSync(join(cwd, "cards", "青梧", ".liyuan", "repo", "objects", "abc"), "BLOB");
+	mkdirSync(join(cwd, "cards", "青梧", ".liyuan", "drafts"), { recursive: true });
+	writeFileSync(join(cwd, "cards", "青梧", ".liyuan", "drafts", "d1.md"), "DRAFT");
+	mkdirSync(join(cwd, "cards", "青梧", ".liyuan", "history"), { recursive: true });
+	writeFileSync(join(cwd, "cards", "青梧", ".liyuan", "history", "h1.json"), "{}");
+	writeFileSync(join(cwd, "cards", "青梧", "profile", "description.md.tmp"), "TMP");
+	writeFileSync(join(cwd, "cards", "青梧", "profile", "description.md.tmp-123"), "TMP2");
+	writeFileSync(join(cwd, "cards", "青梧", "export.liyuan-ws.zip"), "ZIP");
 	mkdirSync(join(cwd, ".liyuan"), { recursive: true });
 	writeFileSync(join(cwd, ".liyuan", "access.json"), '{"salt":"s"}');
 	// 产品源码：绝不进备份
@@ -56,6 +71,14 @@ test("buildBackupZip：作用域正确——含数据/素材/会话，排除 ext
 		assert.ok(names.includes("project/.liyuan-state/sess.json"));
 		assert.ok(names.includes("project/.liyuan-memory/scopes/x/chunks.jsonl"));
 		assert.ok(names.includes("project/assets/cards/a.png"));
+		assert.ok(names.includes("project/cards/青梧/profile/description.md"), "cards/ 工作区目录必须纳入备份");
+		assert.ok(names.includes("project/cards/青梧/.liyuan/workspace.json"), "工作区元数据必须保留");
+		assert.ok(names.includes("project/cards/青梧/.liyuan/sessions/s1.jsonl"), "工作区会话必须保留");
+		assert.ok(!names.some((n) => n.includes("/.liyuan/repo/")), "工作区版本对象仓不得打进整站备份");
+		assert.ok(!names.some((n) => n.includes("/.liyuan/drafts/")), "工作区临时草稿不得打进整站备份");
+		assert.ok(!names.some((n) => n.includes("/.liyuan/history/")), "工作区旧 history 不得打进整站备份");
+		assert.ok(!names.some((n) => n.endsWith(".tmp") || n.includes(".tmp-")), "原子写临时文件不得打进整站备份");
+		assert.ok(!names.some((n) => n.endsWith(".liyuan-ws.zip")), "工作区迁移包不得套娃打进整站备份");
 		assert.ok(names.includes("project/.liyuan/access.json"));
 		assert.ok(names.includes("sessions/sess-1.jsonl"));
 		assert.ok(!names.some((n) => n.includes("extensions")), "源码不得进备份");
@@ -80,6 +103,7 @@ test("stageRestore + applyPendingBackupRestore：精确覆盖项目数据并先�
 		// 改掉当前数据，模拟「导入前的旧状态」
 		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "changed" }));
 		writeFileSync(join(cwd, ".liyuan-state", "sess.json"), '{"time":"day"}');
+		writeFileSync(join(cwd, "cards", "青梧", "profile", "description.md"), "被篡改的设定");
 
 		const manifest = stageRestore(cwd, zip);
 		assert.equal(manifest.format, "liyuan-backup");
@@ -89,6 +113,7 @@ test("stageRestore + applyPendingBackupRestore：精确覆盖项目数据并先�
 
 		assert.ok(JSON.parse(readFileSync(join(cwd, "liyuan.config.json"), "utf8")).card.includes("a.png"));
 		assert.equal(readFileSync(join(cwd, ".liyuan-state", "sess.json"), "utf8"), '{"time":"night"}');
+		assert.equal(readFileSync(join(cwd, "cards", "青梧", "profile", "description.md"), "utf8"), "青梧工作区设定", "cards/ 工作区应精确恢复");
 		assert.ok(existsSync(projectSessionDir(cwd, agentHome) + "/sess-1.jsonl"), "会话应被恢复");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });

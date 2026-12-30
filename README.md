@@ -2,7 +2,7 @@
 
 # Liyuan (梨园)
 
-**An RP Agent built on pi, bringing coding agent superpowers to role-playing.**
+**An Agent-native Role-Play & Creative Writing workspace, bringing coding-agent superpowers to interactive fiction.**
 
 📖 **[Documentation](https://docs.liyuan.pro)** · 🚀 **[Releases](https://github.com/weidu12123/Liyuan/releases)** · 🌐 **[Website](https://docs.liyuan.pro)**
 
@@ -12,7 +12,7 @@
 
 ## What is Liyuan?
 
-**Liyuan** (梨园) is a next-generation Role-Play Agent built on top of [pi](https://github.com/earendil-works/pi). By reimagining coding agent primitives for creative storytelling and roleplay, Liyuan tackles the chronic limitations of traditional RP frontends—such as context bloat, setting drift, ungrounded hallucination, prompt clutter, and vendor lock-in—delivering an immersive, transparent, and deterministic role-playing experience.
+**Liyuan** (梨园) is an Agent-native Role-Play and Long-Form Writing platform. By reimagining coding-agent primitives—transparent plaintext workspaces, unified turn kernels, scoped version history, on-demand skills, and sandboxed tools—for creative storytelling, Liyuan eliminates context bloat, setting drift, black-box card blobs, and vendor lock-in.
 
 ---
 
@@ -30,7 +30,7 @@ Liyuan's core architecture translates proven software engineering agent paradigm
 | **Context Compaction** | **Narrative Compaction (Story Recap)** | Summarizing past chapters into faithful story recaps while keeping recent prose pristine |
 | **Cross-Session Memory** | **Card-Level Memory & Forgetting** | Per-card consolidation across sessions with synchronized physical forgetting |
 | **Permission Gate** | **Narrative Fork Decision Cards** | Interactive decision prompts (`ask` tool) at crucial plot junctures for user choice |
-| **SYSTEM.md / AGENTS.md** | **Engine Protocols & World Laws** | Fully transparent, file-based prompt layers with modular toggles |
+| **SYSTEM / Prompts** | **Three-Block Prompt Pipeline** | Transparent 3-node prompt architecture (Preload → Reasoning Skills → Clean Prose Drafting) with preset snapshots |
 
 ---
 
@@ -45,8 +45,9 @@ Liyuan's core architecture translates proven software engineering agent paradigm
 ![Character Profile & Cast Roster](docs/images/character-detail-roster.png)
 
 ### 2. High Customizability & Co-Creation
-- **Layered Prompt Architecture**: Exposes `SYSTEM.md` (engine protocol) and `AGENTS.md` (world rules and character lore) for transparent, file-level editing with entry-by-entry toggles.
-- **Collaborative Card Workshop & Sandbox**: Built-in card studio allows users and the Agent to co-author, debug, and preview character cards and custom front-end scripts in a secure sandbox.
+- **V3 Plaintext Workspaces & Dual Modes**: Each imported character card unpacks into a clean plaintext project (`profile/`, `greetings/`, `lore/`, `story/`, `memory/`, `panels/`, `ui/`, `scripts/`, `skills/`). Switch seamlessly between **Roleplay** and **Writing (Agent)** modes in the same workspace—or launch **Standalone Global Sessions** unbound to any workspace.
+- **Three-Block Prompt Pipeline & Preset Snapshots**: Transparent 3-node prompt architecture (**1. Preload** `SYSTEM.md` + mode slot → **2. Off-Stage Reasoning** `skill_read` → **3. Clean Prose Drafting** `RP_WRITER.md` / `AGENT_WRITER.md`) with named preset snapshots (`~/.liyuan/agent/prompt-presets/`), 32k auto-indexing safety valve for large constant lorebooks, and neutral SillyTavern preset reference compilation (`assets/presets/`).
+- **Collaborative Card Studio & Sandbox**: Built-in form view, live HTML/regex sandbox preview, and CLI/Web control allow you and the Agent to co-author, debug, and export cards losslessly.
 
 ![Split-view Card Studio](docs/images/card-studio.png)
 
@@ -115,10 +116,10 @@ docker compose up -d
 ## Architecture & Development
 
 ```
-Domain Layer    src/                        Character cards, lorebooks, staging, memory, timelines
-Wiring Layer    .liyuan/extensions/roleplay.ts   pi extension hooks and tool registrations
-Web Layer       server/ + web/             Backend orchestration, WebSocket/REST protocols, and Web UI
-Core Layer      packages/@liyuan/*         Locally maintained pi agent core framework
+Kernel Layer    src/kernel/                 Unified turn loop, plugins, ledger, sandboxed native tools
+Domain Layer    src/                        V3 workspaces, 3-block prompt presets, lore, memory, worldlines, workspace-store
+Web & CLI Layer server/ + web/              HTTP/WS orchestration, in-process control bus, CLI REPL & React Web UI
+Runtime Core    packages/@liyuan/*          Vendored agent runtime, provider streams, and tool primitives (MIT)
 ```
 
 Running unit tests:

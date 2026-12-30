@@ -23,7 +23,7 @@
 
 import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { insidePath } from "./paths.ts";
 import { diffManifests, isEmptyChange, type ChangeSet, type Manifest } from "./stage/story-history.ts";
@@ -178,9 +178,9 @@ export class AssetVault {
 			const stack = [root];
 			while (stack.length) {
 				const cur = stack.pop()!;
-				let ents: ReturnType<typeof readdirSync>;
+				let ents: Array<{ name: string; isDirectory: () => boolean; isFile: () => boolean }>;
 				try {
-					ents = readdirSync(cur, { withFileTypes: true });
+					ents = readdirSync(cur, { withFileTypes: true, encoding: "utf8" });
 				} catch {
 					continue;
 				}
@@ -312,17 +312,16 @@ export class AssetVault {
 		const survivors = all.slice(all.length - keep);
 		const live = new Set<string>();
 		for (const c of survivors) for (const sha of Object.values(c.files)) live.add(sha);
-		let dropped = 0;
+		// 先原子写回精简后的检查点日志，再删除孤立对象，避免中途断电导致日志指向已删对象
+		writeFileAtomic(this.logFile, `${survivors.map((c) => JSON.stringify(c)).join("\n")}\n`);
 		try {
 			for (const name of readdirSync(this.objectsDir)) {
 				if (live.has(name)) continue;
 				rmSync(join(this.objectsDir, name), { force: true });
-				dropped++;
 			}
 		} catch {
 			/* 对象仓不存在＝本来就没有对象 */
 		}
-		writeFileAtomic(this.logFile, `${survivors.map((c) => JSON.stringify(c)).join("\n")}\n`);
 		return all.length - keep;
 	}
 
@@ -398,13 +397,20 @@ export class AssetVault {
 
 	/** 还原一个回收站文件到原位（原位已有同名文件就拒绝，不覆盖用户现在的东西）。 */
 	trashRestore(file: string): TrashItem {
+		if (!file || file.includes("/") || file.includes("\\") || file.includes("..")) {
+			throw new Error("非法的回收站文件名。");
+		}
 		const items = readJsonl(this.trashLog, isTrashItem);
 		const item = items.find((i) => i.file === file);
 		if (!item) throw new Error("回收站里没有这个文件。");
-		if (!isProtectedPath(item.from)) throw new Error(`回收站条目指向素材目录之外，拒绝还原：${item.from}`);
-		const src = join(this.trashDir, file);
+		const src = resolve(this.trashDir, file);
+		if (!insidePath(resolve(this.trashDir), src)) throw new Error("非法的回收站文件路径。");
 		if (!existsSync(src)) throw new Error("回收站里的文件本体已不在（可能被手动删了）。");
-		const dest = join(this.cwd, item.from);
+		const cwdAbs = resolve(this.cwd);
+		const dest = resolve(cwdAbs, item.from);
+		if (!insidePath(cwdAbs, dest)) throw new Error(`回收站还原目标越界：${item.from}`);
+		const normRel = toPosix(relative(cwdAbs, dest));
+		if (!isProtectedPath(normRel)) throw new Error(`回收站条目指向素材目录之外，拒绝还原：${item.from}`);
 		if (existsSync(dest)) throw new Error(`原位置已有同名文件：${item.from}`);
 		mkdirSync(dirname(dest), { recursive: true });
 		moveFile(src, dest);

@@ -24,6 +24,8 @@
  * 纯函数 + 常量表，零模块级可变状态（jiti 二象性红线），可单测。
  */
 
+import { parsePromptEntries } from "./prompt-entries.ts";
+
 /** 一条协议签名：命中即计一票 */
 interface ProtocolSignal {
 	id: string;
@@ -74,6 +76,21 @@ const PROTOCOL_FAMILIES: ProtocolFamily[] = [
 			{ id: "tag:tableEdit-fn", re: /\b(insertRow|updateRow|deleteRow)\s*\(/, strong: true },
 			{ id: "db:TavernDB", re: /TavernDB|AutoCardUpdater/i, strong: true },
 			{ id: "db:mandate", re: /(每次回复|回复末尾).{0,20}(表格|table)/i },
+		],
+	},
+	{
+		key: "st_xml_template",
+		label: "酒馆 XML 格式/COT 模板协议",
+		signals: [
+			// 专属模板标签：普通世界观设定不会要求模型输出这些 XML 协议外壳
+			{ id: "tag:descriptive_analysis", re: /<\s*\/?\s*descriptive_analysis\s*>/i, strong: true },
+			{ id: "tag:NextCharacterPanel", re: /<\s*\/?\s*NextCharacterPanel\s*>/i, strong: true },
+			// 弱信号：需 ≥2 项共现才判定，避免误伤正常提及正文/状态的设定
+			{ id: "tag:normal_status", re: /<\s*\/?\s*normal_status\s*>/i },
+			{ id: "tag:special_status", re: /<\s*\/?\s*special_status\s*>/i },
+			{ id: "tag:relationship_status", re: /<\s*\/?\s*relationship_status\s*>/i },
+			{ id: "tag:plot_block", re: /<\s*plot\s*>[\s\S]{0,160}(?:正文内容|tokens|400|600)/i },
+			{ id: "mandate:strict_format", re: /(输出正文时需要严格按照以下格式|不允许有任何格式上的偏差|strictly\s+follow\s+the\s+following\s+output\s+format)/i },
 		],
 	},
 ];
@@ -163,4 +180,41 @@ export function stripProtocolEntries<T extends LoreLike>(
 		kept.push({ ...e, enabled: false });
 	}
 	return { entries: kept, dropped };
+}
+
+/**
+ * 按 Markdown 小节剥除 `AGENTS.md` 中命中的外部插件/酒馆 XML 模板协议节，
+ * 完整保留世界观、人物、势力、朝堂、武学等正常设定节（主 Agent 与脱壳执笔双端同源一致）。
+ */
+export function stripProtocolSectionsFromMarkdown(
+	md: string,
+	channel: "lorebook" | "card" = "card",
+): { text: string; dropped: ProtocolDrop[] } {
+	if (!md || !md.trim()) return { text: md, dropped: [] };
+	const entries = parsePromptEntries(md);
+	if (entries.length === 0) return { text: md, dropped: [] };
+	const kept: string[] = [];
+	const dropped: ProtocolDrop[] = [];
+	for (const entry of entries) {
+		if (!entry.enabled) continue;
+		const v = detectProtocol(entry.content, entry.title || entry.name);
+		if (v.family) {
+			dropped.push({
+				title: entry.title || entry.name || "AGENTS.md",
+				channel,
+				chars: entry.content.length,
+				family: v.family,
+				label: v.label ?? v.family,
+				signals: v.signals,
+			});
+			continue;
+		}
+		if (entry.name) {
+			const hashes = "#".repeat(Math.max(1, Math.min(6, entry.level || 2)));
+			kept.push(entry.content.trim() ? `${hashes} ${entry.name}\n\n${entry.content.trim()}` : `${hashes} ${entry.name}`);
+		} else if (entry.content.trim()) {
+			kept.push(entry.content.trim());
+		}
+	}
+	return { text: kept.join("\n\n").trim(), dropped };
 }

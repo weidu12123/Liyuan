@@ -5,11 +5,13 @@ import {
 	PRESET_SOURCE_SUFFIX,
 	appendEntry,
 	deleteEntry,
+	escapeEntryText,
 	formatEntry,
 	lorebookSourceSuffix,
 	parseEntrySource,
 	parsePromptEntries,
 	renderForModel,
+	renderSkillBodyForModel,
 	setEntryContent,
 	stripEntriesWhere,
 	toggleEntry,
@@ -173,4 +175,61 @@ test("harness 生成条目：formatEntry / uniqueEntryName / stripEntriesWhere�
 	const noPreset = stripEntriesWhere(md, (e) => e.source?.kind === "preset");
 	assert.ok(noPreset.includes("门派设定") && !noPreset.includes("关闭的机制段"), "关闭态也剥");
 	assert.equal(stripEntriesWhere(md, () => false), md, "无可剥 ⇒ 原样（一个字节不动）");
+});
+
+test("节点 2 推演文档 maxLevel=2：保留 ### 子标题与代码块不拆碎，renderSkillBodyForModel 全开原字节、关闭精准剔除", () => {
+	const skillBody = [
+		"# 演前反推总纲",
+		"",
+		"分析留在水下，正文只演水面。",
+		"",
+		"## 一、逐人推演",
+		"",
+		"### 1. 认知隔离墙",
+		"只算他亲眼见过的事实。",
+		"",
+		"### 2. 反应落点",
+		"```md",
+		"## 代码块内的假标题不应拆条",
+		"```",
+		"",
+		"## 二、真原文示范",
+		"",
+		"### 示范 1",
+		"借扇机带双敲。",
+	].join("\n");
+
+	const entries = parsePromptEntries(skillBody, { maxLevel: 2 });
+	assert.deepEqual(
+		entries.map((e) => [e.name, e.level, e.enabled]),
+		[
+			["演前反推总纲", 1, true],
+			["一、逐人推演", 2, true],
+			["二、真原文示范", 2, true],
+		],
+	);
+	assert.ok(entries[1]!.content.includes("### 1. 认知隔离墙") && entries[1]!.content.includes("### 2. 反应落点"));
+	assert.ok(entries[1]!.content.includes("## 代码块内的假标题不应拆条"));
+
+	// 全开时 renderSkillBodyForModel 原字节返回
+	assert.equal(renderSkillBodyForModel(skillBody), skillBody);
+
+	// 关掉「一、逐人推演」时，连同其下的 ### 1 / ### 2 整段消失，其余开启段保留
+	const disabledOne = toggleEntry(skillBody, "一、逐人推演", false, { maxLevel: 2 })!;
+	assert.ok(disabledOne);
+	const rendered = renderSkillBodyForModel(disabledOne);
+	assert.ok(rendered.includes("演前反推总纲") && rendered.includes("借扇机带双敲"));
+	assert.ok(!rendered.includes("认知隔离墙") && !rendered.includes("反应落点"));
+
+	// escapeEntryText({ maxLevel: 2 }) 只转义 #/##，保留 ### 子标题
+	assert.equal(escapeEntryText("# 一级\n## 二级\n### 三级\n正文", { maxLevel: 2 }), "＃ 一级\n＃ 二级\n### 三级\n正文");
+
+	// appendEntry + setEntryContent + deleteEntry 往返正常
+	const appended = appendEntry(disabledOne, "三、悬疑伏笔", "### 子项\n检查前文暗线。", { maxLevel: 2 })!;
+	assert.equal(parsePromptEntries(appended, { maxLevel: 2 }).length, 4);
+	assert.ok(renderSkillBodyForModel(appended).includes("检查前文暗线"));
+	const edited = setEntryContent(appended, "三、悬疑伏笔", "### 子项\n更新后的暗线核对。", { maxLevel: 2 })!;
+	assert.ok(renderSkillBodyForModel(edited).includes("更新后的暗线核对"));
+	const deleted = deleteEntry(edited, "三、悬疑伏笔", { maxLevel: 2 })!;
+	assert.equal(parsePromptEntries(deleted, { maxLevel: 2 }).length, 3);
 });

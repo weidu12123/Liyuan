@@ -114,7 +114,7 @@ There are also ${panels.length} display panel(s) with data trees (their layout i
 Output field:
 "patch": durable changes extracted from this turn. Field semantics:
 - "time" / "location": string, full replacement. Always update time when in-story time advances (nightfall, next morning, days later).
-- "characters": { "name": { "affinity"?, "status"?, "notes"?, "at"? } }, merged per field. affinity is an integer -100..100 toward ${userName}, adjusted in small steps (usually ±1..10) from the current ledger value. Set "at" ONLY when the character is not at the current location; leave "" when present in the current scene. ${nameGuide}; create a new entry only for newly introduced characters using their in-story name — do not add work/scenario titles (such as "${charName}" if it is not a person's name) as characters.
+- "characters": { "name": { "affinity"?, "status"?, "notes"?, "at"? } }, merged per field. affinity is an integer -100..100 toward ${userName}, adjusted in small steps (usually ±1..10) from the current ledger value. Set "at" ONLY when the character leaves or remains away from the current location; reset "at" to "" as soon as they enter or return to the current scene so presence stays accurate. Use concise phrases in "notes" for key facts, promises, or misunderstandings this character directly witnessed or learned (to preserve knowledge boundaries on later beats). ${nameGuide}; create a new entry only for newly introduced characters using their in-story name — do not add work/scenario titles (such as "${charName}" if it is not a person's name) as characters.
 - "inventory": string array, full replacement — provide the full updated list only when ownership changes, noting who holds each item (e.g. "Brass pocket watch (held by ${userName})").
 - "flags": key-value map, merged by key (string values).
 - "plot_threads": string array, full replacement — provide the full list when adding or resolving plot threads.
@@ -126,7 +126,7 @@ Output ONLY a JSON object, e.g. {"patch":{...}${mvu ? `,"mvu_patch":{...}` : ""}
 输出唯一字段：
 "patch"：从本轮对话中提取需要记账的持久变化。字段语义：
 - "time" / "location"：字符串，整体替换。剧内时间推移（入夜、次日清晨、数日后）必须更新 time。
-- "characters"：{ "名字": { "affinity"?, "status"?, "notes"?, "at"? } }，按字段合并。affinity 为 -100..100 的对${userName}态度值，基于账本当前值小步调整（通常 ±1~10）。"at" 仅在角色不在当前 location 时填写去向；在当前场景则留空 ""。${nameGuide}；只有全新出场的人物才建新条目，键用正文中的人名——不要把作品/剧本标题（如「${charName}」这类非人名）当作角色。
+- "characters"：{ "名字": { "affinity"?, "status"?, "notes"?, "at"? } }，按字段合并。affinity 为 -100..100 的对${userName}态度值，基于账本当前值小步调整（通常 ±1~10）。"at" 在角色离场或身处他处时务必写明去向，回到或进入当前场景时归空 ""，保持在场名单准确；"notes" 用极简短语记下该角色亲历得知的关键事实、承诺或误会（供后续拍次守住认知边界）。${nameGuide}；只有全新出场的人物才建新条目，键用正文中的人名——不要把作品/剧本标题（如「${charName}」这类非人名）当作角色。
 - "inventory"：字符串数组，整体替换——只在物品归属变化时给出变化后的完整清单，条目注明归属（如「黄铜怀表（${userName}持有）」）。
 - "flags"：键值对，按键合并（值为字符串）。
 - "plot_threads"：字符串数组，整体替换——新增或了结剧情线时给出完整清单。
@@ -267,61 +267,6 @@ export function parseScribeResult(text: string): ScribeResult | null {
 		idx = start + 1;
 	}
 	return null;
-}
-
-// ---------- 世界书中文别名（修复：专有名词中译后英文关键词地板失效） ----------
-
-interface AliasEntryInput {
-	uid: number;
-	keys: string[];
-	comment: string;
-	/** 正文摘录（截断后），供理解条目指代什么 */
-	excerpt: string;
-}
-
-export function buildLoreAliasPrompt(
-	entries: AliasEntryInput[],
-	_language?: string,
-): { systemPrompt: string; userText: string } {
-	const en = getUiLocale() === "en";
-	const systemPrompt = en
-		? `You generate search aliases for roleplay lorebook entries (in the language matching the entry text and narrative). These aliases are used for keyword matching in story text, so cover the terms most likely to appear in prose: common translations, transliterations, titles, and epithets (2–5 aliases per entry, concise terms preferred). Avoid overly broad words (such as "building" or "monster") that would false-trigger on their own unless the entry itself is about that category.
-Output ONLY a JSON object: { "<uid>": ["alias1", "alias2", ...], ... }. Do not output any other text.`
-		: `你为角色扮演世界书条目生成检索别名（使用与条目原文及叙事相匹配的语言）。这些别名用于在叙事文本中做关键词匹配，因此要覆盖该事物在叙事中最可能被写出的称呼：常见意译、音译、职称（每条目 2~5 个，单个别名 2~6 字为宜）。不要生成过于宽泛的词（如「建筑」「怪物」这类单独出现会误触发的通用词，除非条目本身就是该范畴）。
-只输出 JSON 对象：{ "<uid>": ["别名1", "别名2", ...], ... }，不要输出任何其他文字。`;
-
-	const userText = entries
-		.map((e) =>
-			en
-				? `uid=${e.uid} keys=[${e.keys.join(", ")}] title=${e.comment || "(none)"}\nexcerpt: ${e.excerpt}`
-				: `uid=${e.uid} keys=[${e.keys.join(", ")}] 标题=${e.comment || "（无）"}\n摘要：${e.excerpt}`,
-		)
-		.join("\n\n");
-
-	return { systemPrompt, userText };
-}
-
-/** 解析别名输出：{ uid: string[] }；解析失败返回 null */
-export function parseLoreAliases(text: string): Map<number, string[]> | null {
-	let t = text.trim();
-	const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/);
-	if (fence) t = fence[1].trim();
-	const start = t.indexOf("{");
-	const end = t.lastIndexOf("}");
-	if (start === -1 || end <= start) return null;
-	try {
-		const obj = JSON.parse(t.slice(start, end + 1)) as Record<string, unknown>;
-		const map = new Map<number, string[]>();
-		for (const [k, v] of Object.entries(obj)) {
-			const uid = Number(k);
-			if (!Number.isFinite(uid) || !Array.isArray(v)) continue;
-			const aliases = v.filter((a): a is string => typeof a === "string" && a.trim().length > 0).map((a) => a.trim());
-			if (aliases.length) map.set(uid, aliases);
-		}
-		return map;
-	} catch {
-		return null;
-	}
 }
 
 // ---------- 前情接力摘要（原 src/compaction.ts，2026-08-02 随 harness 重做移入） ----------

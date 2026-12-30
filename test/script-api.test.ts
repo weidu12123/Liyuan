@@ -716,45 +716,20 @@ test("REST 路由与 CLI：/api/script 与 server/main.ts --cli /script 端到�
 		assert.equal(postJson.status, "committed");
 		assert.equal(postJson.result.state.location, "藏经阁");
 
-		// 隔离环境启动真实 CLI（server/main.ts --cli）验证 /script 命令
+		// 隔离环境启动真实 CLI（server/main.ts --cli）验证 /script 命令（原生预设只读查询 + simulateRelay）
 		const cliRoot = mkdtempSync(join(tmpdir(), "liyuan-cli-script-"));
 		const cliAgent = mkdtempSync(join(tmpdir(), "liyuan-cli-agent-"));
 		try {
 			mkdirSync(join(cliRoot, "assets", "cards"), { recursive: true });
-			mkdirSync(join(cliRoot, "assets", "presets"), { recursive: true });
 			writeFileSync(
 				join(cliRoot, "assets", "cards", "default_Sera.json"),
 				JSON.stringify({ data: { name: "Sera", description: "测试角色", first_mes: "你好，{{user}}。" } }),
 				"utf8",
 			);
 			writeFileSync(
-				join(cliRoot, "assets", "presets", "test_preset.json"),
-				JSON.stringify({
-					temperature: 0.77,
-					squash_system_messages: true,
-					prompts: [
-						{ identifier: "b1", name: "文风块", role: "system", content: "旧文风", enabled: false, injection_position: 0 },
-						{ identifier: "chatHistory", name: "Chat History", marker: true },
-						{ identifier: "pf", name: "预填", role: "assistant", content: "OUTPUT<think>", enabled: true, injection_position: 0 },
-					],
-					prompt_order: [
-						{
-							character_id: 100001,
-							order: [
-								{ identifier: "b1", enabled: false },
-								{ identifier: "chatHistory", enabled: true },
-								{ identifier: "pf", enabled: true },
-							],
-						},
-					],
-				}),
-				"utf8",
-			);
-			writeFileSync(
 				join(cliRoot, "liyuan.config.json"),
 				JSON.stringify({
 					card: "assets/cards/default_Sera.json",
-					preset: "assets/presets/test_preset.json",
 					userName: "旅人",
 				}),
 				"utf8",
@@ -785,16 +760,11 @@ test("REST 路由与 CLI：/api/script 与 server/main.ts --cli /script 端到�
 				child.stdin.write('/script data.write {"scope":"script","scriptId":"cli-test","data":{"score":42}}\n');
 				child.stdin.write('/script data.read {"scope":"script","scriptId":"cli-test"}\n');
 				child.stdin.write("/script preset.list\n");
-				child.stdin.write('/script preset.get {"includeRaw":true}\n');
-				child.stdin.write('/script preset.preview {"userText":"推门进去"}\n');
-				child.stdin.write('/script preset.update {"patch":{"blocks":[{"id":"b1","enabled":true,"content":"新文风"}]}}\n');
 				child.stdin.write("/script preset.get\n");
 				child.stdin.write('/script preset.preview {"userText":"推门进去"}\n');
 				child.stdin.write('/script preset.preview {"userText":"推门进去","simulateRelay":true,"api":"openai-completions","provider":"deepseek","model":"deepseek-chat"}\n');
 				child.stdin.write('/script preset.preview {"userText":"推门进去","simulateRelay":true,"api":"google-generative-ai","provider":"google","model":"gemini-2.5-pro"}\n');
-				child.stdin.write('/script preset.preview {"userText":"推门进去","simulateRelay":true,"contextPackMode":"tool-desc","antiRouteShield":"scramble","googleSafetyOnOpenAi":true,"api":"openai-completions","provider":"aistudio","model":"gemini-2.5-pro"}\n');
-				child.stdin.write("/preset status\n");
-				child.stdin.write("/preset preview\n");
+				child.stdin.write('/script preset.preview {"userText":"推门进去","simulateRelay":true,"contextPackMode":"tool-desc","antiRouteShield":"scramble","googleSafetyOnOpenAi":true,"api":"openai-completions","provider":"google-proxy","model":"gemini-2.5-pro"}\n');
 				child.stdin.write("/exit\n");
 				child.stdin.end();
 			});
@@ -802,12 +772,10 @@ test("REST 路由与 CLI：/api/script 与 server/main.ts --cli /script 端到�
 			assert.ok(cliOutput.includes('"action":"context.read"'), "CLI 应返回 context.read 回执");
 			assert.ok(cliOutput.includes('"action":"data.write"'), "CLI 应返回 data.write 回执");
 			assert.ok(cliOutput.includes('"score":42'), "CLI 应读回写入的脚本私有数据");
-			assert.ok(cliOutput.includes('"action":"preset.list"') && cliOutput.includes("test_preset"), "CLI 应返回 preset.list");
-			assert.ok(cliOutput.includes('"action":"preset.get"') && cliOutput.includes("旧文风"), "CLI 应读到初始预设原文");
-			assert.ok(cliOutput.includes('"action":"preset.update"') && cliOutput.includes('"status":"refreshed"'), "CLI 应更新草稿并完成热刷新");
-			assert.ok(cliOutput.includes('"dirty":true') && cliOutput.includes("新文风"), "CLI 再次读取应拿到草稿中已开启的新内容");
+			assert.ok(cliOutput.includes('"action":"preset.list"') && cliOutput.includes('"presets":[]'), "CLI preset.list 应返回干净空列表兜底");
+			assert.ok(cliOutput.includes('"action":"preset.get"') && cliOutput.includes('"preset":null'), "CLI preset.get 应返回无原生预设兜底");
 			assert.ok(cliOutput.includes('"action":"preset.preview"'), "CLI 应返回 preset.preview 报文");
-			assert.ok(cliOutput.includes("新文风") && cliOutput.includes("推门进去"), "CLI preset.preview 应实时体现新开启的预设内容与用户输入");
+			assert.ok(cliOutput.includes("推门进去"), "CLI preset.preview 应包含用户输入");
 			assert.ok(cliOutput.includes('"simulatedPayload"'), "CLI simulateRelay 应返回模拟发包报文");
 			assert.ok(cliOutput.includes("HARM_CATEGORY_DANGEROUS_CONTENT") && cliOutput.includes("BLOCK_NONE"), "CLI simulateRelay 应对 Google 原生注入 BLOCK_NONE");
 			assert.ok(
@@ -816,8 +784,6 @@ test("REST 路由与 CLI：/api/script 与 server/main.ts --cli /script 端到�
 					cliOutput.includes('"safety_settings"'),
 				"CLI preset.preview 应返回 tool-desc 搬运统计、载体工具名与 OpenAI 兼容 Gemini safety_settings",
 			);
-			assert.ok(cliOutput.includes("[preset] 活动预设：test_preset"), "CLI /preset status 应展示当前活动预设");
-			assert.ok(cliOutput.includes("[preset] 预览：test_preset"), "CLI /preset preview 应返回装配概览");
 		} finally {
 			rmSync(cliRoot, { recursive: true, force: true });
 			rmSync(cliAgent, { recursive: true, force: true });

@@ -19,7 +19,7 @@ export const powers: Record<string, string> = {
 	"确认删除": "Confirm delete",
 	"删除": "Delete",
 	"收起": "Collapse",
-	"＋ 新建技能": "+ New skill",
+	"新建技能": "New skill",
 	"导入 .md": "Import .md",
 
 	// MCP
@@ -37,20 +37,16 @@ export const powers: Record<string, string> = {
 	"开=本对话连接并暴露工具；关=本对话屏蔽。同时记为新对话默认。": "On = connect and expose tools in this chat; off = blocked in this chat. Also becomes the default for new chats.",
 	"已保存": "Saved",
 	"已同步连接": "Connections synced",
-	"＋ 添加": "+ Add",
 	"重新同步": "Resync",
 	"写入项目": "Write to project",
 	"已添加": "Added",
 	"未发现外部 MCP。": "No external MCP servers found.",
-	"技能": "Skills",
 
 	// SkillLibrary
 	"已保存，下一拍装载即生效": "Saved; takes effect when loaded on the next beat",
 	"已删除「{name}」": "Deleted “{name}”",
 	"适用范围": "Scope",
 	"技能适用范围": "Skill scope",
-	"当前角色卡": "Current character card",
-	"所有角色卡": "All character cards",
 	"名称（模型用它点名 skill_read）": "Name (the model uses it to call skill_read)",
 	"如：打斗、我的文风": "e.g. fight scenes, my style",
 	"简要说明（检索触发面）": "Short description (what triggers it)",
@@ -58,9 +54,9 @@ export const powers: Record<string, string> = {
 	"正文": "Text",
 	"写给模型看的正文：何时用/怎么写/一两段示范。Markdown。": "Body written for the model: when to use it, how to write, a demonstration or two. Markdown.",
 	"还没有 skill。点「新建」写第一个（写作方法/场面写法/文风示范都可以）。": "No skills yet. Click New to write the first one (a writing method, how to handle a scene, or a style demonstration).",
-	"当前卡": "this card",
-	"全局": "global",
-	"当前卡已覆盖": "overridden by this card",
+	"全局": "Global",
+	"已被工作区覆盖": "Overridden by workspace",
+	"已被覆盖": "Overridden",
 	"{n} 字": "{n} chars",
 	"开＝名字与说明上 skill_read 清单，剧情模型按需读；关＝对模型隐身（本页仍在，随时开回来）": "On = name and description go on the skill_read list and the story model reads it when needed; off = hidden from the model (still listed here, switch back any time)",
 };

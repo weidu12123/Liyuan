@@ -1,28 +1,38 @@
 # 页面脚本分册
 
-页面级脚本住在 `extensions.tavern_helper.scripts[]`（命名空间 `TavernHelper` / `tavern_helper` 两种拼写是同一插件的历史写法，都认）。
+在 V3 工作区中，角色卡页面脚本直接以明文文件存放在 `scripts/` 目录下（对应酒馆卡的 `extensions.tavern_helper.scripts[]`；命名空间 `TavernHelper` / `tavern_helper` 两种历史拼写都认），使用 `card_overview` 可查看真实文件路径与挂载关系，用 `read` / `edit` / `write` 直接维护。
 
 ## 梨园怎么跑它们
 
 - `enabled === false` 的脚本不跑；空 content 跳过。
 - 每条脚本独立执行（一条语法错只废它自己）；有顶层 `import/export` 的按 ES module 跑，否则 classic。
 - 宿主是 0×0 的同源 iframe（ScriptHost）：作者脚本假定自己跑在子帧里、跨一层挂父页 DOM（酒馆助手的形状），同源是必需的，否则 `parent.document` 抛 SecurityError。挂在父页的产物（悬浮球等）换卡即收回。
-- 单份脚本可达数 MB（实测 3.5MB），所以正文不走 HTML 拼接，textContent 通道执行。
+- 单份脚本可达数 MB（实测 3.5MB），所以正文不走 HTML 拼接，走 textContent 通道执行。
 
-## 垫片提供的 API（对照酒馆助手公开调用面的最小子集）
+## 垫片提供的 API（承接酒馆助手 4.12.1 公开调用面）
 
-- `$` / `jQuery`：完整 jQuery 3.7.1，离线内置。
-- `_`：lodash 常用子集（get/set/has/each/isArray/isObject/escape/clone/debounce 等）。
-- `getAllVariables()` / `getVariables()`：读变量 JSON（父页 postMessage 注入；默认 `{stat_data:{}}`）。MVU 面板脚本多用 `setInterval` 轮询它重画（实测有卡 1.5s 一轮），收到即生效，并同步发一次 `Mvu.events.VARIABLE_UPDATE_ENDED` 事件。
-- `Mvu`：MVU 插件对象壳（事件常量＋事件总线）。
-- `eventOn` / `eventEmit`：事件总线。
-- `triggerSlash(text)`、`TavernHelper.generate(params)` / `stopAllGeneration()`：接到梨园聊天总线——`generate` 把用户输入发进对话并触发生成；预览沙箱里只记录不执行。
-- `toastr`：折成梨园自己的通知条（success 归 info 档）。
-- `errorCatched(fn)`：包装函数、报错走 console、功能照跑。
-- `waitGlobalInitialized(name)`：目标已存在立即 resolve。
-- `substitudeMacros` / `getLastMessageId` / `getChatMessages`：读/util 族安全降级。
+- `$` / `jQuery`、`_`（lodash）、`Vue`、`z`（Zod）：均已离线内置，且 `importmap` 自动离线拦截 `MagVarUpdate/bundle.js` 与 `StageDog/mvu_zod.js`。
+- `getAllVariables()` / `getVariables()` / `updateVariablesWith()` / `insertOrAssignVariables()`：读写变量（`stat_data` 随父页同步并在变更时派发 `Mvu.events.VARIABLE_UPDATE_ENDED`）。
+- `Mvu`：MVU 插件对象壳（`getMvuData` / `events` 事件常量）。
+- `eventOn` / `eventEmit`：打通父页与正式卡子帧的事件总线（导出 `tavern_events` 与 `iframe_events`）。
+- `triggerSlash(cmd)`：支持 `/send`、`/trigger`、`/setvar`、`/getvar` 及管道组合（如 `triggerSlash('/send 文本|/trigger')` 推进主对话；预览沙箱里只记录不触发真实发送）。
+- `TavernHelper.generate(params)`：在梨园默认走**后台独立上下文生成**（不产生主聊天气泡）；若要发消息推进主剧情，请用 `triggerSlash`。
+- `getChatMessages(range)`：支持数字、负索引与范围串（如 `"-1"`、`"0-{{lastMessageId}}"`）；`toastr`、`errorCatched`、`waitGlobalInitialized`、`substitudeMacros`、`getLastMessageId` 均已提供。
 
-**没有的**：写正文 API 一律不提供；`getChatMessages` 等读族是降级桩，别指望拿到完整历史。
+## `scripts/manifest.json` 精确格式
+
+新建页面脚本时将 `.js` 放入 `scripts/`（如 `scripts/01-mvu-schema.js`），并在 `scripts/manifest.json` 注册（即使漏写 manifest，梨园运行期也会兜底扫描 `scripts/*.js`，但显式写清便于酒馆打包还原）：
+
+```json
+{
+  "version": 1,
+  "namespace": "TavernHelper",
+  "containerShape": "object-scripts",
+  "scripts": [
+    { "id": "mvu-schema", "name": "MVU Schema", "file": "01-mvu-schema.js", "enabled": true }
+  ]
+}
+```
 
 ## 写入边界（红线）
 
@@ -35,8 +45,8 @@
 
 ## buttons / data 字段
 
-`tavern_helper.scripts[].button`（按钮声明）与 `.data`（任意数据）梨园只统计不渲染——outline facts 里可见（buttons 数、data 键数），没有按钮 UI 消费它们。酒馆里靠它们挂按钮的脚本，在梨园要自己把 DOM 挂到父页（`parent.document`），走 ScriptHost 的同源通道。
+`tavern_helper.scripts[].button`（按钮声明）与 `.data`（任意数据）梨园只统计不渲染——在 `card_overview` 中可查看，没有按钮 UI 消费它们。酒馆里靠它们挂按钮的脚本，在梨园要自己把 DOM 挂到父页（`parent.document`），走 ScriptHost 的同源通道。
 
-## 语法检查
+## 语法检查与运行预览
 
-`check` 只对改过的脚本做语法检查（不执行、无副作用）；HTML 内脚本的运行时错误由 `preview` 报告。改完脚本至少过一遍 check，再 preview 看运行。
+修改 `scripts/` 后，先调用 `card_check` 做全工作区静态语法体检（不执行、无副作用），再调用 `card_preview` 验证真实沙箱运行与界面错误（含 HTML 内联脚本的运行时报错）。

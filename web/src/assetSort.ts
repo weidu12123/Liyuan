@@ -1,5 +1,5 @@
 /**
- * 全局资产列表排序设定与统一排序器（角色卡、世界书、用户角色、助手、预设共用）。
+ * 全局资产列表排序设定与统一排序器（角色卡、世界书、用户角色、预设共用）。
  *
  * - 真源：后端 rp.config.json 的 `assetSort`（默认 "recent-used"）；
  * - 切换后全端所有列表即时同步重排并写回服务端。
@@ -7,7 +7,6 @@
 
 import { useEffect, useState } from "react";
 import { apiGet, apiGetCacheClear, apiPut, type AssetSortMode, type RpConfigView } from "./api.ts";
-import { bumpWatchPanels } from "./components/kit.tsx";
 
 export type { AssetSortMode };
 
@@ -52,7 +51,6 @@ export async function setGlobalAssetSort(mode: AssetSortMode): Promise<void> {
 	try {
 		await apiPut("/api/config", { assetSort: normalized });
 		apiGetCacheClear("/api/config");
-		bumpWatchPanels();
 	} catch (err) {
 		broadcast(prev);
 		throw err;

@@ -7,35 +7,55 @@
  * 3. 外部章节导入与删旧章闭环（支持导入 .txt/.md，自定义章文件名并勾选删除被替换的旧章，单次原子提交写入历史并通知 Agent）；
  * 4. 一键拼接多格式导出（整本或选定章节导出为 .txt 纯文本、带目录单文件离线 .html、.md、分章 .zip 及完整项目 .zip）。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+import { downloadWorkspaceArchive } from "../api.ts";
 import { t } from "../i18n/index.ts";
-import type { WireCheckpoint, WireStoryFile } from "../wire.ts";
+import type { WireCheckpoint, WireStoryBeatMeta, WireStoryFile } from "../wire.ts";
+import type { TurnSegment } from "../timeline.ts";
 import {
 	IconCheck,
+	IconChevronDown,
 	IconChevronLeft,
 	IconChevronRight,
 	IconClose,
+	IconCopy,
 	IconDoc,
 	IconDownload,
 	IconEdit,
 	IconList,
 	IconPencil,
 	IconPlus,
+	IconRefresh,
+	IconSave,
 	IconSearch,
+	IconSpeaker,
 	IconTrash,
+	IconUndo,
 	IconUpload,
 } from "./icons.tsx";
-import { RichContent, type SkinProp } from "./Messages.tsx";
+import { RichContent, ThinkingBlock, TurnTimeline, type SkinProp } from "./Messages.tsx";
 
 /** text＝原文（编辑框用）；display＝服务端按扮演同一条链上过皮肤的上屏正文 */
-export type StoryFileView = WireStoryFile & { text: string; display: string };
+export type StoryFileView = WireStoryFile & {
+	text: string;
+	display: string;
+	/** 扮演模式：本拍顶部玩家沉浸发言原文（已剥离 Markdown 引文前缀） */
+	userLead?: string;
+	/** 扮演模式：玩家发言显示名 */
+	userSpeaker?: string;
+	/** 扮演模式：绑定到该章节的会话树元数据（swipe / timeline / notes / greetingPick / isLatest） */
+	beatMeta?: WireStoryBeatMeta;
+};
 export interface StoryDiffFile {
 	kind: "added" | "modified" | "renamed" | "removed";
 	name: string;
 	from?: string;
 	hunks: Array<{ op: " " | "-" | "+"; text: string }>;
+	binary?: boolean;
+	sizeBefore?: number;
+	sizeAfter?: number;
 }
 
 export interface StoryBatchPayload {
@@ -54,24 +74,29 @@ interface ReaderPrefs {
 	tocOpen: boolean;
 }
 
-const PREFS_KEY = "liyuan.novelReaderPrefs.v1";
+const PREFS_KEY_AGENT = "liyuan.novelReaderPrefs.v1";
+const PREFS_KEY_ROLEPLAY = "liyuan.rpReaderPrefs.v1";
 
-const DEFAULT_PREFS: ReaderPrefs = {
-	mode: "paged",
-	fontSize: 16,
-	lineHeight: "normal",
-	width: "standard",
-	fontFamily: "serif",
-	tocOpen: false,
-};
+function defaultPrefsFor(mode: "agent" | "roleplay"): ReaderPrefs {
+	return {
+		mode: mode === "roleplay" ? "scroll" : "paged",
+		fontSize: 16,
+		lineHeight: "normal",
+		width: "standard",
+		fontFamily: "serif",
+		tocOpen: false,
+	};
+}
 
-function loadReaderPrefs(): ReaderPrefs {
+function loadReaderPrefs(mode: "agent" | "roleplay"): ReaderPrefs {
+	const fallback = defaultPrefsFor(mode);
+	const key = mode === "roleplay" ? PREFS_KEY_ROLEPLAY : PREFS_KEY_AGENT;
 	try {
-		const raw = localStorage.getItem(PREFS_KEY);
-		if (!raw) return DEFAULT_PREFS;
+		const raw = localStorage.getItem(key);
+		if (!raw) return fallback;
 		const p = JSON.parse(raw) as Partial<ReaderPrefs>;
 		return {
-			mode: p.mode === "scroll" ? "scroll" : "paged",
+			mode: p.mode === "scroll" || p.mode === "paged" ? p.mode : fallback.mode,
 			fontSize: p.fontSize === 14 || p.fontSize === 18 || p.fontSize === 20 ? p.fontSize : 16,
 			lineHeight: p.lineHeight === "compact" || p.lineHeight === "relaxed" ? p.lineHeight : "normal",
 			width: p.width === "wide" || p.width === "full" ? p.width : "standard",
@@ -79,13 +104,14 @@ function loadReaderPrefs(): ReaderPrefs {
 			tocOpen: typeof p.tocOpen === "boolean" ? p.tocOpen : false,
 		};
 	} catch {
-		return DEFAULT_PREFS;
+		return fallback;
 	}
 }
 
-function saveReaderPrefs(next: ReaderPrefs): void {
+function saveReaderPrefs(mode: "agent" | "roleplay", next: ReaderPrefs): void {
+	const key = mode === "roleplay" ? PREFS_KEY_ROLEPLAY : PREFS_KEY_AGENT;
 	try {
-		localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+		localStorage.setItem(key, JSON.stringify(next));
 	} catch {
 		/* ignore */
 	}
@@ -158,7 +184,15 @@ function FileEditor({
 					{t("{n} 字", { n: text.length })}
 					{dirty ? t(" · 未保存") : ""}
 				</span>
-				<button type="button" className="drawer-btn" onClick={onCancel} disabled={saving}>
+				<button
+					type="button"
+					className="drawer-btn"
+					onClick={() => {
+						if (dirty && !window.confirm(t("当前章节有未保存的修改，确定放弃吗？"))) return;
+						onCancel();
+					}}
+					disabled={saving}
+				>
 					{t("取消")}
 				</button>
 				<button
@@ -196,104 +230,251 @@ const changeSummary = (c: WireCheckpoint["changed"]): string => {
 	return parts.join(" · ") || t("无改动");
 };
 
+const actorLabel = (cp: WireCheckpoint): string => {
+	switch (cp.actor) {
+		case "roleplay":
+			return t("扮演");
+		case "agent":
+		case "btw":
+			return t("写作");
+		case "worldline":
+			return t("世界线");
+		case "system":
+			return t("系统");
+		case "user":
+			return t("你");
+		default:
+			return cp.author === "user" ? t("你") : cp.author === "roleplay" ? t("扮演") : t("写作");
+	}
+};
+
 function HistoryList({
 	checkpoints,
 	busy,
+	allowBothRestore = true,
+	focusCheckpointId,
+	focusTick,
 	loadDiff,
 	onRestore,
 }: {
 	checkpoints: WireCheckpoint[];
 	busy: boolean;
-	loadDiff: (id: string) => Promise<StoryDiffFile[]>;
-	onRestore: (cp: WireCheckpoint, scope: "files" | "both") => void;
+	allowBothRestore?: boolean;
+	focusCheckpointId?: string;
+	focusTick?: number;
+	loadDiff: (id: string, scope?: "story" | "card" | "all") => Promise<StoryDiffFile[]>;
+	onRestore: (cp: WireCheckpoint, scope: "files" | "both", repoScope?: "story" | "card" | "all") => void;
 }) {
+	const hasUnifiedMeta = checkpoints.some((c) => c.actor !== undefined || c.hasCardChanges !== undefined);
+	const [scopeFilter, setScopeFilter] = useState<"story" | "card" | "all">("story");
 	const [openId, setOpenId] = useState<string | null>(null);
-	const [diff, setDiff] = useState<{ id: string; files: StoryDiffFile[] } | null>(null);
+	const [diff, setDiff] = useState<{ key: string; files: StoryDiffFile[]; error?: string } | null>(null);
+
+	useEffect(() => {
+		if (!focusCheckpointId) return;
+		const hit = checkpoints.find((c) => c.id === focusCheckpointId);
+		if (hit && hasUnifiedMeta) {
+			if (scopeFilter === "story" && hit.hasStoryChanges === false) setScopeFilter(hit.hasCardChanges ? "card" : "all");
+			else if (scopeFilter === "card" && hit.hasCardChanges !== true) setScopeFilter(hit.hasStoryChanges !== false ? "story" : "all");
+		}
+		setOpenId(focusCheckpointId);
+	}, [focusCheckpointId, focusTick]);
+
+	const effectiveFilter: "story" | "card" | "all" = hasUnifiedMeta ? scopeFilter : "story";
+	const filtered = useMemo(() => {
+		if (!hasUnifiedMeta || effectiveFilter === "all") return checkpoints;
+		if (effectiveFilter === "story") return checkpoints.filter((c) => c.hasStoryChanges !== false);
+		return checkpoints.filter((c) => c.hasCardChanges === true);
+	}, [checkpoints, hasUnifiedMeta, effectiveFilter]);
+
+	const storyCount = useMemo(
+		() => (hasUnifiedMeta ? checkpoints.filter((c) => c.hasStoryChanges !== false).length : checkpoints.length),
+		[checkpoints, hasUnifiedMeta],
+	);
+	const cardCount = useMemo(
+		() => (hasUnifiedMeta ? checkpoints.filter((c) => c.hasCardChanges === true).length : 0),
+		[checkpoints, hasUnifiedMeta],
+	);
+
+	const diffKey = openId ? `${openId}:${effectiveFilter}` : "";
 	useEffect(() => {
 		if (!openId) return;
 		let live = true;
-		void loadDiff(openId)
+		const reqScope = effectiveFilter;
+		const key = `${openId}:${reqScope}`;
+		void loadDiff(openId, hasUnifiedMeta ? reqScope : undefined)
 			.then((files) => {
-				if (live) setDiff({ id: openId, files });
+				if (live) setDiff({ key, files });
 			})
-			.catch(() => {
-				if (live) setDiff({ id: openId, files: [] });
+			.catch((err) => {
+				if (live) setDiff({ key, files: [], error: err instanceof Error ? err.message : String(err) });
 			});
 		return () => {
 			live = false;
 		};
-	}, [openId, loadDiff]);
+	}, [openId, effectiveFilter, hasUnifiedMeta, loadDiff]);
+
+	const switchFilter = (next: "story" | "card" | "all") => {
+		setScopeFilter(next);
+		setOpenId(null);
+	};
+
 	if (!checkpoints.length) {
-		return <div className="story-empty">{t("还没有检查点。每一轮改过正文或你手动整理章节，梨园都会自动记录并同步给 agent。")}</div>;
+		return <div className="story-empty">{t("还没有版本历史记录。扮演推进、写作改稿或你手动编辑，都会自动记录在同一时间线上。")}</div>;
 	}
-	const latest = checkpoints[checkpoints.length - 1]!;
+	const latestAll = checkpoints[checkpoints.length - 1]!;
 	return (
-		<ol className="story-history">
-			{[...checkpoints].reverse().map((cp) => (
-				<li key={cp.id} className={`story-cp ${cp.author === "user" ? "story-cp-user" : ""} ${openId === cp.id ? "story-cp-open" : ""}`}>
-					<button type="button" className="story-cp-head" onClick={() => setOpenId(openId === cp.id ? null : cp.id)}>
-						<span className="story-cp-time">{fmtTime(cp.ts)}</span>
-						<span className="story-cp-author">{cp.author === "user" ? t("你") : "agent"}</span>
-						<span className="story-cp-msg">{cp.message}</span>
-						<span className="story-cp-sum">{changeSummary(cp.changed)}</span>
+		<div className="story-history-wrap">
+			{hasUnifiedMeta && (
+				<div className="story-history-filter" role="tablist" aria-label={t("版本历史筛选")}>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={effectiveFilter === "story"}
+						className={`story-hf-pill ${effectiveFilter === "story" ? "active" : ""}`}
+						onClick={() => switchFilter("story")}
+					>
+						{t("正文")} <span className="story-hf-n">{storyCount}</span>
 					</button>
-					{openId === cp.id && (
-						<div className="story-cp-body">
-							{diff?.id !== cp.id ? (
-								<div className="story-cp-loading">{t("读取中…")}</div>
-							) : diff.files.length === 0 ? (
-								<div className="story-cp-loading">{t("无文件改动")}</div>
-							) : (
-								diff.files.map((f) => (
-									<details key={f.name} className={`story-diff story-diff-${f.kind}`} open={f.kind !== "removed"}>
-										<summary>
-											<span className="story-diff-kind">
-												{f.kind === "added" ? t("新增") : f.kind === "modified" ? t("修改") : f.kind === "renamed" ? t("改名") : t("删除")}
-											</span>
-											{f.from ? `${f.from} → ${f.name}` : f.name}
-										</summary>
-										{f.hunks.length > 0 && (
-											<pre className="story-diff-pre">
-												{f.hunks
-													.filter((h) => (f.kind === "modified" ? true : h.op !== " "))
-													.map((h, i) => (
-														<span key={i} className={`story-diff-line story-diff-${h.op === "+" ? "add" : h.op === "-" ? "del" : "ctx"}`}>
-															{h.op} {h.text}
-															{"\n"}
-														</span>
-													))}
-											</pre>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={effectiveFilter === "card"}
+						className={`story-hf-pill ${effectiveFilter === "card" ? "active" : ""}`}
+						onClick={() => switchFilter("card")}
+					>
+						{t("设定与界面")} <span className="story-hf-n">{cardCount}</span>
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={effectiveFilter === "all"}
+						className={`story-hf-pill ${effectiveFilter === "all" ? "active" : ""}`}
+						onClick={() => switchFilter("all")}
+					>
+						{t("全部")} <span className="story-hf-n">{checkpoints.length}</span>
+					</button>
+				</div>
+			)}
+			{filtered.length === 0 ? (
+				<div className="story-empty">{t("当前筛选下尚无版本记录，可切换上方筛选查看其他文件变动。")}</div>
+			) : (
+				<ol className="story-history">
+					{[...filtered].reverse().map((cp) => {
+						const summaryTarget =
+							effectiveFilter === "story"
+								? cp.changed
+								: effectiveFilter === "card"
+									? (cp.cardChanged ?? cp.allChanged ?? cp.changed)
+									: (cp.allChanged ?? cp.changed);
+						const isLatest = cp.id === latestAll.id;
+						return (
+							<li key={cp.id} className={`story-cp ${cp.author === "user" ? "story-cp-user" : ""} ${openId === cp.id ? "story-cp-open" : ""}`}>
+								<button type="button" className="story-cp-head" onClick={() => setOpenId(openId === cp.id ? null : cp.id)}>
+									<span className="story-cp-time">{fmtTime(cp.ts)}</span>
+									<span className="story-cp-author">{actorLabel(cp)}</span>
+									<span className="story-cp-msg">
+										{hasUnifiedMeta && cp.hasStoryChanges && cp.hasCardChanges && (
+											<span className="story-cp-scope-tag">{t("正文+设定")}</span>
 										)}
-									</details>
-								))
-							)}
-							<div className="story-cp-acts">
-								<button
-									type="button"
-									className="story-act"
-									disabled={busy || cp.id === latest.id}
-									title={t("正文/ 回到这次改动之后的样子；讨论不动")}
-									onClick={() => onRestore(cp, "files")}
-								>
-									{t("只恢复文件")}
+										{hasUnifiedMeta && !cp.hasStoryChanges && cp.hasCardChanges && (
+											<span className="story-cp-scope-tag">{t("设定")}</span>
+										)}
+										{cp.message}
+									</span>
+									<span className="story-cp-sum">{changeSummary(summaryTarget)}</span>
 								</button>
-								{cp.turnId && (
-									<button
-										type="button"
-										className="story-act"
-										disabled={busy}
-										title={t("文件回到这轮输入之前，讨论也截到那句输入之前")}
-										onClick={() => onRestore(cp, "both")}
-									>
-										{t("文件和对话一起回到这轮之前")}
-									</button>
+								{openId === cp.id && (
+									<div className="story-cp-body">
+										{diff?.key !== diffKey ? (
+											<div className="story-cp-loading">{t("读取中…")}</div>
+										) : diff.error ? (
+											<div className="story-cp-loading">{t("读取改动失败：{err}", { err: diff.error })}</div>
+										) : diff.files.length === 0 ? (
+											<div className="story-cp-loading">{t("无文件改动")}</div>
+										) : (
+											diff.files.map((f) => (
+												<details key={f.name} className={`story-diff story-diff-${f.kind}`} open={f.kind !== "removed" && !f.binary}>
+													<summary>
+														<span className="story-diff-kind">
+															{f.kind === "added" ? t("新增") : f.kind === "modified" ? t("修改") : f.kind === "renamed" ? t("改名") : t("删除")}
+														</span>
+														{f.from ? `${f.from} → ${f.name}` : f.name}
+														{f.binary && (
+															<span className="story-cp-sum" style={{ marginLeft: 8 }}>
+																{t("二进制文件（{a} → {b} 字节）", { a: f.sizeBefore ?? 0, b: f.sizeAfter ?? 0 })}
+															</span>
+														)}
+													</summary>
+													{!f.binary && f.hunks.length > 0 && (
+														<pre className="story-diff-pre">
+															{f.hunks
+																.filter((h) => (f.kind === "modified" ? true : h.op !== " "))
+																.map((h, i) => (
+																	<span key={i} className={`story-diff-line story-diff-${h.op === "+" ? "add" : h.op === "-" ? "del" : "ctx"}`}>
+																		{h.op} {h.text}
+																		{"\n"}
+																	</span>
+																))}
+														</pre>
+													)}
+												</details>
+											))
+										)}
+										<div className="story-cp-acts">
+											{(!hasUnifiedMeta || effectiveFilter === "story" || cp.hasStoryChanges) && (
+												<button
+													type="button"
+													className="story-act"
+													disabled={busy || isLatest}
+													title={t("仅将正文章节恢复到此版本，不触碰角色设定与界面文件")}
+													onClick={() => onRestore(cp, "files", "story")}
+												>
+													{t("仅恢复正文")}
+												</button>
+											)}
+											{hasUnifiedMeta && (effectiveFilter === "card" || cp.hasCardChanges) && (
+												<button
+													type="button"
+													className="story-act"
+													disabled={busy || isLatest}
+													title={t("仅将角色设定、世界书与界面恢复到此版本，绝不影响任何正文章节")}
+													onClick={() => onRestore(cp, "files", "card")}
+												>
+													{t("仅恢复设定与界面")}
+												</button>
+											)}
+											{hasUnifiedMeta && (effectiveFilter === "all" || (cp.hasStoryChanges && cp.hasCardChanges)) && (
+												<button
+													type="button"
+													className="story-act"
+													disabled={busy || isLatest}
+													title={t("同时将正文、设定与界面全部文件恢复到此版本；讨论不变")}
+													onClick={() => onRestore(cp, "files", "all")}
+												>
+													{t("恢复全部文件")}
+												</button>
+											)}
+											{allowBothRestore && cp.turnId && (
+												<button
+													type="button"
+													className="story-act"
+													disabled={busy}
+													title={t("文件回到这轮输入之前，讨论也截到那句输入之前")}
+													onClick={() => onRestore(cp, "both", "all")}
+												>
+													{t("文件和对话一起回到这轮之前")}
+												</button>
+											)}
+										</div>
+									</div>
 								)}
-							</div>
-						</div>
-					)}
-				</li>
-			))}
-		</ol>
+							</li>
+						);
+					})}
+				</ol>
+			)}
+		</div>
 	);
 }
 
@@ -302,12 +483,14 @@ function ExportNovelModal({
 	activeFile,
 	defaultBookTitle,
 	chatId,
+	workspaceId,
 	onClose,
 }: {
 	files: StoryFileView[];
 	activeFile: string | null;
 	defaultBookTitle: string;
 	chatId?: string | null;
+	workspaceId?: string | null;
 	onClose: () => void;
 }) {
 	const [format, setFormat] = useState<"txt" | "html" | "md" | "zip">("txt");
@@ -454,7 +637,19 @@ function ExportNovelModal({
 				</div>
 
 				<div className="story-modal-foot">
-					{chatId ? (
+					{workspaceId ? (
+						<button
+							type="button"
+							className="story-link-btn"
+							title={t("打包当前工作区全部文件、正文章节、双模式会话记录、世界状态、前情摘要与记忆，适合跨设备完整迁移。")}
+							onClick={() => {
+								void downloadWorkspaceArchive(workspaceId, { fallbackName: bookTitle || defaultBookTitle });
+								onClose();
+							}}
+						>
+							{t("导出整工作区 (.zip)")}
+						</button>
+					) : chatId ? (
 						<button
 							type="button"
 							className="story-link-btn"
@@ -713,7 +908,45 @@ function ImportChaptersModal({
 	);
 }
 
+export interface StoryRoleplayLiveTurn {
+	charName: string;
+	userName: string;
+	pendingUserText?: string;
+	segments: TurnSegment[];
+	liveSkin?: SkinProp | null;
+	thinkingLive?: boolean;
+	toolNote?: string | null;
+	hasStreamText?: boolean;
+	hasStreamThinking?: boolean;
+}
+
+export interface StoryRoleplayLeftover {
+	charName: string;
+	userName?: string;
+	pendingUserText?: string;
+	text: string;
+	thinking?: string;
+	segments?: TurnSegment[];
+	liveSkin?: SkinProp | null;
+}
+
+export interface StoryRoleplayActions {
+	onSwipe?: (dir: "prev" | "next" | "new") => void;
+	onGreetingSwitch?: (dir: "prev" | "next") => void;
+	onStore?: () => void;
+	onRewindLatest?: () => void;
+	onDropLatestReply?: () => void;
+	onEditLatestReply?: (newReplyText: string) => void;
+	onEditLatestUser?: (newUserText: string) => void;
+	onRetryLeftover?: () => void;
+	onDismissLeftover?: () => void;
+	onTts?: (text: string) => void;
+	ttsBusy?: boolean;
+	onCopy?: (text: string) => void;
+}
+
 export function StoryPane({
+	mode = "agent",
 	files,
 	checkpoints,
 	skin,
@@ -721,6 +954,7 @@ export function StoryPane({
 	busy,
 	bookTitle,
 	chatId,
+	workspaceId,
 	onBack,
 	chatCollapsed,
 	onToggleChat,
@@ -728,39 +962,62 @@ export function StoryPane({
 	onBatch,
 	loadDiff,
 	onRestore,
+	roleplayLive,
+	roleplayLeftover,
+	roleplayActions,
+	afterContent,
 }: {
+	/** 渲染模式：agent（写作双栏左侧）| roleplay（扮演单栏小说阅读器） */
+	mode?: "agent" | "roleplay";
 	/** null＝正文还在拉取 */
 	files: StoryFileView[] | null;
 	checkpoints: WireCheckpoint[];
 	/** 一档卡皮肤（与扮演气泡同一份） */
 	skin: SkinProp | null;
-	/** 讨论区检查点卡片点击：切到历史并展开它；或滚到某文件 */
-	focus: { file?: string; checkpointId?: string; tick: number } | null;
+	/** 讨论区检查点卡片点击：优先定位新章正文，或切到历史并展开 diff */
+	focus: { file?: string; checkpointId?: string; openHistory?: boolean; tick: number } | null;
 	/** 生成中：编辑/恢复不可用 */
 	busy: boolean;
 	/** 默认书名（项目名或角色卡名） */
 	bookTitle?: string;
 	/** 当前子项目 id（用于完整项目 zip 导出） */
 	chatId?: string | null;
-	/** 手机：滑回讨论那一页 */
-	onBack: () => void;
-	/** 桌面：讨论栏收起/展开 */
-	chatCollapsed: boolean;
-	onToggleChat: () => void;
+	/** 当前 V3 工作区 id（用于整工作区迁移包 .liyuan-ws.zip 导出） */
+	workspaceId?: string | null;
+	/** 手机：滑回讨论那一页（仅写作双栏） */
+	onBack?: () => void;
+	/** 桌面：讨论栏收起/展开（仅写作双栏） */
+	chatCollapsed?: boolean;
+	onToggleChat?: () => void;
 	/** 用户直接改稿（写文件并落检查点） */
 	onEdit: (file: StoryFileView, text: string) => Promise<void>;
 	/** 用户批量操作章节（新建/改名/删章/外部导入替换） */
 	onBatch: (payload: StoryBatchPayload) => Promise<void>;
-	loadDiff: (id: string) => Promise<StoryDiffFile[]>;
-	onRestore: (cp: WireCheckpoint, scope: "files" | "both") => void;
+	loadDiff: (id: string, scope?: "story" | "card" | "all") => Promise<StoryDiffFile[]>;
+	onRestore: (cp: WireCheckpoint, scope: "files" | "both", repoScope?: "story" | "card" | "all") => void;
+	/** 扮演模式正在流式生成新一拍时的实时预览 */
+	roleplayLive?: StoryRoleplayLiveTurn | null;
+	/** 扮演模式中止或出错未落盘时的残稿留痕 */
+	roleplayLeftover?: StoryRoleplayLeftover | null;
+	/** 扮演模式最新章/开场白专属操作（swipe / 重 roll / 存档 / 回退 / TTS） */
+	roleplayActions?: StoryRoleplayActions;
+	/** 挂载在正文画布底部的扩展区（承载 DraftPanel / 选择卡等） */
+	afterContent?: ReactNode;
 }) {
-	const seen = useRef<Set<string>>(new Set());
+	const isRoleplay = mode === "roleplay";
+	const seen = useRef<Set<string> | null>(null);
 	const paneRef = useRef<HTMLDivElement>(null);
 	const bodyRef = useRef<HTMLDivElement>(null);
-	const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
+	const atBottomRef = useRef(true);
+	const [atBottom, setAtBottom] = useState(true);
+	const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs(mode));
+	useEffect(() => {
+		setPrefs(loadReaderPrefs(mode));
+	}, [mode]);
 	const [narrowPane, setNarrowPane] = useState(false);
 	const [activeChapter, setActiveChapter] = useState<string | null>(null);
 	const [editing, setEditing] = useState<string | null>(null);
+	const [editingUserLead, setEditingUserLead] = useState<{ file: string; draft: string } | null>(null);
 	const [tab, setTab] = useState<"text" | "history">("text");
 	const [tocSearch, setTocSearch] = useState("");
 	const [prefsOpen, setPrefsOpen] = useState(false);
@@ -775,7 +1032,7 @@ export function StoryPane({
 	const updatePrefs = (patch: Partial<ReaderPrefs>) => {
 		setPrefs((prev) => {
 			const next = { ...prev, ...patch };
-			saveReaderPrefs(next);
+			saveReaderPrefs(mode, next);
 			return next;
 		});
 	};
@@ -796,42 +1053,82 @@ export function StoryPane({
 		document.getElementById(id)?.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
 	};
 
-	// 保持 activeChapter 始终指向合法章节
+	// 保持 activeChapter 始终指向合法章节（扮演模式首次进入默认落到最新一拍）
 	useEffect(() => {
 		if (!files || files.length === 0) {
 			setActiveChapter(null);
 			return;
 		}
 		if (!activeChapter || !files.some((f) => f.name === activeChapter)) {
-			setActiveChapter(files[0]!.name);
+			const initial = isRoleplay ? files[files.length - 1]! : files[0]!;
+			setActiveChapter(initial.name);
 		}
-	}, [files, activeChapter]);
+	}, [files, activeChapter, isRoleplay]);
+
+	// 扮演模式开始流式生成时，仅在开拍瞬间切到末拍；流式输出过程中尊重玩家上翻自由，处于底部时自动跟随
+	const prevLiveRef = useRef(false);
+	useEffect(() => {
+		const isLive = Boolean(isRoleplay && roleplayLive);
+		const justStarted = isLive && !prevLiveRef.current;
+		prevLiveRef.current = isLive;
+		if (!isLive) return;
+		if (justStarted) {
+			if (tab !== "text") setTab("text");
+			if (files && files.length > 0 && prefs.mode === "paged") {
+				const lastName = files[files.length - 1]!.name;
+				if (activeChapter !== lastName) setActiveChapter(lastName);
+			}
+			atBottomRef.current = true;
+			setAtBottom(true);
+		}
+		if (atBottomRef.current) {
+			requestAnimationFrame(() => {
+				const el = bodyRef.current;
+				if (el) el.scrollTo({ top: el.scrollHeight, behavior: justStarted ? "smooth" : "auto" });
+			});
+		}
+	}, [isRoleplay, Boolean(roleplayLive), roleplayLive?.segments.length, roleplayLive?.hasStreamText, tab, files, prefs.mode, activeChapter]);
+
+	useEffect(() => {
+		const el = bodyRef.current;
+		if (!isRoleplay || !roleplayLive || !el || typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(() => {
+			if (atBottomRef.current) el.scrollTop = el.scrollHeight;
+		});
+		for (const child of Array.from(el.children)) ro.observe(child);
+		return () => ro.disconnect();
+	}, [isRoleplay, Boolean(roleplayLive), files?.length]);
 
 	useEffect(() => {
 		if (!focus) return;
-		if (focus.checkpointId) setTab("history");
-		else if (focus.file) {
+		if (focus.file && !focus.openHistory) {
 			setTab("text");
 			setActiveChapter(focus.file);
 			requestAnimationFrame(() => {
 				if (prefs.mode === "paged") bodyRef.current?.scrollTo({ top: 0 });
 				else scrollTo(fileId(focus.file!));
 			});
+		} else if (focus.checkpointId) {
+			setTab("history");
 		}
 	}, [focus, prefs.mode]);
 
-	// 新出现的章节自动跳转到它
+	// 新出现的章节自动跳转到它（含从 0 章落成第 1 章的首拍场景；仅首次挂载初始化集合不误滚）
 	useEffect(() => {
 		if (!files) return;
-		const fresh = files.filter((f) => !seen.current.has(f.name));
-		seen.current = new Set(files.map((f) => f.name));
-		const last = fresh.at(-1);
-		if (last && fresh.length < files.length && tab === "text") {
-			setActiveChapter(last.name);
-			requestAnimationFrame(() => {
-				if (prefs.mode === "paged") bodyRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-				else scrollTo(fileId(last.name));
-			});
+		const prev = seen.current;
+		const nextSet = new Set(files.map((f) => f.name));
+		seen.current = nextSet;
+		if (prev !== null) {
+			const fresh = files.filter((f) => !prev.has(f.name));
+			const last = fresh.at(-1);
+			if (last && tab === "text") {
+				setActiveChapter(last.name);
+				requestAnimationFrame(() => {
+					if (prefs.mode === "paged") bodyRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+					else scrollTo(fileId(last.name));
+				});
+			}
 		}
 		if (editing && !files.some((f) => f.name === editing)) setEditing(null);
 	}, [files, editing, tab, prefs.mode]);
@@ -877,13 +1174,18 @@ export function StoryPane({
 	}, [files, prefs.mode, currentFile, activeIdx]);
 
 	const handleBodyScroll = () => {
-		if (prefs.mode !== "scroll" || !files || files.length < 2 || !bodyRef.current) return;
-		const containerTop = bodyRef.current.getBoundingClientRect().top;
+		const el = bodyRef.current;
+		if (!el) return;
+		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+		atBottomRef.current = nearBottom;
+		setAtBottom((cur) => (cur === nearBottom ? cur : nearBottom));
+		if (prefs.mode !== "scroll" || !files || files.length < 2) return;
+		const containerTop = el.getBoundingClientRect().top;
 		let best = files[0]!.name;
 		for (const f of files) {
-			const el = document.getElementById(fileId(f.name));
-			if (!el) continue;
-			if (el.getBoundingClientRect().top - containerTop <= 100) best = f.name;
+			const node = document.getElementById(fileId(f.name));
+			if (!node) continue;
+			if (node.getBoundingClientRect().top - containerTop <= 100) best = f.name;
 			else break;
 		}
 		if (best !== activeChapter) setActiveChapter(best);
@@ -945,10 +1247,12 @@ export function StoryPane({
 		>
 			{/* 顶部控制栏（38px 与右侧讨论栏顶标行平齐） */}
 			<div className="story-head">
-				<button type="button" className="story-back" onClick={onBack} aria-label={t("回到讨论")}>
-					<IconChevronLeft size={13} />
-					<span>{t("讨论")}</span>
-				</button>
+				{!isRoleplay && onBack && (
+					<button type="button" className="story-back" onClick={onBack} aria-label={t("回到讨论")}>
+						<IconChevronLeft size={13} />
+						<span>{t("讨论")}</span>
+					</button>
+				)}
 
 				<button
 					type="button"
@@ -1173,22 +1477,32 @@ export function StoryPane({
 						</button>
 					</span>
 
-					<button
-						type="button"
-						className="story-chat-toggle"
-						onClick={onToggleChat}
-						aria-expanded={!chatCollapsed}
-						title={chatCollapsed ? t("展开讨论") : t("收起讨论")}
-						aria-label={chatCollapsed ? t("展开讨论") : t("收起讨论")}
-					>
-						{chatCollapsed ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}
-					</button>
+					{!isRoleplay && onToggleChat && (
+						<button
+							type="button"
+							className="story-chat-toggle"
+							onClick={onToggleChat}
+							aria-expanded={!chatCollapsed}
+							title={chatCollapsed ? t("展开讨论") : t("收起讨论")}
+							aria-label={chatCollapsed ? t("展开讨论") : t("收起讨论")}
+						>
+							{chatCollapsed ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}
+						</button>
+					)}
 				</div>
 			</div>
 
 			{tab === "history" ? (
 				<div className="story-body">
-					<HistoryList checkpoints={checkpoints} busy={busy} loadDiff={loadDiff} onRestore={onRestore} />
+					<HistoryList
+						checkpoints={checkpoints}
+						busy={busy}
+						allowBothRestore={!isRoleplay}
+						focusCheckpointId={focus?.checkpointId}
+						focusTick={focus?.tick}
+						loadDiff={loadDiff}
+						onRestore={onRestore}
+					/>
 				</div>
 			) : (
 				<div className="story-workspace">
@@ -1360,10 +1674,14 @@ export function StoryPane({
 
 					{/* 小说正文阅读画布 */}
 					<div ref={bodyRef} className="story-body" onScroll={handleBodyScroll}>
-						{files && files.length === 0 && (
+						{files && files.length === 0 && !roleplayLive && (
 							<div className="story-empty-box">
 								<div className="story-empty-title">{t("还没有正文章节")}</div>
-								<div className="story-empty-sub">{t("可以在右侧与 agent 讨论大纲并让它动笔，也可以直接手动新建或导入外部写好的章节。")}</div>
+								<div className="story-empty-sub">
+									{isRoleplay
+										? t("在下方输入框发言即可开始扮演并自动落成正文章节，也可以手动新建或导入已有章节。")
+										: t("可以在右侧与 agent 讨论大纲并让它动笔，也可以直接手动新建或导入外部写好的章节。")}
+								</div>
 								<div className="story-empty-acts">
 									<button
 										type="button"
@@ -1385,8 +1703,17 @@ export function StoryPane({
 							</div>
 						)}
 
-						{visibleChapters.map(({ file: f, idx }) => (
-							<article key={f.name} id={fileId(f.name)} className="story-chapter">
+						{visibleChapters.map(({ file: f, idx }) => {
+							const meta = f.beatMeta;
+							const isLastChapter = Boolean(files && idx === files.length - 1);
+							const onlyGreeting = Boolean(files && files.length === 1 && meta?.isGreeting);
+							const rawMetaTimeline = (meta?.timeline ?? []) as TurnSegment[];
+							const hasDraftInMeta = rawMetaTimeline.some((s) => s.kind === "text" && s.draft === true);
+							const processSegs = rawMetaTimeline.filter((s) =>
+								hasDraftInMeta ? !(s.kind === "text" && s.draft === true) : s.kind !== "text",
+							);
+							return (
+							<article key={f.name} id={fileId(f.name)} data-story-file={f.name} data-mesid={meta?.messageId ?? idx} className="story-chapter">
 								<header className="story-chapter-header">
 									<div className="story-chapter-kicker">
 										<span className="story-chapter-seq">{t("第 {n} 章", { n: idx + 1 })}</span>
@@ -1400,6 +1727,7 @@ export function StoryPane({
 												<span>{fmtTime(f.mtime)}</span>
 											</>
 										)}
+										{meta?.unfinished && <span className="story-unfinished-tag">{t("未完成")}</span>}
 									</div>
 									<div className="story-chapter-title-row">
 										<h2 className="story-chapter-title">{f.title}</h2>
@@ -1422,7 +1750,18 @@ export function StoryPane({
 												<IconDownload size={11} />
 												<span>{t("导出本章")}</span>
 											</button>
-											{confirmDeleteFile === f.name ? (
+											{isRoleplay && meta?.isLatest && roleplayActions?.onRewindLatest ? (
+												<button
+													type="button"
+													className="story-act danger-hover"
+													disabled={busy || editing !== null}
+													title={t("回退删除本轮对话（同步清理会话树与本拍正文）")}
+													onClick={roleplayActions.onRewindLatest}
+												>
+													<IconTrash size={11} />
+													<span>{t("删除本拍")}</span>
+												</button>
+											) : confirmDeleteFile === f.name ? (
 												<span className="story-inline-del">
 													<button type="button" className="story-act danger" disabled={busy} onClick={() => void handleDeleteChapter(f.name)}>
 														{t("确认删除")}
@@ -1448,17 +1787,213 @@ export function StoryPane({
 
 								{editing === f.name ? (
 									<FileEditor
-										file={f}
+										file={
+											isRoleplay && (meta?.isLatest || onlyGreeting) && roleplayActions?.onEditLatestReply
+												? {
+														...f,
+														text: f.userLead
+															? f.text.replace(/^(?:>[^\n]*\n)+\s*\n?/, "")
+															: f.text,
+													}
+												: f
+										}
 										busy={busy}
 										onSave={async (text) => {
-											await onEdit(f, text);
+											if (isRoleplay && (meta?.isLatest || onlyGreeting) && roleplayActions?.onEditLatestReply) {
+												roleplayActions.onEditLatestReply(text);
+											} else {
+												await onEdit(f, text);
+											}
 											setEditing(null);
 										}}
 										onCancel={() => setEditing(null)}
 									/>
 								) : (
 									<div className="story-chapter-prose">
-										<RichContent text={stripLeadingMarkdownH1(f.display)} skin={skin} />
+										{editingUserLead?.file === f.name ? (
+											<div className="story-editor" style={{ marginBottom: 12 }}>
+												<textarea
+													className="story-editor-text"
+													rows={4}
+													value={editingUserLead.draft}
+													onChange={(e) => setEditingUserLead({ file: f.name, draft: e.target.value })}
+													autoFocus
+												/>
+												<div className="story-editor-row">
+													<span className="story-editor-meta">{t("修改上一句发言并重新生成本拍")}</span>
+													<button type="button" className="drawer-btn" onClick={() => setEditingUserLead(null)}>
+														{t("取消")}
+													</button>
+													<button
+														type="button"
+														className="drawer-btn spv2-modal-ok"
+														disabled={busy || !editingUserLead.draft.trim()}
+														onClick={() => {
+															const next = editingUserLead.draft.trim();
+															if (!next) return;
+															setEditingUserLead(null);
+															roleplayActions?.onEditLatestUser?.(next);
+														}}
+													>
+														{t("重新生成")}
+													</button>
+												</div>
+											</div>
+										) : f.userLead ? (
+											<blockquote className="story-player-lead">
+												{f.userSpeaker && <span className="story-player-speaker">{f.userSpeaker}</span>}
+												<div className="story-player-text">{f.userLead}</div>
+											</blockquote>
+										) : null}
+										{isRoleplay && meta?.notes && meta.notes.length > 0 && (
+											<div className="story-beat-notes">
+												{meta.notes.map((n, ni) => (
+													<div key={ni} className="story-beat-note-chip">
+														<IconPencil size={11} />
+														<span>{n}</span>
+													</div>
+												))}
+											</div>
+										)}
+										{isRoleplay && processSegs.length > 0 ? (
+											<div className="story-beat-timeline">
+												<TurnTimeline segments={processSegs} plain prepOnly />
+											</div>
+										) : isRoleplay && meta?.thinking ? (
+											<div className="story-beat-timeline">
+												<ThinkingBlock text={meta.thinking} />
+											</div>
+										) : null}
+										<RichContent text={stripLeadingMarkdownH1(f.display)} skin={skin} messageId={meta?.messageId} />
+									</div>
+								)}
+
+								{/* 扮演模式章尾交互条：末拍/唯一开场展示完整操作，其余历史拍保留复制与朗读 */}
+								{isRoleplay && editing !== f.name && !busy && roleplayActions && (
+									<div className="story-rp-bar">
+										{onlyGreeting && meta?.greetingPick && meta.greetingPick.total > 1 && roleplayActions.onGreetingSwitch && (
+											<span className="story-rp-swipe">
+												<button
+													type="button"
+													className="story-act"
+													onClick={() => roleplayActions.onGreetingSwitch!("prev")}
+													title={t("上一条开场白")}
+												>
+													<IconChevronLeft size={12} />
+												</button>
+												<span className="story-rp-swipe-idx">
+													{meta.greetingPick.index + 1}/{meta.greetingPick.total}
+												</span>
+												<button
+													type="button"
+													className="story-act"
+													onClick={() => roleplayActions.onGreetingSwitch!("next")}
+													title={t("下一条开场白")}
+												>
+													<IconChevronRight size={12} />
+												</button>
+											</span>
+										)}
+										{!onlyGreeting && meta?.isLatest && roleplayActions.onSwipe && (
+											<span className="story-rp-swipe">
+												<button
+													type="button"
+													className="story-act"
+													disabled={(meta.swipe?.index ?? 0) <= 0}
+													onClick={() => roleplayActions.onSwipe!("prev")}
+													title={t("上一条变体")}
+												>
+													<IconChevronLeft size={12} />
+												</button>
+												<span className="story-rp-swipe-idx">
+													{(meta.swipe?.index ?? 0) + 1}/{Math.max(1, meta.swipe?.total ?? 1)}
+												</span>
+												<button
+													type="button"
+													className="story-act"
+													onClick={() => roleplayActions.onSwipe!("next")}
+													title={t("下一条变体（末条时重新生成）")}
+												>
+													<IconChevronRight size={12} />
+												</button>
+												<button
+													type="button"
+													className="story-act"
+													onClick={() => roleplayActions.onSwipe!("new")}
+													title={t("重新生成本拍")}
+												>
+													<IconRefresh size={11} />
+													<span>{t("重 roll")}</span>
+												</button>
+											</span>
+										)}
+										{!onlyGreeting && meta?.isLatest && f.userLead && roleplayActions.onEditLatestUser && (
+											<button
+												type="button"
+												className="story-act"
+												onClick={() => setEditingUserLead({ file: f.name, draft: f.userLead || "" })}
+												title={t("修改上一句玩家发言并重新生成本拍")}
+											>
+												<IconPencil size={11} />
+												<span>{t("改我发言")}</span>
+											</button>
+										)}
+										{!onlyGreeting && meta?.isLatest && roleplayActions.onDropLatestReply && (
+											<button
+												type="button"
+												className="story-act"
+												onClick={roleplayActions.onDropLatestReply}
+												title={t("仅删除这条 AI 回复（保留我的发言）")}
+											>
+												<IconTrash size={11} />
+												<span>{t("删回复")}</span>
+											</button>
+										)}
+										{(meta?.isLatest || (isLastChapter && !meta?.isGreeting) || onlyGreeting) && roleplayActions.onStore && (
+											<button type="button" className="story-act" onClick={roleplayActions.onStore} title={t("在世界线钉一个存档点")}>
+												<IconSave size={11} />
+												<span>{t("存档")}</span>
+											</button>
+										)}
+										{!onlyGreeting && meta?.isLatest && roleplayActions.onRewindLatest && (
+											<button type="button" className="story-act" onClick={roleplayActions.onRewindLatest} title={t("回退到本拍之前")}>
+												<IconUndo size={11} />
+												<span>{t("回退")}</span>
+											</button>
+										)}
+										{roleplayActions.onTts && (
+											<button
+												type="button"
+												className="story-act"
+												disabled={roleplayActions.ttsBusy}
+												onClick={() => {
+													const plainForTts = (f.display || f.text)
+														.replace(/<!doctype\s+html[\s\S]*?<\/html\s*>/gi, "")
+														.replace(/<html[\s>][\s\S]*?<\/html\s*>/gi, "")
+														.replace(/<(style|script|details)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+														.replace(/<!--[\s\S]*?--!?>/g, "")
+														.replace(/<[^>]+>/g, " ")
+														.replace(/\s+/g, " ")
+														.trim();
+													roleplayActions.onTts!(plainForTts || f.text);
+												}}
+												title={t("语音朗读本章")}
+											>
+												<IconSpeaker size={11} />
+												<span>{t("朗读")}</span>
+											</button>
+										)}
+										{roleplayActions.onCopy && (
+											<button
+												type="button"
+												className="story-act"
+												onClick={() => roleplayActions.onCopy!(f.text)}
+												title={t("复制本章原文")}
+											>
+												<IconCopy size={11} />
+												<span>{t("复制")}</span>
+											</button>
+										)}
 									</div>
 								)}
 
@@ -1495,8 +2030,108 @@ export function StoryPane({
 									</nav>
 								)}
 							</article>
-						))}
+						);
+						})}
+
+						{/* 扮演模式实时流式生成拍：直接长在小说阅读器末尾 */}
+						{isRoleplay && roleplayLive && (
+							<article className="story-chapter story-chapter-live">
+								<header className="story-chapter-header">
+									<div className="story-chapter-kicker">
+										<span className="story-chapter-seq">{roleplayLive.charName}</span>
+										<span className="story-chapter-dot">·</span>
+										<span className="msg-live-tag">{t("生成中")}</span>
+									</div>
+								</header>
+								<div className="story-chapter-prose">
+									{roleplayLive.pendingUserText && (
+										<blockquote className="story-player-lead">
+											{roleplayLive.userName && <span className="story-player-speaker">{roleplayLive.userName}</span>}
+											<div className="story-player-text">{roleplayLive.pendingUserText}</div>
+										</blockquote>
+									)}
+									{roleplayLive.segments.length > 0 ? (
+										<TurnTimeline segments={roleplayLive.segments} skin={roleplayLive.liveSkin} live />
+									) : (
+										<div className="info-line pulse" style={{ margin: "0.4rem 0 0" }}>
+											{`${roleplayLive.charName} ${roleplayLive.thinkingLive ? t("正在思考…") : t("工作中…")}`}
+										</div>
+									)}
+									{roleplayLive.toolNote && (roleplayLive.segments.length === 0 || /组装|参数|重试/.test(roleplayLive.toolNote)) && (
+										<div className="info-line pulse" style={{ margin: "0.4rem 0 0" }}>
+											{roleplayLive.toolNote}
+										</div>
+									)}
+									{(roleplayLive.hasStreamText || roleplayLive.hasStreamThinking) && <span className="caret" />}
+								</div>
+							</article>
+						)}
+
+						{/* 扮演模式中止/报错残稿留痕：绝不让玩家刚发的话和半截思考/正文凭空蒸发 */}
+						{isRoleplay && !roleplayLive && roleplayLeftover && (
+							<article className="story-chapter story-chapter-live">
+								<header className="story-chapter-header">
+									<div className="story-chapter-kicker">
+										<span className="story-chapter-seq">{roleplayLeftover.charName}</span>
+										<span className="story-chapter-dot">·</span>
+										<span className="story-unfinished-tag">{t("已停止 / 未落盘")}</span>
+									</div>
+								</header>
+								<div className="story-chapter-prose">
+									{roleplayLeftover.pendingUserText && (
+										<blockquote className="story-player-lead">
+											{roleplayLeftover.userName && <span className="story-player-speaker">{roleplayLeftover.userName}</span>}
+											<div className="story-player-text">{roleplayLeftover.pendingUserText}</div>
+										</blockquote>
+									)}
+									{roleplayLeftover.segments && roleplayLeftover.segments.length > 0 ? (
+										<TurnTimeline segments={roleplayLeftover.segments} skin={roleplayLeftover.liveSkin} />
+									) : (
+										<>
+											{roleplayLeftover.thinking && <ThinkingBlock text={roleplayLeftover.thinking} defaultOpen />}
+											{roleplayLeftover.text && <RichContent text={roleplayLeftover.text} skin={roleplayLeftover.liveSkin ?? skin} />}
+										</>
+									)}
+								</div>
+								{!busy && roleplayActions && (
+									<div className="story-rp-bar">
+										{roleplayActions.onRetryLeftover && (
+											<button type="button" className="story-act" onClick={roleplayActions.onRetryLeftover}>
+												<IconRefresh size={11} />
+												<span>{t("重试本拍")}</span>
+											</button>
+										)}
+										{roleplayActions.onDismissLeftover && (
+											<button type="button" className="story-act" onClick={roleplayActions.onDismissLeftover}>
+												<IconClose size={11} />
+												<span>{t("收起残稿")}</span>
+											</button>
+										)}
+									</div>
+								)}
+							</article>
+						)}
+
+						{afterContent && <div className="story-after-slot">{afterContent}</div>}
 					</div>
+					{isRoleplay && !atBottom && (
+						<button
+							type="button"
+							className="jump-bottom"
+							onClick={() => {
+								const el = bodyRef.current;
+								if (el) {
+									atBottomRef.current = true;
+									setAtBottom(true);
+									el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+								}
+							}}
+							title={t("回到最新")}
+							aria-label={t("回到最新")}
+						>
+							<IconChevronDown size={17} />
+						</button>
+					)}
 				</div>
 			)}
 
@@ -1507,6 +2142,7 @@ export function StoryPane({
 						activeFile={currentFile?.name ?? null}
 						defaultBookTitle={bookTitle || t("未命名作品")}
 						chatId={chatId}
+						workspaceId={workspaceId}
 						onClose={() => setExportOpen(false)}
 					/>,
 					document.body,

@@ -15,9 +15,12 @@ import {
 	apiGetCacheClearForPanel,
 	apiGetCacheClearForToolNames,
 	apiPost,
+	createGlobalSessionApi,
 	formatFsDiskPath,
+	openGlobalSessionApi,
 	personaAvatarUrl,
 	prefetchPanelApis,
+	switchWorkspaceApi,
 	uploadFile,
 	type CardResponse,
 	type CommandMeta,
@@ -31,27 +34,22 @@ import {
 	toAttachmentView,
 	type AttachmentView,
 } from "./attachments.ts";
-import { ArtifactPanel, renderMarkdown } from "./components/ArtifactPanel.tsx";
+import { ArtifactPanel } from "./components/ArtifactPanel.tsx";
 import { DraftPanel } from "./components/DraftPanel.tsx";
 import { workspaceSegments } from "./draft-view.ts";
-import type { DraftView, WireBtwMsg } from "./wire.ts";
+import type { DraftView, WireChoice } from "./wire.ts";
 import { BrandLogo } from "./components/BrandLogo.tsx";
 import { ComposerModelSwitch, ConnectEditorPane, ConnectPanel, type ConnectEditTarget } from "./components/ConnectPanel.tsx";
 import { FloatWindow } from "./components/FloatWindow.tsx";
 import { PreviewRunner, type CardPreviewRequestFrame } from "./components/PreviewRunner.tsx";
-import { WelcomePanel } from "./components/HomePage.tsx";
 import { StatusPanel } from "./components/StatusPanel.tsx";
 import {
-	BtwEditorPane,
-	BtwRolePanel,
-	isSameBtwTarget,
 	PersonaEditorPane,
 	PersonaPanel,
-	type BtwEditTarget,
 	type PersonaEditTarget,
 } from "./components/PersonaPanel.tsx";
-import { UpdateModal, UpdateToast } from "./components/UpdateFlow.tsx";
-import { bumpWatchPanels, ConfirmButton, PanelRefreshContext } from "./components/kit.tsx";
+import { UpdateChip, UpdateModal, UpdateToast } from "./components/UpdateFlow.tsx";
+import { bumpPanelTopic, bumpWatchPanels, PanelManualRefreshContext, PanelRefreshContext } from "./components/kit.tsx";
 import {
 	callLiyuanScriptApi,
 	emitCardRuntimeEvent,
@@ -60,7 +58,6 @@ import {
 	tavern_events,
 } from "./tavernShim.ts";
 import { collectRuntimeInjectedPrompts, isPresetScriptSource, syncCardRuntimeContext, syncCardRuntimeVariables } from "./cardRuntimeFrames.ts";
-import { setAtHome, shouldShowHomeOnBoot, touchVisit } from "./visit.ts";
 import { getTheme, setTheme } from "./theme.ts";
 import { getWallpaperConfig, type WallpaperConfig } from "./themes.ts";
 import { syncLocaleFromConfig, t, useLocale } from "./i18n/index.ts";
@@ -69,20 +66,19 @@ import {
 	IconPlus,
 	IconPalette,
 	IconBell,
-	IconBot,
+	IconBookmark,
+	IconBookText,
 	IconCard,
 	IconChevronDown,
 	IconChevronLeft,
-	IconChevronRight,
 	IconClose,
 	IconDock,
-	IconDownload,
 	IconFolder,
+	IconFolderOpen,
 	IconList,
 	IconPencil,
 	IconLorebook,
 	IconLibrary,
-	IconMcp,
 	IconModel,
 	IconNewChat,
 	IconPanelLeft,
@@ -90,34 +86,37 @@ import {
 	IconPreset,
 	IconPuzzle,
 	IconRefresh,
-	IconRoster,
 	IconSend,
 	IconSessions,
 	IconSettings,
-	IconSpark,
+	IconSparkles,
 	IconSun,
 	IconMoon,
 	IconInfo,
 	IconStatus,
 	IconStop,
-	IconTrash,
-	IconUpload,
-	IconUploads,
 	IconWorldline,
 } from "./components/icons.tsx";
 import { FileExplorerSidebar } from "./components/FileExplorerSidebar.tsx";
 import { FileViewerCenter, type FsSelection } from "./components/FileViewerCenter.tsx";
-import { ProjectAssetsPanel } from "./components/ProjectAssetsPanel.tsx";
+import {
+	WorkspaceArtifactsDrawer,
+	WorkspaceDrawerDetailPane,
+	WorkspaceGreetingsDrawer,
+	WorkspaceLoreDrawer,
+	WorkspacePanelsDrawer,
+	WorkspaceProfileDrawer,
+	WorkspaceSessionsDrawer,
+	WorkspaceStoryDrawer,
+	type WorkspaceDrawerDetail,
+} from "./components/WorkspaceDrawers.tsx";
 import type { FsScope } from "./api.ts";
 import {
 	LorebookDetailPane,
 	LorebookPanel,
-	loreNameFromPath,
 	type LoreEditTarget,
 } from "./components/LorebookPanel.tsx";
-import { LoreDetailCenter } from "./components/LoreDetailCenter.tsx";
 import { BashDenylistCenter } from "./components/BashDenylistCenter.tsx";
-import type { LoreEntryView } from "./api.ts";
 import {
 	BackstageGroup,
 	Bubble,
@@ -142,21 +141,19 @@ import type { DisplayRule } from "../../src/cardfront.ts";
 import { authorScriptSig } from "../../src/authorScripts.ts";
 import { skinAtDepth } from "../../src/postprocess.ts";
 import { PanelOrb } from "./components/PanelOrb.tsx";
-import { PowersPanel } from "./components/PowersPanel.tsx";
-import { PresetPanel, PresetEditorPane, type PresetEditTarget } from "./components/PresetPanel.tsx";
+import { McpPanel } from "./components/McpPanel.tsx";
+import { SkillLibrary } from "./components/SkillLibrary.tsx";
+import { PresetPanel, PresetEditorPane, confirmDiscardPromptEditor, type PresetEditTarget } from "./components/PresetPanel.tsx";
 import { CardPanel, CardHistoryPane, type CardEditTarget } from "./components/CardPanel.tsx";
 import { CardStudio } from "./components/CardStudio.tsx";
-import { RosterPanel } from "./components/RosterPanel.tsx";
 import { ScriptHost } from "./components/ScriptHost.tsx";
-import { SessionsPanel, NewProjectBox, nextProjectName, ChatAssetCenter, type ChatAssetTarget } from "./components/SessionsPanel.tsx";
 import { SettingsPanel } from "./components/SettingsPanel.tsx";
 import { AboutPanel } from "./components/AboutPanel.tsx";
 import { ThemePanel } from "./components/ThemePanel.tsx";
 import { SessionStatsBar, StatusStrip } from "./components/StatusStrip.tsx";
-import { UploadsPanel } from "./components/UploadsPanel.tsx";
 import { StoreModal, WorldlinePanel } from "./components/WorldlinePanel.tsx";
 import { LocaleSwitch } from "./components/LocaleSwitch.tsx";
-import { StoryPane, type StoryBatchPayload, type StoryDiffFile, type StoryFileView } from "./components/StoryPane.tsx";
+import { StoryPane, type StoryBatchPayload, type StoryDiffFile, type StoryFileView, type StoryRoleplayLeftover } from "./components/StoryPane.tsx";
 import { ChatOutlineDrawer, extractOutlineFloors } from "./components/ChatOutlineDrawer.tsx";
 import { captureStoryPng } from "./captureStory.ts";
 import { useWire, type ConnState } from "./ws.ts";
@@ -202,100 +199,133 @@ interface PendingUpload extends AttachmentView {
 
 // ---------- 面板注册表（PLAN-FRONTEND-V2 §二/§三：五个入口收为三键 + 一条抽屉轨） ----------
 
+type WorkspaceDrawerPanelId =
+	| "ws-sessions"
+	| "ws-story"
+	| "ws-panels"
+	| "ws-artifacts"
+	| "ws-profile"
+	| "ws-greetings"
+	| "ws-lore";
+
 type PanelId =
-	| "sessions"
 	| "worldline"
 	| "connect"
 	| "preset"
-	| "presets"
 	| "skills"
 	| "mcp"
-	| "project"
-	| "powers"
 	| "settings"
 	| "about"
 	| "roles"
 	| "persona"
-	| "btw"
 	| "lorebook"
-	| "roster"
-	| "uploads"
 	| "theme"
-	| "status";
+	| "status"
+	| WorkspaceDrawerPanelId;
 
-/** agent 自建面板的右栏选择 id（柱 2）：`agent:` + 面板名，页签随 panels 帧动态长出 */
+/** agent 自建面板的浮窗选择 id（柱 2）：`agent:` + 面板名，页签随 panels 帧动态长出 */
 type AgentPanelId = `agent:${string}`;
 const agentId = (name: string): AgentPanelId => `agent:${name}`;
 
-/**
- * 左栏顶部功能区（无文件浏览器的引擎控制面 + 项目资产直达，按定案排序）：
- * 模型设置 / 提示词 / 预设库 / 扩展（技能 + MCP）/ 项目资产；
- * 紧接其下为常态展开的「面板」文件夹（世界状态 / 世界线 / 登场名录 + 本局自建面板）。
- * 下段为混合式资产库（用户角色 / 助手 / 角色卡 / 世界书 / 资料），主题 / 设置 / 关于沉底。
- */
-const PRIMARY_NAV_SECTIONS: PanelId[] = ["connect", "preset", "presets", "powers", "project"];
-const PANEL_KIND_LABEL: Record<string, string> = { markdown: "文档", svg: "图形", html: "网页" }; // i18n-ignore：用时经 t() 翻
-const DRAWER_SECTIONS: PanelId[] = [...PRIMARY_NAV_SECTIONS, "roles", "persona", "btw", "lorebook", "uploads", "theme", "powers"];
+const WS_DRAWER_PANELS: WorkspaceDrawerPanelId[] = [
+	"ws-sessions",
+	"ws-story",
+	"ws-panels",
+	"ws-artifacts",
+	"ws-profile",
+	"ws-greetings",
+	"ws-lore",
+];
+
+const WS_DRAWER_SUB_PANELS = new Set<string>([
+	"ws-story",
+	"ws-panels",
+	"ws-artifacts",
+	"ws-profile",
+	"ws-greetings",
+	"ws-lore",
+]);
+
+const WS_RAW_FS_TARGET: Partial<Record<PanelId, { relPath: string; kind: "file" | "directory" }>> = {
+	"ws-story": { relPath: "story", kind: "directory" },
+	"ws-panels": { relPath: "panels", kind: "directory" },
+	"ws-artifacts": { relPath: "", kind: "directory" },
+	"ws-profile": { relPath: "profile", kind: "directory" },
+	"ws-greetings": { relPath: "greetings", kind: "directory" },
+	"ws-lore": { relPath: "lore", kind: "directory" },
+};
+
+const DRAWER_SECTIONS: PanelId[] = [
+	"connect",
+	"preset",
+	"skills",
+	"mcp",
+	"roles",
+	"persona",
+	"lorebook",
+	"theme",
+	...WS_DRAWER_PANELS,
+];
 /** 抽屉可开全集＝功能区 + 文件浏览器可打开的面板 + 底栏设置与关于 */
 const DRAWER_PANELS: PanelId[] = [...DRAWER_SECTIONS, "settings", "about"];
-/** 右栏可开面板：状态栏 / 世界线 / 登场名录 / 会话树 / agent 面板（桌面端平立分栏，会话左移） */
-const RIGHT_OPENABLE: PanelId[] = ["sessions", "status", "worldline", "roster"];
+/** 右栏可开面板：统一「局内状态」（内含 状态 & MVU 与 登场名录 双 Tab） */
+const RIGHT_OPENABLE: PanelId[] = ["status"];
 
 /**
- * 悬浮窗形态：保留为兜底，但在桌面端所有右侧面板统一走平立分栏，彻底消灭遮挡式弹窗。
+ * 悬浮窗形态：世界线（宽画布分叉图）与 agent 自定义面板统一走可拖拽、可缩放的 FloatWindow。
  */
-const FLOAT_PANELS = new Set<PanelId>([]);
+const FLOAT_PANELS = new Set<PanelId>(["worldline"]);
 /**
- * 悬浮窗形态判据：agent 自建面板走可拖拽、可缩放的 FloatWindow。
+ * 悬浮窗形态判据：世界线与 agent 自建面板走可拖拽、可缩放的 FloatWindow。
  */
 const isFloatPanel = (id: PanelId | AgentPanelId | null): id is PanelId | AgentPanelId =>
 	id != null && (FLOAT_PANELS.has(id as PanelId) || id.startsWith("agent:"));
 
 // 面板名表：用时经 t() 翻（locale 运行时可切）
 const PANEL_LABEL: Record<PanelId, string> = {
-	sessions: "会话", // i18n-ignore
 	worldline: "世界线", // i18n-ignore
 	connect: "模型设置", // i18n-ignore
 	preset: "提示词", // i18n-ignore
-	presets: "预设库", // i18n-ignore
-	skills: "技能", // i18n-ignore
+	skills: "全局技能库", // i18n-ignore
 	mcp: "MCP", // i18n-ignore
-	project: "项目资产", // i18n-ignore
-	powers: "扩展", // i18n-ignore
 	settings: "设置", // i18n-ignore
 	about: "关于", // i18n-ignore
 	roles: "角色卡", // i18n-ignore
 	persona: "用户角色", // i18n-ignore
-	btw: "助手", // i18n-ignore
 	lorebook: "世界书", // i18n-ignore
-	roster: "登场名录", // i18n-ignore
-	uploads: "资料", // i18n-ignore
 	theme: "主题", // i18n-ignore
-	status: "状态栏", // i18n-ignore
+	status: "局内状态", // i18n-ignore
+	"ws-sessions": "会话管理", // i18n-ignore
+	"ws-story": "故事正文", // i18n-ignore
+	"ws-panels": "局内面板", // i18n-ignore
+	"ws-artifacts": "文档与产物", // i18n-ignore
+	"ws-profile": "角色设定", // i18n-ignore
+	"ws-greetings": "开场白", // i18n-ignore
+	"ws-lore": "世界书", // i18n-ignore
 };
 const panelLabel = (id: PanelId | string | null | undefined): string => (id && id in PANEL_LABEL ? t(PANEL_LABEL[id as PanelId]) : "");
 
 /** 图标承载识别，文字进 tooltip/aria-label */
 const PANEL_ICON: Record<PanelId, (p: { size?: number }) => React.JSX.Element> = {
-	sessions: IconSessions,
 	worldline: IconWorldline,
 	connect: IconModel,
 	preset: IconPreset,
-	presets: IconLibrary,
-	skills: IconSpark,
-	mcp: IconMcp,
-	project: IconFolder,
-	powers: IconPuzzle,
+	skills: IconPuzzle,
+	mcp: IconPuzzle,
 	settings: IconSettings,
 	about: IconInfo,
 	roles: IconCard,
 	persona: IconPersona,
-	btw: IconBot,
 	lorebook: IconLorebook,
-	roster: IconRoster,
-	uploads: IconUploads,
 	theme: IconPalette,
 	status: IconStatus,
+	"ws-sessions": IconSessions,
+	"ws-story": IconBookText,
+	"ws-panels": IconDock,
+	"ws-artifacts": IconBookmark,
+	"ws-profile": IconPersona,
+	"ws-greetings": IconSparkles,
+	"ws-lore": IconLorebook,
 };
 
 function loadPanelPrefs(): { left: PanelId | null; right: PanelId | null; lastSection: PanelId | null } {
@@ -315,6 +345,10 @@ export default function App() {
 	const [conn, setConn] = useState<ConnState>("connecting");
 	const [charName, setCharName] = useState("梨园"); // i18n-ignore：hello 到达前的占位，随即被卡名覆盖
 	const [userName, setUserName] = useState("");
+	const [currentWorkspaceId, setCurrentWorkspaceId] = useState<string | null>(null);
+	const currentWorkspaceIdRef = useRef<string | null>(null);
+	const [sessionScope, setSessionScope] = useState<"workspace" | "global">("workspace");
+	const sessionScopeRef = useRef<"workspace" | "global">("workspace");
 	/** 对话头像：角色卡 PNG / 当前用户身份 */
 	const [charAvatarUrl, setCharAvatarUrl] = useState<string | null>(null);
 	const [userAvatarUrl, setUserAvatarUrl] = useState<string | null>(null);
@@ -349,8 +383,13 @@ export default function App() {
 	});
 	const pagesRef = useRef<HTMLDivElement | null>(null);
 	const storyDragRef = useRef(false);
-	/** 讨论区检查点卡片点击 → 稿子视图历史里展开它 */
-	const [storyFocus, setStoryFocus] = useState<{ file?: string; checkpointId?: string; tick: number } | null>(null);
+	/** 讨论区检查点卡片点击 → 优先定位新章正文，或历史 diff */
+	const [storyFocus, setStoryFocus] = useState<{ file?: string; checkpointId?: string; openHistory?: boolean; tick: number } | null>(null);
+	/** 移动端写作模式：在讨论页时收到新章写盘提示点 */
+	const [hasUnreadStoryUpdate, setHasUnreadStoryUpdate] = useState(false);
+	/** 扮演模式中止/异常未落盘时的残稿（显示在 StoryPane 末尾，绝不蒸发） */
+	const [rpLeftover, setRpLeftover] = useState<StoryRoleplayLeftover | null>(null);
+	const pendingRpUserRef = useRef<string | undefined>(undefined);
 	const [chatTocOpen, setChatTocOpen] = useState(false);
 	const [toolNote, setToolNote] = useState<string | null>(null);
 	/** 压缩进行中（引擎 compaction 帧驱动）：常驻到结束，含开始时刻做计时 */
@@ -372,9 +411,6 @@ export default function App() {
 	const [updateModalOpen, setUpdateModalOpen] = useState(false);
 	const [updateToastDismissed, setUpdateToastDismissed] = useState(false);
 	const updateErrRef = useRef<string | null>(null);
-	// 顶栏「新建」：点击出两项（新建项目 / 新建对话，2026-09-14 用户点名——一般先建项目）
-	const [newMenuOpen, setNewMenuOpen] = useState(false);
-	const [namingProject, setNamingProject] = useState<false | { mode: "roleplay" | "agent"; cardPath?: string }>(false);
 	// 顶栏右上角「用户角色」快速切换气泡
 	const [personaMenuOpen, setPersonaMenuOpen] = useState(false);
 	const [personaStore, setPersonaStore] = useState<PersonasResponse | null>(null);
@@ -395,15 +431,6 @@ export default function App() {
 	 * 前端先发 `/note`（多条＝一个命令多行）再发动作；不进入剧情历史，用完即清。
 	 */
 	const [noteRows, setNoteRows] = useState<string[]>([]);
-	const [btwProfile, setBtwProfile] = useState<{ name: string; avatar?: string; bust: number }>(() => ({
-		name: t("助手"),
-		bust: 0,
-	}));
-	const [btwMessages, setBtwMessages] = useState<WireBtwMsg[]>([]);
-	const [btwStreaming, setBtwStreaming] = useState(false);
-	const [btwCardCollapsed, setBtwCardCollapsed] = useState(false);
-	const [btwEditingTurn, setBtwEditingTurn] = useState<number | null>(null);
-	const [btwEditDraft, setBtwEditDraft] = useState("");
 	const [sessions, setSessions] = useState<WireSessionInfo[] | null>(null);
 	/** 两层布局的子项目清单（null＝老布局/未下发 ⇒ 面板回落扁平列表） */
 	const [chats, setChats] = useState<WireChatInfo[] | null>(null);
@@ -412,8 +439,8 @@ export default function App() {
 	const [stats, setStats] = useState<WireStats | null>(null);
 	const [warnings, setWarnings] = useState<WarnEntry[]>([]);
 	const [bellOpen, setBellOpen] = useState(false);
-	// 决策门禁（Phase 4 柱 1）：当前挂起的选择卡（live 交互；应答后收敛，留痕由重放消息渲染）
-	const [activeChoice, setActiveChoice] = useState<{ id: string; question: string; options: string[]; placeholder?: string } | null>(null);
+	// 决策门禁（支持多题与单/多选）：当前挂起的选择卡（live 交互；应答后收敛，留痕由时间线原地渲染）
+	const [activeChoice, setActiveChoice] = useState<WireChoice | null>(null);
 	/** agent 请求页面渲染创作稿（card_preview 帧）：可见地跑一次并回报 */
 	const [previewRequest, setPreviewRequest] = useState<CardPreviewRequestFrame | null>(null);
 	// agent 自建面板（柱 2）：server 推送的活跃面板全量（页签序）；入口在面板坞，展开到左栏
@@ -429,6 +456,22 @@ export default function App() {
 			return true;
 		}
 	});
+	const [sidebarDomain, setSidebarDomain] = useState<"workspace" | "global">(() => {
+		try {
+			const saved = localStorage.getItem("liyuan.sidebarDomain");
+			return saved === "workspace" ? "workspace" : "global";
+		} catch {
+			return "global";
+		}
+	});
+	const switchSidebarDomain = useCallback((next: "workspace" | "global") => {
+		setSidebarDomain(next);
+		try {
+			localStorage.setItem("liyuan.sidebarDomain", next);
+		} catch {
+			/* ignore */
+		}
+	}, []);
 	const [leftPanel, setLeftPanel] = useState<PanelId | AgentPanelId | null>(initialPanels.left);
 	const [rightPanel, setRightPanel] = useState<PanelId | AgentPanelId | null>(initialPanels.right);
 	/** 悬浮窗当前显示的面板（与左右栏并列的第三种形态，同时只开一个） */
@@ -439,15 +482,11 @@ export default function App() {
 	const [connectEditorTarget, setConnectEditorTarget] = useState<ConnectEditTarget | null>(null);
 	const [presetEditorTarget, setPresetEditorTarget] = useState<PresetEditTarget | null>(null);
 	const sidebarBeforeStudioRef = useRef<boolean | null>(null);
-		const [centerLoreDetail, setCenterLoreDetail] = useState<{ entry: LoreEntryView; scopePath: string; bookName?: string } | null>(null);
-		const [centerDenylist, setCenterDenylist] = useState(false);
-		const [centerChatAsset, setCenterChatAsset] = useState<ChatAssetTarget | null>(null);
-		const [fsSelection, setFsSelection] = useState<FsSelection | null>(null);
-		const [projectViewerSelection, setProjectViewerSelection] = useState<FsSelection | null>(null);
-		const [panelsFolderOpen, setPanelsFolderOpen] = useState(true);
-		const [panelBusy, setPanelBusy] = useState(false);
-		const panelImportRef = useRef<HTMLInputElement>(null);
-		const [chatAssetTick, setChatAssetTick] = useState(0);
+	const [centerDenylist, setCenterDenylist] = useState(false);
+	const [fsSelection, setFsSelection] = useState<FsSelection | null>(null);
+	const [wsDrawerDetail, setWsDrawerDetail] = useState<WorkspaceDrawerDetail | null>(null);
+	const [panelBusy, setPanelBusy] = useState(false);
+	const [chatAssetTick, setChatAssetTick] = useState(0);
 	const [dark, setDark] = useState(() => getTheme() === "dark");
 	useEffect(() => {
 		const handler = (e: Event) => {
@@ -498,8 +537,11 @@ export default function App() {
 	 * 传 null 即回到对话舞台；手机上选中板块后自动收起左侧导航抽屉。
 	 */
 	const openLeft = useCallback((next: PanelId | AgentPanelId | null) => {
-		setCenterChatAsset(null);
+		if (next !== leftPanel && presetEditorTarget && !confirmDiscardPromptEditor()) {
+			return;
+		}
 		setFsSelection(null);
+		setCenterDenylist(false);
 		if (next !== "roles") {
 			setCardEditorTarget(null);
 			setCardDirectMode(false);
@@ -507,22 +549,15 @@ export default function App() {
 			setStudioFromList(false);
 		}
 		if (next !== "connect") setConnectEditorTarget(null);
-		if (next !== leftPanel) setPresetEditorTarget(null);
+		if (next !== leftPanel) {
+			setPresetEditorTarget(null);
+			setWsDrawerDetail(null);
+		}
 		if (next !== "persona") {
 			setPersonaEditorTarget(null);
-			setPersonaDirectMode(false);
-		}
-		if (next !== "btw") {
-			setBtwEditorTarget(null);
-			setBtwDirectMode(false);
 		}
 		if (next !== "lorebook") {
 			setLoreEditorTarget(null);
-			setLoreDirectMode(false);
-			setCenterLoreDetail(null);
-		}
-		if (next !== "project") {
-			setProjectViewerSelection(null);
 		}
 		if (isFloatPanel(next)) {
 			setFloatPanel(next);
@@ -537,7 +572,7 @@ export default function App() {
 			}
 		}
 		setLeftPanel(next);
-	}, [leftPanel, restoreSidebarFromStudio]);
+	}, [leftPanel, presetEditorTarget, restoreSidebarFromStudio]);
 	/** 开右栏：收起中间展开面板，避免四栏挤压；悬浮形态面板改道 FloatWindow */
 	const openRight = useCallback((next: PanelId | AgentPanelId | null) => {
 		if (isFloatPanel(next)) {
@@ -545,11 +580,18 @@ export default function App() {
 			return;
 		}
 		if (next !== null) {
+			if (leftPanelRef.current && !confirmDiscardPromptEditor()) return;
 			restoreSidebarFromStudio();
 			setLeftPanel(null);
-			setCenterChatAsset(null);
 			setFsSelection(null);
-			setProjectViewerSelection(null);
+			setCenterDenylist(false);
+			setWsDrawerDetail(null);
+			setPresetEditorTarget(null);
+			setCardEditorTarget(null);
+			setCardDirectMode(false);
+			setConnectEditorTarget(null);
+			setPersonaEditorTarget(null);
+			setLoreEditorTarget(null);
 		}
 		setRightPanel(next);
 	}, [restoreSidebarFromStudio]);
@@ -580,9 +622,7 @@ export default function App() {
 			}
 			setSidebarOpen(false);
 			setRightPanel(null);
-			setCenterChatAsset(null);
 			setFsSelection(null);
-			setProjectViewerSelection(null);
 			setStudioFromList(fromList);
 			if (cardPath) {
 				setStudioCardPath(cardPath);
@@ -643,129 +683,26 @@ export default function App() {
 		},
 		[leftPanel, studioOpen, cardDirectMode, cardEditorTarget, openLeft],
 	);
-	/** 用户角色独立板块（对齐模型设置的展示栏 + 右扩配置副栏；文件浏览器点具体角色时 directMode=true 跳过展示栏；再点同项关闭） */
+	/** 用户角色独立板块（展示栏 + 右扩配置副栏；再点同项关闭） */
 	const [personaEditorTarget, setPersonaEditorTarget] = useState<PersonaEditTarget | null>(null);
-	const [personaDirectMode, setPersonaDirectMode] = useState(false);
-	const openPersonaOverview = useCallback(
-		(opts?: { create?: boolean }) => {
-			if (opts?.create) {
-				if (leftPanel === "persona" && personaDirectMode && personaEditorTarget?.kind === "new") {
-					openLeft(null);
-					return;
-				}
-				setPersonaDirectMode(true);
-				setPersonaEditorTarget({ kind: "new" });
-				openLeft("persona");
-				return;
-			}
-			if (leftPanel === "persona" && !personaDirectMode) {
-				openLeft(null);
-				return;
-			}
-			setPersonaDirectMode(false);
-			setPersonaEditorTarget(null);
-			openLeft("persona");
-		},
-		[leftPanel, personaDirectMode, personaEditorTarget, openLeft],
-	);
-	const openPersonaDetail = useCallback(
-		(id: string) => {
-			if (
-				leftPanel === "persona" &&
-				personaDirectMode &&
-				personaEditorTarget?.kind === "detail" &&
-				personaEditorTarget.id === id
-			) {
-				openLeft(null);
-				return;
-			}
-			setPersonaDirectMode(true);
-			setPersonaEditorTarget({ kind: "detail", id });
-			openLeft("persona");
-		},
-		[leftPanel, personaDirectMode, personaEditorTarget, openLeft],
-	);
-	/** 助手独立板块（与用户角色同款：360px 展示栏 + 右扩 420px 配置副栏；文件浏览器直达跳过展示；再点同项关闭） */
-	const [btwEditorTarget, setBtwEditorTarget] = useState<BtwEditTarget | null>(null);
-	const [btwDirectMode, setBtwDirectMode] = useState(false);
-	const openBtwOverview = useCallback(
-		(opts?: { create?: boolean }) => {
-			if (opts?.create) {
-				if (leftPanel === "btw" && btwDirectMode && btwEditorTarget?.kind === "new-template") {
-					openLeft(null);
-					return;
-				}
-				setBtwDirectMode(true);
-				setBtwEditorTarget({ kind: "new-template" });
-				openLeft("btw");
-				return;
-			}
-			if (leftPanel === "btw" && !btwDirectMode) {
-				openLeft(null);
-				return;
-			}
-			setBtwDirectMode(false);
-			setBtwEditorTarget(null);
-			openLeft("btw");
-		},
-		[leftPanel, btwDirectMode, btwEditorTarget, openLeft],
-	);
-	const openBtwDetail = useCallback(
-		(target: BtwEditTarget) => {
-			if (leftPanel === "btw" && btwDirectMode && isSameBtwTarget(btwEditorTarget, target)) {
-				openLeft(null);
-				return;
-			}
-			setBtwDirectMode(true);
-			setBtwEditorTarget(target);
-			openLeft("btw");
-		},
-		[leftPanel, btwDirectMode, btwEditorTarget, openLeft],
-	);
-	/** 世界书独立板块（360px 世界书目录 + 右扩 420px 单书内容/新建；左栏点具体世界书跳过目录直达 420px；再点关闭） */
+	const openPersonaOverview = useCallback(() => {
+		if (leftPanel === "persona") {
+			openLeft(null);
+			return;
+		}
+		setPersonaEditorTarget(null);
+		openLeft("persona");
+	}, [leftPanel, openLeft]);
+	/** 世界书独立板块（360px 世界书目录 + 右扩 420px 单书内容/新建；再点关闭） */
 	const [loreEditorTarget, setLoreEditorTarget] = useState<LoreEditTarget | null>(null);
-	const [loreDirectMode, setLoreDirectMode] = useState(false);
-	const openLoreOverview = useCallback(
-		(opts?: { create?: boolean }) => {
-			setCenterLoreDetail(null);
-			if (opts?.create) {
-				if (leftPanel === "lorebook" && loreDirectMode && loreEditorTarget?.kind === "new") {
-					openLeft(null);
-					return;
-				}
-				setLoreDirectMode(true);
-				setLoreEditorTarget({ kind: "new" });
-				openLeft("lorebook");
-				return;
-			}
-			if (leftPanel === "lorebook" && !loreDirectMode) {
-				openLeft(null);
-				return;
-			}
-			setLoreDirectMode(false);
-			setLoreEditorTarget(null);
-			openLeft("lorebook");
-		},
-		[leftPanel, loreDirectMode, loreEditorTarget, openLeft],
-	);
-	const openLoreBook = useCallback(
-		(path: string, name?: string) => {
-			setCenterLoreDetail(null);
-			if (
-				leftPanel === "lorebook" &&
-				loreDirectMode &&
-				loreEditorTarget?.kind === "book" &&
-				loreEditorTarget.path === path
-			) {
-				openLeft(null);
-				return;
-			}
-			setLoreDirectMode(true);
-			setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) });
-			openLeft("lorebook");
-		},
-		[leftPanel, loreDirectMode, loreEditorTarget, openLeft],
-	);
+	const openLoreOverview = useCallback(() => {
+		if (leftPanel === "lorebook") {
+			openLeft(null);
+			return;
+		}
+		setLoreEditorTarget(null);
+		openLeft("lorebook");
+	}, [leftPanel, openLeft]);
 	const refreshPersonaStore = useCallback(() => {
 		apiGetCacheClear("/api/personas");
 		const bust = Date.now();
@@ -783,24 +720,7 @@ export default function App() {
 	const [storeOpen, setStoreOpen] = useState(false);
 	const [storeDefaultName, setStoreDefaultName] = useState("");
 	const [ttsBusy, setTtsBusy] = useState(false);
-	/**
-	 * 欢迎区（学 ST）：嵌在聊天流内，不关顶栏/输入框。
-	 * 久未访问启动显示；点品牌强制打开；开会话/发消息后收起。
-	 */
-	const [welcome, setWelcome] = useState(() => shouldShowHomeOnBoot());
-
-	const dismissWelcome = useCallback(() => {
-		setWelcome(false);
-		setAtHome(false); // 进入对话：刷新可续聊
-		touchVisit();
-	}, []);
-
-	const showWelcome = useCallback(() => {
-		setWelcome(true);
-		setAtHome(true); // 主动回主页：刷新仍停主页，不再被短间隔续聊
-		setSessions(null);
-		setChats(null);
-	}, []);
+	const [overviewReturnTick, setOverviewReturnTick] = useState(0);
 
 	const openStoreModal = useCallback(() => {
 		const d = new Date();
@@ -811,6 +731,8 @@ export default function App() {
 
 	// 面板刷新（横切基建）：agentTick 每轮 agent 结束递增（watchAgent 面板自动重拉）
 	const [agentTick, setAgentTick] = useState(0);
+	/** 各面板定向手动刷新计数：点右上角刷新只递增当前面板 id，不误伤其他保活面板 */
+	const [panelManualTicks, setPanelManualTicks] = useState<Record<string, number>>({});
 	/**
 	 * 面板保活：ST 式「打开过就缓存」。关闭侧栏只隐藏 DOM，不卸载，
 	 * 再开时不重复「读取中…」；每侧最多保留 5 个最近打开的面板。
@@ -840,7 +762,6 @@ export default function App() {
 	// onFrame 闭包内读最新面板/左栏选择（useCallback 依赖冻结，走 ref 防陈旧）
 	const agentPanelsRef = useRef<RpPanel[]>([]);
 	const leftPanelRef = useRef<PanelId | AgentPanelId | null>(initialPanels.left);
-	const welcomeRef = useRef(false);
 	/** 在 onFrame 里发 WS（useWire 后于 onFrame 定义，走 ref） */
 	const sendRef = useRef<(frame: import("./wire.ts").ClientFrame) => void>(() => {});
 	const toastSeq = useRef(0);
@@ -981,19 +902,10 @@ export default function App() {
 			callLiyuanScriptApi<{ data?: Record<string, unknown> }>("data.read", { scope: "preset" }),
 			callLiyuanScriptApi<{ data?: Record<string, unknown> }>("data.read", { scope: "character" }),
 			callLiyuanScriptApi<{ mounted?: Array<{ name?: string; path?: string }>; available?: Array<{ name?: string; path?: string }> }>("lorebooks.list", {}),
-			callLiyuanScriptApi<{ active?: string | null; presets?: Array<{ file?: string; name?: string }> }>("preset.list", {}),
-			callLiyuanScriptApi<{ name?: string; dirty?: boolean; raw?: Record<string, unknown> }>("preset.get", { includeRaw: true }),
+			callLiyuanScriptApi<{ active?: string | null; presets?: Array<{ id?: string; name?: string }> }>("preset.list", {}),
+			callLiyuanScriptApi<{ name?: string }>("preset.get", {}),
 		]).then(([chatEnv, msgEnv, globalEnv, presetVarEnv, charVarEnv, lbEnv, presetListEnv, presetGetEnv]) => {
 			if (seq !== runtimeFetchSeqRef.current) return;
-			const pRaw = presetGetEnv.ok && presetGetEnv.result?.raw && typeof presetGetEnv.result.raw === "object"
-				? presetGetEnv.result.raw
-				: null;
-			const pExtVars = (() => {
-				const ext = pRaw?.extensions as Record<string, unknown> | undefined;
-				const th = (ext?.tavern_helper ?? ext?.TavernHelper) as Record<string, unknown> | undefined;
-				const v = th?.variables;
-				return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-			})();
 			const serverPresetVars =
 				presetVarEnv.ok && presetVarEnv.result?.data && typeof presetVarEnv.result.data === "object"
 					? presetVarEnv.result.data
@@ -1003,7 +915,7 @@ export default function App() {
 				messages: msgEnv.ok && msgEnv.result?.data && typeof msgEnv.result.data === "object" ? msgEnv.result.data : {},
 				global: globalEnv.ok && globalEnv.result?.data && typeof globalEnv.result.data === "object" ? globalEnv.result.data : {},
 				character: charVarEnv.ok && charVarEnv.result?.data && typeof charVarEnv.result.data === "object" ? charVarEnv.result.data : {},
-				preset: { ...pExtVars, ...serverPresetVars },
+				preset: { ...serverPresetVars },
 			});
 			const pName = presetGetEnv.ok && typeof presetGetEnv.result?.name === "string"
 				? presetGetEnv.result.name
@@ -1016,8 +928,8 @@ export default function App() {
 			setLoadedPreset({
 				name: pName,
 				names: pNames,
-				raw: pRaw,
-				dirty: presetGetEnv.ok ? presetGetEnv.result?.dirty === true : false,
+				raw: null,
+				dirty: false,
 				fetched: true,
 			});
 			if (lastPresetNameRef.current !== undefined && lastPresetNameRef.current !== pName) {
@@ -1041,9 +953,14 @@ export default function App() {
 		});
 	}, [charName]);
 
+	const currentSessionId = useMemo(() => sessions?.find((s) => s.current)?.id ?? "", [sessions]);
+	const lastRuntimeRefreshKeyRef = useRef<string>("");
 	useEffect(() => {
+		const key = `${currentSessionId}|${charName}`;
+		if (lastRuntimeRefreshKeyRef.current === key) return;
+		lastRuntimeRefreshKeyRef.current = key;
 		refreshRuntimePresetAndVars(charName);
-	}, [sessions, charName, refreshRuntimePresetAndVars]);
+	}, [currentSessionId, charName, refreshRuntimePresetAndVars]);
 
 	useEffect(() => {
 		const currentSession = sessions?.find((s) => s.current);
@@ -1088,19 +1005,6 @@ export default function App() {
 		return stopSync;
 	}, [messages, charName, userName, conversationMode, busy, sessions, loadedScriptVars, loadedPreset, loadedWorldbooks, cardGreetings, cardGreetingIndex, runtimePresetReady]);
 
-	useEffect(() => {
-		welcomeRef.current = welcome;
-		if (!welcome) return;
-		// 回主页：滚到欢迎区最顶（两帧后布局已换，避免停在对话流原滚动位）
-		const id1 = requestAnimationFrame(() => {
-			requestAnimationFrame(() => {
-				const el = listRef.current;
-				if (el) el.scrollTop = 0;
-			});
-		});
-		return () => cancelAnimationFrame(id1);
-	}, [welcome]);
-
 	const pushToast = useCallback((level: Toast["level"], text: string) => {
 		const id = ++toastSeq.current;
 		setToasts((ts) => [...ts, { id, level, text }]);
@@ -1109,23 +1013,74 @@ export default function App() {
 		}, TOAST_TTL_MS[level]);
 	}, []);
 
+	/** 一档卡皮肤：显示向规则（启用且有规则时注入对话流） */
+	const [cardSkin, setCardSkin] = useState<SkinProp | null>(null);
+
 	/**
-	 * agent 模式的稿子：hello 只带目录，正文按「目录指纹」变化才拉一次 GET /api/story（gzip）。
-	 * 指纹＝文件名:字数:mtime 序列——写/改/改名/恢复都会改它；纯讨论一轮不变，零请求。
+	 * 统一正文目录（story/*.md）：hello 只带目录，正文按「目录指纹 + 扮演元数据指纹」变化才拉一次 GET /api/story（gzip）。
+	 * V3 工作区扮演与写作两模式共用同一批 story/*.md；纯讨论一轮不变，零多余请求。
 	 */
 	const storyKey = storyOutline ? storyOutline.map((f) => `${f.name}:${f.chars}:${f.mtime}`).join("|") : null;
+	const latestNarrativeMsg = useMemo(() => {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			if (messages[i]?.channel === "narrative") return messages[i];
+		}
+		return null;
+	}, [messages]);
+	const latestGreetingMsg = useMemo(() => messages.find((m) => m.channel === "greeting") ?? null, [messages]);
+	const storyMetaSig =
+		conversationMode === "roleplay"
+			? `${messages.length}:${latestNarrativeMsg?.swipe?.index ?? -1}:${latestNarrativeMsg?.swipe?.total ?? 0}:${latestGreetingMsg?.greetingPick?.index ?? -1}:${latestGreetingMsg?.greetingPick?.total ?? 0}:${cardSkin ? 1 : 0}`
+			: `agent:${cardSkin ? 1 : 0}`;
+	const prevStoryScopeRef = useRef<{ wsId: string | null; mode: ConversationMode; key: string | null }>({
+		wsId: currentWorkspaceId,
+		mode: conversationMode,
+		key: storyKey,
+	});
 	useEffect(() => {
+		const prev = prevStoryScopeRef.current;
+		const scopeOrKeyChanged =
+			prev.wsId !== currentWorkspaceId || prev.mode !== conversationMode || prev.key !== storyKey;
+		prevStoryScopeRef.current = { wsId: currentWorkspaceId, mode: conversationMode, key: storyKey };
+		if (scopeOrKeyChanged) {
+			setRpLeftover(null);
+		}
 		if (storyKey === null) { setStoryFiles(null); return; }
 		if (storyKey === "") { setStoryFiles([]); return; }
 		let live = true;
 		void apiGet<{ files: StoryFileView[] }>("/api/story", { bypassCache: true })
-			.then((r) => { if (live) setStoryFiles(r.files); })
+			.then((r) => {
+				if (!live) return;
+				setStoryFiles(r.files);
+				if (scopeOrKeyChanged) setRpLeftover(null);
+			})
 			.catch((e) => { if (live) pushToast("warning", t("读取正文失败：{err}", { err: e instanceof Error ? e.message : String(e) })); });
 		return () => { live = false; };
-	}, [storyKey, pushToast]);
+	}, [currentWorkspaceId, storyKey, storyMetaSig, conversationMode, pushToast]);
+
+	const prevStoryKeyForBadgeRef = useRef<string | null>(null);
+	useEffect(() => {
+		if (conversationMode !== "agent") {
+			setHasUnreadStoryUpdate(false);
+			prevStoryKeyForBadgeRef.current = storyKey;
+			return;
+		}
+		const prev = prevStoryKeyForBadgeRef.current;
+		prevStoryKeyForBadgeRef.current = storyKey;
+		if (prev !== null && storyKey && storyKey !== prev && storyTab !== "story") {
+			setHasUnreadStoryUpdate(true);
+		}
+	}, [storyKey, conversationMode, storyTab]);
+	useEffect(() => {
+		if (storyTab === "story") setHasUnreadStoryUpdate(false);
+	}, [storyTab]);
 
 	const loadStoryDiff = useCallback(
-		(id: string) => apiGet<{ files: StoryDiffFile[] }>(`/api/story/diff?checkpoint=${encodeURIComponent(id)}`, { bypassCache: true }).then((r) => r.files),
+		(id: string, scope?: "story" | "card" | "all") => {
+			const qs = new URLSearchParams({ checkpoint: id });
+			if (scope) qs.set("scope", scope);
+			return apiGet<{ files: StoryDiffFile[] }>(`/api/story/diff?${qs.toString()}`, { bypassCache: true }).then((r) => r.files);
+		},
 		[],
 	);
 
@@ -1243,8 +1198,6 @@ export default function App() {
 		return [...ms, incoming];
 	};
 
-	/** 一档卡皮肤：显示向规则（启用且有规则时注入对话流） */
-	const [cardSkin, setCardSkin] = useState<SkinProp | null>(null);
 	/**
 	 * 作者运行时脚本（页面级）：卡/预设声明的悬浮球等常驻 UI，交 ScriptHost 跑。
 	 * 与 cardSkin 同源同车（cardfront 快照）但各走各的通道——那是「页面上常驻什么」，
@@ -1331,11 +1284,11 @@ export default function App() {
 		[],
 	);
 
-	/** 拉角色卡立绘 + 当前身份头像（hello / 切卡后） */
+	/** 拉角色卡立绘 + 当前身份头像（hello / 切卡后：绕过 180s 内存缓存防服务端切卡/换人设滞留旧图） */
 	const refreshAvatars = useCallback(() => {
 		void (async () => {
 			try {
-				const card = await apiGet<CardResponse>("/api/card");
+				const card = await apiGet<CardResponse>("/api/card", { bypassCache: true });
 				setCardGreetings(Array.isArray(card.greetings) ? card.greetings.map((g) => g.text) : []);
 				setCardGreetingIndex(typeof card.greetingIndex === "number" ? card.greetingIndex : 0);
 				if (card.path && (card.hasCover ?? /\.png$/i.test(card.path))) {
@@ -1350,7 +1303,7 @@ export default function App() {
 				setCharAvatarUrl(null);
 			}
 			try {
-				const pr = await apiGet<PersonasResponse>("/api/personas");
+				const pr = await apiGet<PersonasResponse>("/api/personas", { bypassCache: true });
 				setPersonaStore(pr);
 				const active = pr.personas.find((p) => p.id === pr.activeId);
 				if (active?.avatar) {
@@ -1371,12 +1324,43 @@ export default function App() {
 			switch (frame.type) {
 				case "hello": {
 					syncLocaleFromConfig(frame.uiLanguage);
-					modeRef.current = frame.conversationMode ?? "roleplay";
+					const nextScope: "workspace" | "global" = frame.sessionScope === "global" ? "global" : "workspace";
+					const prevScope = sessionScopeRef.current;
+					sessionScopeRef.current = nextScope;
+					setSessionScope(nextScope);
+					const prevWsId = currentWorkspaceIdRef.current;
+					const nextWsId = nextScope === "global" ? null : (frame.workspaceId ?? null);
+					currentWorkspaceIdRef.current = nextWsId;
+					setCurrentWorkspaceId(nextWsId);
+					if (prevWsId !== nextWsId || prevScope !== nextScope) {
+						apiGetCacheClear("/api/workspaces");
+						apiGetCacheClear("/api/global-sessions");
+						bumpPanelTopic("workspaces");
+					}
+					if (nextScope === "global") {
+						if (leftPanelRef.current && WS_DRAWER_PANELS.includes(leftPanelRef.current as WorkspaceDrawerPanelId)) {
+							setLeftPanel(null);
+						}
+						if (rightPanelRef.current === "status" || rightPanelRef.current?.startsWith("agent:")) {
+							setRightPanel(null);
+						}
+						setFsSelection((cur) => (cur?.scope.kind === "workspace" ? null : cur));
+						setCharAvatarUrl(null);
+					}
+					modeRef.current = nextScope === "global" ? "agent" : (frame.conversationMode ?? "roleplay");
 					setConversationMode(modeRef.current);
 					streamModeRef.current = frame.turnMode ?? modeRef.current;
 					setStreamMode(streamModeRef.current);
-					setStoryOutline(modeRef.current === "agent" ? frame.story?.files ?? [] : null);
-					setStoryCheckpoints(modeRef.current === "agent" ? frame.story?.checkpoints ?? [] : []);
+					setStoryOutline(
+						nextScope === "global"
+							? null
+							: frame.story
+								? frame.story.files
+								: modeRef.current === "agent"
+									? []
+									: null,
+					);
+					setStoryCheckpoints(nextScope === "global" ? [] : (frame.story ? frame.story.checkpoints : []));
 					setCharName(frame.charName);
 					setUserName(frame.userName);
 					// wire timeline → 本地 segments：持久化的时间线在刷新后仍按时序渲染
@@ -1426,43 +1410,83 @@ export default function App() {
 					if (fSel?.startsWith("agent:") && !agentPanelsRef.current.some((p) => agentId(p.name) === fSel)) {
 						setFloatPanel(null);
 					}
-					clearStream();
-					resetSegs();
-					// 切到别的会话：清空会话内数据（同会话的命令后重放则保留）
-					if (sessionIdRef.current !== frame.sessionId) {
+					const sessionChanged = sessionIdRef.current !== frame.sessionId;
+					const sameSessionStreaming = !sessionChanged && frame.streaming === true;
+					const serverLiveSegs: TurnSegment[] =
+						frame.streaming === true
+							? frame.liveTimeline && frame.liveTimeline.length > 0
+								? (structuredClone(frame.liveTimeline) as TurnSegment[])
+								: frame.workspace && !frame.workspace.entryId
+									? workspaceSegments(frame.workspace)
+									: []
+							: [];
+					const timelineWeight = (segs: TurnSegment[]): number =>
+						segs.reduce(
+							(acc, s) =>
+								acc +
+								(s.kind === "tool"
+									? s.activities.length * 100
+									: s.text.length),
+							0,
+						);
+					// 切到别的会话，或当前未处于同会话流式态：清空残留流式与时间线
+					if (!sameSessionStreaming) {
+						clearStream();
+						resetSegs();
+					}
+					if (sessionChanged) {
 						sessionIdRef.current = frame.sessionId;
 						setWarnings([]);
 						setActiveChoice(null);
 						turnActsRef.current = [];
+						setLiveActs([]);
+						apiGetCacheClear("/api/memory");
 						emitCardRuntimeEvent(tavern_events.CHAT_CHANGED, frame.sessionId);
 					}
+					// /store 存档或同会话切换分支不会改变 sessionId，每次 hello 同步均刷新世界线面板
+					apiGetCacheClear("/api/worldline");
+					bumpPanelTopic("worldline");
 					emitCardRuntimeEvent(tavern_events.APP_READY);
 					// 会话树常驻左栏下半区：收到 hello 后同步一次列表与 current 标记
 					sendRef.current({ type: "sessions" });
-						document.title = t("梨园");
-						setDraftWorkspace(frame.workspace);
-						setDraftHistory(undefined);
-						setBusy(frame.streaming === true);
-						if (frame.btw) {
-							setBtwProfile((prev) => ({
-								name: frame.btw!.name || t("助手"),
-								avatar: frame.btw!.avatar,
-								bust: prev.avatar !== frame.btw!.avatar ? Date.now() : prev.bust,
-							}));
-							setBtwStreaming(frame.btw.streaming === true);
-							setBtwMessages(frame.btw.messages ?? []);
-						} else {
-							setBtwStreaming(false);
-							setBtwMessages([]);
+					document.title = t("梨园");
+					setDraftWorkspace(frame.workspace);
+					setDraftHistory(undefined);
+					setBusy(frame.streaming === true);
+					if (frame.streaming === true) {
+						const activeTurnMode = frame.turnMode ?? frame.conversationMode ?? modeRef.current;
+						streamModeRef.current = activeTurnMode;
+						setStreamMode(activeTurnMode);
+					}
+					// 流式中恢复实时思考与工具链：断线重连/F5 刷新直接从服务端 liveTimeline/workspace 补齐，
+					// 且绝不用空数组覆盖同会话里已经收到的本地实时过程。
+					if (
+						frame.streaming === true &&
+						serverLiveSegs.length > 0 &&
+						(!sameSessionStreaming ||
+							turnSegsRef.current.length === 0 ||
+							timelineWeight(serverLiveSegs) >= timelineWeight(turnSegsRef.current))
+					) {
+						setSegs(serverLiveSegs);
+						streamRef.current = serverLiveSegs
+							.filter((s): s is Extract<TurnSegment, { kind: "text" }> => s.kind === "text")
+							.map((s) => s.text)
+							.join("");
+						setStreamText(streamRef.current);
+						streamThinkingRef.current = serverLiveSegs
+							.filter((s): s is Extract<TurnSegment, { kind: "thinking" }> => s.kind === "thinking")
+							.map((s) => s.text)
+							.join("");
+						setStreamThinking(streamThinkingRef.current);
+						const rebuiltActs = serverLiveSegs.flatMap((s) => (s.kind === "tool" ? s.activities : []));
+						if (rebuiltActs.length >= turnActsRef.current.length) {
+							turnActsRef.current = rebuiltActs;
+							setLiveActs(rebuiltActs);
 						}
-						if (frame.streaming && frame.workspace && !frame.workspace.entryId) {
-							const segs = workspaceSegments(frame.workspace);
-							setSegs(segs);
-							streamRef.current = segs.filter((s) => s.kind === "text").map((s) => s.text).join("");
-							setStreamText(streamRef.current);
-						}
-						refreshAvatars();
-						refreshRuntimePresetAndVars(frame.charName);
+					}
+					refreshAvatars();
+					lastRuntimeRefreshKeyRef.current = `${frame.sessionId}|${frame.charName}`;
+					refreshRuntimePresetAndVars(frame.charName);
 					break;
 				}
 				case "message":
@@ -1606,21 +1630,33 @@ export default function App() {
 						apiGetCacheClearForToolNames(
 							turnActsRef.current.flatMap((a) => (a.kind === "tool_start" ? [a.name] : [])),
 						);
+						apiGetCacheClear("/api/worldline");
 						setAgentTick((t) => t + 1);
-						// 中断/异常遗留的半截正文/思维链：并入本轮同一角色泡（不新开泡）
-						const text = streamRef.current;
-						const thinking = streamThinkingRef.current.trim();
+						// 中断/异常遗留的半截正文/思维链：并入本轮同一角色泡（不新开泡）；
+						// 工具执行曾清过 streamRef/streamThinkingRef，故同时从 turnSegsRef 兜底聚合本轮已产出段落
 						const acts = turnActsRef.current;
 						const segs = turnSegsRef.current;
-						if (text.trim() || thinking || wasAborting) {
+						const segText = segs
+							.filter((s): s is { kind: "text"; text: string; draft?: boolean } => s.kind === "text")
+							.map((s) => s.text)
+							.join("\n\n")
+							.trim();
+						const segThinking = segs
+							.filter((s): s is { kind: "thinking"; text: string } => s.kind === "thinking")
+							.map((s) => s.text)
+							.join("\n\n")
+							.trim();
+						const text = streamRef.current.trim() ? streamRef.current : segText;
+						const thinking = streamThinkingRef.current.trim() || segThinking;
+						if (text.trim() || thinking || segs.length > 0 || wasAborting) {
 							resetActs();
 							resetSegs();
 							clearStream();
-							if (text.trim() || thinking) {
+							if (text.trim() || thinking || segs.length > 0) {
 								const leftover: ChatMsg = {
 									channel: streamModeRef.current !== "roleplay" ? "authoring" : "narrative",
 									...(streamModeRef.current !== "roleplay" ? { mode: streamModeRef.current } : {}),
-									// 仅有思维链时也留痕；unfinished 与 resync 的 aborted 稿对齐
+									// 仅有思维链/筹备步骤时也留痕；unfinished 与 resync 的 aborted 稿对齐
 									text: text.trim() ? text : t("（正文未流出，见思维链）"),
 									...(thinking ? { thinking } : {}),
 									...(acts.length ? { activities: acts } : {}),
@@ -1628,6 +1664,17 @@ export default function App() {
 									...(wasAborting ? { unfinished: true } : {}),
 								};
 								setMessages((ms) => upsertTurnReply(ms, leftover));
+								if (streamModeRef.current === "roleplay") {
+									setRpLeftover({
+										charName,
+										userName: userName || t("你"),
+										pendingUserText: pendingRpUserRef.current,
+										text: leftover.text,
+										...(thinking ? { thinking } : {}),
+										...(segs.length ? { segments: segs } : {}),
+										liveSkin,
+									});
+								}
 							} else if (wasAborting) {
 								setLiveActs([]);
 							}
@@ -1697,6 +1744,9 @@ export default function App() {
 				case "stats":
 					setStats(frame.stats);
 					break;
+				case "story_checkpoints":
+					setStoryCheckpoints(frame.checkpoints);
+					break;
 				case "compaction":
 					// 压缩起止（自动与手动同一条）：进行中常驻在底部状态栏（带计时），完成给一次提示。
 					// 文案由引擎给（detail），前端不解析 activity 字符串。
@@ -1718,20 +1768,37 @@ export default function App() {
 					setChats(frame.chats ?? null);
 					break;
 				case "choice":
-					// 新的决策询问：弹出 live 选择卡（会话被切换时由 hello 分支清空）
-					setActiveChoice({ id: frame.id, question: frame.question, options: frame.options, placeholder: frame.placeholder });
+					// 新的决策询问：弹出 live 选择卡（支持多题与单/多选；会话被切换时由 hello 分支清空）
+					setActiveChoice({
+						id: frame.id,
+						question: frame.question,
+						options: frame.options,
+						...(frame.questions?.length ? { questions: frame.questions } : {}),
+						...(frame.placeholder ? { placeholder: frame.placeholder } : {}),
+					});
 					break;
 				case "choice_resolved":
 					// 该询问已决（本端/他端应答或超时）：收起 live 卡；留痕由工具结果重放消息承载
 					setActiveChoice((c) => (c && c.id === frame.id ? null : c));
 					break;
 				case "card_preview":
-					setPreviewRequest({ id: frame.id, data: frame.data, message: frame.message, variables: frame.variables, wait: frame.wait });
+					setPreviewRequest({
+						id: frame.id,
+						data: frame.data,
+						message: frame.message,
+						variables: frame.variables,
+						wait: frame.wait,
+						...(frame.sourceUsed ? { sourceUsed: frame.sourceUsed } : {}),
+						...(frame.theme ? { theme: frame.theme } : {}),
+						...(frame.viewportWidth !== undefined ? { viewportWidth: frame.viewportWidth } : {}),
+						...(frame.interactions ? { interactions: frame.interactions } : {}),
+						...(frame.capture !== undefined ? { capture: frame.capture } : {}),
+					});
 					break;
 					case "screenshot":
 						void (async () => {
-							const shot = await captureStoryPng(frame.file);
-							try { await apiPost("/api/screenshot/report", { id: frame.id, png: shot?.png ?? "", width: shot?.width ?? 0, height: shot?.height ?? 0, ...(shot ? {} : { note: t("没有可截的正文") }) }); } catch { /* 回报失败：服务端按超时处理 */ }
+							const shot = await captureStoryPng(frame.file, frame.target);
+							try { await apiPost("/api/screenshot/report", { id: frame.id, png: shot?.png ?? "", width: shot?.width ?? 0, height: shot?.height ?? 0, ...(shot ? {} : { note: t("没有可截的画面") }) }); } catch { /* 回报失败：服务端按超时处理 */ }
 						})();
 						break;
 				case "update": {
@@ -1741,56 +1808,39 @@ export default function App() {
 					if (frame.update.phase === "downloading" || frame.update.phase === "ready") setUpdateToastDismissed(false);
 					// 下载失败（downloading→available+error）：临时气泡提示，否则用户不重开弹窗看不到原因
 					if (frame.update.error && frame.update.error !== prevErr) {
-						pushToast("error", t("更新失败：{err}（点主页提示可重试/设镜像）", { err: frame.update.error }));
+						pushToast("error", t("更新失败：{err}（点左栏顶部更新提示可重试/设镜像）", { err: frame.update.error }));
 					}
 					break;
 				}
-				case "btw_user":
-					setBtwCardCollapsed(false);
-					setBtwMessages((ms) => [...ms, { role: "user", text: frame.text }, { role: "assistant", text: "", thinking: "", tools: [] }]);
+				case "cardfront_updated": {
+					const cf = frame.cardfront;
+					setCardSkin(
+						cf.enabled && cf.hasSkin
+							? { rules: cf.rules, charName: cf.charName, userName: cf.userName }
+							: null,
+					);
+					void syncAuthorScripts(cf.scriptManifest, cf.enabled);
+					apiGetCacheClear("/api/cardfront");
+					apiGetCacheClear("/api/workspace");
 					break;
-				case "btw_state":
-					if (frame.state === "start") {
-						setBtwCardCollapsed(false);
-						setBtwStreaming(true);
-					} else if (frame.state === "end") {
-						setBtwStreaming(false);
-						apiGetCacheClear("/api/card");
-						apiGetCacheClear("/api/lorebook");
-						apiGetCacheClear("/api/chats/assets");
-						setAgentTick((x) => x + 1);
-					} else if (frame.state === "clear") {
-						setBtwStreaming(false);
-						setBtwMessages([]);
-						setBtwCardCollapsed(false);
-						setBtwEditingTurn(null);
-					}
+				}
+				case "workspace_meta": {
+					currentWorkspaceIdRef.current = frame.workspaceId;
+					setCurrentWorkspaceId(frame.workspaceId);
+					if (frame.charName) setCharName(frame.charName);
+					if (frame.userName) setUserName(frame.userName);
+					apiGetCacheClear("/api/workspaces");
+					apiGetCacheClear("/api/workspace");
+					bumpPanelTopic("workspaces");
+					setChatAssetTick((n) => n + 1);
 					break;
-				case "btw_sync":
-					setBtwMessages(frame.messages ?? []);
-					if (frame.streaming !== undefined) setBtwStreaming(frame.streaming);
-					setBtwEditingTurn(null);
+				}
+				case "fs_changed": {
+					apiGetCacheClear("/api/fs");
+					apiGetCacheClear("/api/workspace");
+					setChatAssetTick((n) => n + 1);
 					break;
-				case "btw_delta":
-					setBtwMessages((ms) => {
-						if (ms.length === 0) return ms;
-						const last = ms[ms.length - 1]!;
-						if (last.role !== "assistant") return ms;
-						const updated: WireBtwMsg =
-							frame.kind === "text"
-								? { ...last, text: last.text + frame.delta }
-								: { ...last, thinking: `${last.thinking ?? ""}${frame.delta}` };
-						return [...ms.slice(0, -1), updated];
-					});
-					break;
-				case "btw_tool":
-					setBtwMessages((ms) => {
-						if (ms.length === 0) return ms;
-						const last = ms[ms.length - 1]!;
-						if (last.role !== "assistant") return ms;
-						return [...ms.slice(0, -1), { ...last, tools: [...(last.tools ?? []), frame.detail] }];
-					});
-					break;
+				}
 				case "notify":
 					pushToast(frame.level, frame.text);
 					if (frame.level !== "info") {
@@ -1803,7 +1853,7 @@ export default function App() {
 					break;
 			}
 		},
-		[pushToast, refreshAvatars, refreshCardFront, refreshRuntimePresetAndVars],
+		[pushToast, refreshAvatars, refreshCardFront, refreshRuntimePresetAndVars, userName, liveSkin],
 	);
 
 	const ws = useWire(onFrame, setConn);
@@ -1825,15 +1875,19 @@ export default function App() {
 	}, [conn]);
 	sendRef.current = ws.send;
 
-	// 楼层号：只数进入叙事流的消息（user/narrative/greeting；场外问答不占楼层）
+	// 楼层号：叙事流数 user/narrative/greeting；独立会话额外把 agent 助手回复纳入楼层供目录抽屉与导出使用
 	const numbered = useMemo(() => {
 		let floor = 0;
+		const globalMode = sessionScope === "global";
 		return messages.map((msg) => {
-			const counts =
-				msg.mode === undefined && !msg.backstage && (msg.channel === "user" || msg.channel === "narrative" || msg.channel === "greeting");
+			const counts = globalMode
+				? !msg.backstage && (msg.channel === "user" || msg.channel === "authoring" || msg.channel === "narrative")
+				: msg.mode === undefined &&
+					!msg.backstage &&
+					(msg.channel === "user" || msg.channel === "narrative" || msg.channel === "greeting");
 			return { msg, floor: counts ? ++floor : undefined };
 		});
-	}, [messages]);
+	}, [messages, sessionScope]);
 
 	// 戏外轮分组（codex 式）：连续 backstage 消息合成一组，中间步骤折进过程、只露最终报告
 	type RenderBlock =
@@ -1969,11 +2023,20 @@ export default function App() {
 
 	const rewindAgentTurn = useCallback(() => {
 		if (busy) return;
-		const latest = storyCheckpoints && storyCheckpoints.length > 0 ? storyCheckpoints[storyCheckpoints.length - 1] : null;
-		if (latest) {
-			const q = t("文件和讨论一起回退到「{msg}」之前？\n撤销本轮改动，讨论也将回到该轮输入之前。", { msg: latest.message });
+		let latestAgentTurn: WireCheckpoint | null = null;
+		if (storyCheckpoints && storyCheckpoints.length > 0) {
+			for (let i = storyCheckpoints.length - 1; i >= 0; i--) {
+				const cp = storyCheckpoints[i]!;
+				if (cp.turnId && (cp.actor === "agent" || cp.author === "agent")) {
+					latestAgentTurn = cp;
+					break;
+				}
+			}
+		}
+		if (latestAgentTurn) {
+			const q = t("文件和讨论一起回退到「{msg}」之前？\n撤销本轮改动，讨论也将回到该轮输入之前。", { msg: latestAgentTurn.message });
 			if (window.confirm(q)) {
-				ws.send({ type: "story_restore", checkpointId: latest.id, scope: "both" });
+				ws.send({ type: "story_restore", checkpointId: latestAgentTurn.id, scope: "both", repoScope: "all" });
 			}
 			return;
 		}
@@ -1997,94 +2060,34 @@ export default function App() {
 		return true;
 	}, [conversationMode, noteRows, ws]);
 
-	const btwName = btwProfile.name.trim() || t("助手");
-
-	/** 解析输入框是否正以 @助手名（或 /btw）向旁路助手发话；命中返回剥除前缀后的正文 */
-	const parseBtwText = useCallback(
-		(raw: string): string | null => {
-			const s = raw.trimStart();
-			const prefix = `@${btwName}`;
-			if (s.toLowerCase().startsWith(prefix.toLowerCase())) {
-				const rest = s.slice(prefix.length);
-				if (rest === "" || /^\s/.test(rest)) return rest.trim();
-			}
-			const slash = /^\/btw(?:[ \t]+([\s\S]*))?$/i.exec(s);
-			if (slash) return (slash[1] ?? "").trim();
-			return null;
-		},
-		[btwName],
-	);
-
-	const isAddressingBtw = conversationMode === "roleplay" && parseBtwText(input) !== null;
-
 	const send = useCallback(() => {
 		const typed = input.trim();
 		// 附件随消息：路径清单作为尾行附在正文后（这一行即持久记录，重放同路径解析）
 		const attachLine = pending.length > 0 ? buildAttachmentLine(pending.map((p) => p.file)) : "";
 		const text = attachLine ? (typed ? `${typed}\n${attachLine}` : attachLine) : typed;
 		if (!text) return;
-		if (conversationMode === "roleplay") {
-			const btwBody = parseBtwText(text);
-			if (btwBody !== null) {
-				if (!btwBody) {
-					inputRef.current?.focus();
-					return;
-				}
-				const cmdText = /^(clear|close)$/i.test(btwBody)
-					? "/btw clear"
-					: /^(stop|abort)$/i.test(btwBody)
-						? "/btw stop"
-						: `/btw ${btwBody}`;
-				if (!ws.send({ type: "prompt", text: cmdText })) {
-					pushToast("warning", t("连接还没好，内容还在输入框里"));
-					return;
-				}
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
-				setInput("");
-				setPending([]);
-				atBottomRef.current = true;
-				setAtBottom(true);
-				if (inputRef.current) inputRef.current.style.height = "auto";
-				return;
-			}
+		if (/^\/line\s*$/i.test(typed) && pending.length === 0) {
+			toggleRight("worldline");
+			setInput("");
+			setPending([]);
+			return;
+		}
+		if (/^\/store\s*$/i.test(typed) && pending.length === 0) {
+			openStoreModal();
+			setInput("");
+			setPending([]);
+			return;
 		}
 		if (conversationMode === "agent") {
-			const saveMatch = /^\/(?:save|store)(?:\s+(.*))?$/i.exec(typed);
+			const saveMatch = /^\/save(?:\s+(.*))?$/i.exec(typed);
 			if (saveMatch && pending.length === 0) {
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
 				saveAgentCheckpoint(saveMatch[1]);
 				setInput("");
 				setPending([]);
 				return;
 			}
 			if (/^\/(?:restore|back)\s*$/i.test(typed) && pending.length === 0) {
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
 				rewindAgentTurn();
-				setInput("");
-				setPending([]);
-				return;
-			}
-		} else {
-			if (/^\/store\s*$/i.test(typed) && pending.length === 0) {
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
-				openStoreModal();
-				setInput("");
-				setPending([]);
-				return;
-			}
-			if (/^\/line\s*$/i.test(typed) && pending.length === 0) {
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
-				toggleRight("worldline");
 				setInput("");
 				setPending([]);
 				return;
@@ -2125,15 +2128,12 @@ export default function App() {
 			pushToast("warning", t("连接还没好，内容还在输入框里"));
 			return;
 		}
-		setWelcome(false);
-		setAtHome(false);
-		touchVisit();
 		setInput("");
 		setPending([]);
 		atBottomRef.current = true;
 		setAtBottom(true);
 		if (inputRef.current) inputRef.current.style.height = "auto";
-	}, [input, pending, ws, openStoreModal, pushToast, toggleRight, conversationMode, saveAgentCheckpoint, rewindAgentTurn, sendNotes, parseBtwText, collectLiyuanInjections]);
+	}, [input, pending, ws, openStoreModal, pushToast, toggleRight, conversationMode, saveAgentCheckpoint, rewindAgentTurn, sendNotes, collectLiyuanInjections]);
 
 
 	// 卡 HTML（如 某卡 开场表单）调用 triggerSlash(`/send …|/trigger`)
@@ -2145,8 +2145,6 @@ export default function App() {
 	useEffect(() => {
 		registerTavernChatBridge({
 			setInput: (text) => {
-				setWelcome(false);
-				setAtHome(false);
 				setInput(text);
 				// 焦点到输入框，便于用户确认
 				requestAnimationFrame(() => {
@@ -2172,9 +2170,6 @@ export default function App() {
 					pushToast("warning", t("没有可发送的内容"));
 					return;
 				}
-				setWelcome(false);
-				setAtHome(false);
-				touchVisit();
 				const runtimeInjections = collectLiyuanInjections();
 				ws.send({ type: "prompt", text: body, ...(runtimeInjections ? { runtimeInjections } : {}) });
 				setInput("");
@@ -2360,21 +2355,6 @@ export default function App() {
 		return activeCommands.filter((c) => c.name.startsWith(m[1]));
 	}, [input, activeCommands, cmdDismissed]);
 
-	/** 输入 @ 时弹出 @助手名 补全条（仅扮演模式） */
-	const showBtwMentionPop = useMemo(() => {
-		if (conversationMode !== "roleplay" || cmdDismissed) return false;
-		const m = /^@([^\s@]*)$/.exec(input);
-		if (!m) return false;
-		const q = (m[1] ?? "").toLowerCase();
-		return !q || btwName.toLowerCase().startsWith(q);
-	}, [conversationMode, cmdDismissed, input, btwName]);
-
-	const completeBtwMention = useCallback(() => {
-		setInput(`@${btwName} `);
-		setCmdIndex(0);
-		inputRef.current?.focus();
-	}, [btwName]);
-
 	const argHint = useMemo(() => {
 		const m = /^\/(\w+)\s/.exec(input);
 		if (!m || !activeCommands.length) return null;
@@ -2407,82 +2387,151 @@ export default function App() {
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- ws.send 稳定；sessions 变 null 时要重拉
 	}, [conn, sessions]);
 
-	// 访问时间：未在欢迎态时心跳 + 离开页写入（久未访问 → 下次欢迎）
+	const enterWorkspaceView = useCallback(
+		(wsId: string) => {
+			if (presetEditorTarget && !confirmDiscardPromptEditor()) return;
+			restoreSidebarFromStudio();
+			sessionScopeRef.current = "workspace";
+			setSessionScope("workspace");
+			currentWorkspaceIdRef.current = wsId;
+			setCurrentWorkspaceId(wsId);
+			switchSidebarDomain("workspace");
+			bumpPanelTopic("workspaces");
+			bumpWatchPanels();
+			setLeftPanel(null);
+			setCardEditorTarget(null);
+			setCardDirectMode(false);
+			setPresetEditorTarget(null);
+			setConnectEditorTarget(null);
+			setPersonaEditorTarget(null);
+			setLoreEditorTarget(null);
+			setRightPanel(null);
+			setFloatPanel(null);
+			setFsSelection(null);
+			setWsDrawerDetail(null);
+			setCenterDenylist(false);
+			setChatTocOpen(false);
+			setNoteRows([]);
+			setStoryFocus(null);
+			if (mobileRef.current) setSidebarOpen(false);
+		},
+		[presetEditorTarget, restoreSidebarFromStudio, switchSidebarDomain],
+	);
+
+	// 顶层统一 Escape 退出栈：按气泡菜单 → 弹窗 → 浮窗 → L3 副面板 → L2 中栏/右栏/目录 → 移动端侧栏依次关闭
 	useEffect(() => {
-		if (welcome) return;
-		touchVisit();
-		const onLeave = () => touchVisit();
-		const onVis = () => {
-			if (document.visibilityState === "hidden") onLeave();
+		const onGlobalEsc = (e: KeyboardEvent) => {
+			if (e.key !== "Escape" || e.defaultPrevented) return;
+			const el = e.target as HTMLElement | null;
+			const tag = el?.tagName;
+			if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
+			if (personaMenuOpen || bellOpen) {
+				e.preventDefault();
+				setPersonaMenuOpen(false);
+				setBellOpen(false);
+				return;
+			}
+			if (storeOpen) {
+				e.preventDefault();
+				setStoreOpen(false);
+				return;
+			}
+			if (floatPanel) {
+				e.preventDefault();
+				setFloatPanel(null);
+				return;
+			}
+			if (cardEditorTarget) {
+				e.preventDefault();
+				setCardEditorTarget(null);
+				return;
+			}
+			if (connectEditorTarget) {
+				e.preventDefault();
+				setConnectEditorTarget(null);
+				return;
+			}
+			if (presetEditorTarget) {
+				e.preventDefault();
+				if (confirmDiscardPromptEditor()) setPresetEditorTarget(null);
+				return;
+			}
+			if (personaEditorTarget) {
+				e.preventDefault();
+				setPersonaEditorTarget(null);
+				return;
+			}
+			if (loreEditorTarget) {
+				e.preventDefault();
+				setLoreEditorTarget(null);
+				return;
+			}
+			if (wsDrawerDetail) {
+				e.preventDefault();
+				setWsDrawerDetail(null);
+				return;
+			}
+			if (fsSelection) {
+				e.preventDefault();
+				setFsSelection(null);
+				return;
+			}
+			if (centerDenylist) {
+				e.preventDefault();
+				setCenterDenylist(false);
+				return;
+			}
+			if (leftPanel) {
+				e.preventDefault();
+				openLeft(null);
+				return;
+			}
+			if (rightPanel) {
+				e.preventDefault();
+				setRightPanel(null);
+				return;
+			}
+			if (chatTocOpen) {
+				e.preventDefault();
+				setChatTocOpen(false);
+				return;
+			}
+			if (mobileRef.current && sidebarOpen) {
+				e.preventDefault();
+				setSidebarOpen(false);
+			}
 		};
-		const heartbeat = setInterval(() => touchVisit(), 60_000);
-		window.addEventListener("pagehide", onLeave);
-		document.addEventListener("visibilitychange", onVis);
-		return () => {
-			clearInterval(heartbeat);
-			window.removeEventListener("pagehide", onLeave);
-			document.removeEventListener("visibilitychange", onVis);
-			touchVisit();
-		};
-	}, [welcome]);
+		window.addEventListener("keydown", onGlobalEsc);
+		return () => window.removeEventListener("keydown", onGlobalEsc);
+	}, [
+		personaMenuOpen,
+		bellOpen,
+		storeOpen,
+		floatPanel,
+		cardEditorTarget,
+		connectEditorTarget,
+		presetEditorTarget,
+		personaEditorTarget,
+		loreEditorTarget,
+		wsDrawerDetail,
+		fsSelection,
+		centerDenylist,
+		leftPanel,
+		rightPanel,
+		chatTocOpen,
+		sidebarOpen,
+		openLeft,
+	]);
 
 	const renderPanel = (id: PanelId) => {
 		switch (id) {
-			case "sessions":
-				return (
-					<SessionsPanel
-						sessions={sessions}
-						chats={chats}
-						stats={stats}
-						atHome={welcome}
-						activeAsset={centerChatAsset}
-						assetTick={chatAssetTick}
-						onOpenAsset={(asset) => {
-							setCenterChatAsset(asset);
-							if (asset) {
-								setLeftPanel(null);
-								setRightPanel(null);
-								setStudioOpen(false);
-								if (mobileRef.current) setSidebarOpen(false);
-							}
-						}}
-						onOpen={(path) => {
-							// 橙标当前会话：主页→进对话；对话中再点→回主页
-							const isCur = sessions?.some((s) => s.current && s.path === path);
-							if (isCur) {
-								if (welcome) dismissWelcome();
-								else showWelcome();
-								return;
-							}
-							ws.send({ type: "open", path });
-							dismissWelcome();
-						}}
-						onNew={(name, mode, greeting) => {
-							ws.send({ type: "new", ...(name ? { name } : {}), ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
-							dismissWelcome();
-						}}
-						onNewInChat={(chatId) => {
-							ws.send({ type: "chat_new_session", chatId });
-							dismissWelcome();
-						}}
-						onCompact={() => ws.send({ type: "compact" })}
-						onWorldline={() => {
-							toggleRight("worldline");
-						}}
-						onStore={openStoreModal}
-						onRefresh={() => {
-							// 不 set null：避免整列表「读取中」闪一下（ST 式原地刷新）
-							ws.send({ type: "sessions" });
-						}}
-						toast={pushToast}
-					/>
-				);
 			case "worldline":
 				return (
 					<WorldlinePanel
 						toast={pushToast}
 						runCommand={(text) => ws.send({ type: "prompt", text })}
 						onStore={openStoreModal}
+						streamingBusy={busy}
 					/>
 				);
 			case "connect":
@@ -2496,44 +2545,17 @@ export default function App() {
 			case "preset":
 				return (
 					<PresetPanel
-						section="prompts"
 						toast={pushToast}
+						activeMode={conversationMode === "agent" ? "agent" : "roleplay"}
 						editorTarget={presetEditorTarget}
 						onChangeEditorTarget={setPresetEditorTarget}
-					/>
-				);
-			case "presets":
-				return (
-					<PresetPanel
-						section="library"
-						toast={pushToast}
-						editorTarget={presetEditorTarget}
-						onChangeEditorTarget={setPresetEditorTarget}
+						onOpenSkillLibrary={() => openLeft("skills")}
 					/>
 				);
 			case "skills":
-				return <PowersPanel section="skills" toast={pushToast} />;
+				return <SkillLibrary toast={pushToast} onBackToPresets={() => openLeft("preset")} />;
 			case "mcp":
-				return <PowersPanel section="mcp" toast={pushToast} />;
-			case "project":
-				return (
-					<ProjectAssetsPanel
-						charName={charName}
-						conversationMode={conversationMode}
-						sessions={sessions}
-						chats={chats}
-						activeFile={projectViewerSelection}
-						revisionKey={chatAssetTick + agentTick}
-						busy={busy}
-						onSelectFile={setProjectViewerSelection}
-						onQuoteRef={handleQuoteFsRef}
-						onChanged={() => setChatAssetTick((n) => n + 1)}
-						onOpenCardsOverview={() => openCardOverview()}
-						toast={pushToast}
-					/>
-				);
-			case "powers":
-				return <PowersPanel toast={pushToast} />;
+				return <McpPanel toast={pushToast} />;
 			case "settings":
 				return (
 					<SettingsPanel
@@ -2562,7 +2584,6 @@ export default function App() {
 									onClose={() => openLeft(null)}
 									onApplied={() => {
 										apiGetCacheClear("/api/card");
-										apiGetCacheClear("/api/cards");
 										bumpWatchPanels();
 										setChatAssetTick((n) => n + 1);
 										void refreshCardFront();
@@ -2577,19 +2598,12 @@ export default function App() {
 						<CardHistoryPane
 							target={cardEditorTarget}
 							standalone={true}
-							currentSessionPath={sessions?.find((s) => s.current)?.path ?? null}
+							currentWorkspaceId={currentWorkspaceId}
 							onClose={() => openLeft(null)}
 							onCreated={(path) => setCardEditorTarget({ kind: "history", path })}
 							onOpenStudio={(path) => openStudio(path, { fromList: true })}
-							onSwitchCard={handleSwitchCard}
-							onEnterChat={() => {
-								if (mobileRef.current) openLeft(null);
-								dismissWelcome();
-							}}
-							onOpenSession={handleOpenSession}
-							onNewProject={handleNewProject}
-							onNewSessionInChat={handleNewSessionInChat}
 							onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
+							onWorkspaceSwitched={enterWorkspaceView}
 							toast={pushToast}
 						/>
 					);
@@ -2597,29 +2611,14 @@ export default function App() {
 				return (
 					<CardPanel
 						toast={pushToast}
-						editorTarget={cardEditorTarget}
+						activeTarget={cardEditorTarget}
 						onOpenEditor={setCardEditorTarget}
 						onOpenStudio={(path) => openStudio(path, { fromList: true })}
-						onGoHome={() => {
-							openLeft(null);
-							showWelcome();
-						}}
 						onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
+						onWorkspaceSwitched={enterWorkspaceView}
 					/>
 				);
 			case "persona":
-				if (personaDirectMode && personaEditorTarget) {
-					return (
-						<PersonaEditorPane
-							target={personaEditorTarget}
-							standalone={true}
-							onClose={() => openLeft(null)}
-							onCreated={(id) => setPersonaEditorTarget({ kind: "detail", id })}
-							onPersonasChanged={refreshPersonaStore}
-							toast={pushToast}
-						/>
-					);
-				}
 				return (
 					<PersonaPanel
 						toast={pushToast}
@@ -2628,68 +2627,150 @@ export default function App() {
 						onPersonasChanged={refreshPersonaStore}
 					/>
 				);
-			case "btw":
-				if (btwDirectMode && btwEditorTarget) {
-					return (
-						<BtwEditorPane
-							target={btwEditorTarget}
-							standalone={true}
-							onClose={() => openLeft(null)}
-							onSelectTarget={setBtwEditorTarget}
-							onProfileChange={setBtwProfile}
-							toast={pushToast}
-						/>
-					);
-				}
-				return (
-					<BtwRolePanel
-						toast={pushToast}
-						editorTarget={btwEditorTarget}
-						onOpenEditor={setBtwEditorTarget}
-						onProfileChange={setBtwProfile}
-					/>
-				);
 			case "lorebook":
-				if (loreDirectMode && loreEditorTarget) {
-					return (
-						<LorebookDetailPane
-							target={loreEditorTarget}
-							standalone={true}
-							onClose={() => openLeft(null)}
-							onCreated={(path, name) => setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) })}
-							onOpenEntryDetail={(entry, scopePath, bookName) => setCenterLoreDetail({ entry, scopePath, bookName })}
-							toast={pushToast}
-						/>
-					);
-				}
 				return (
 					<LorebookPanel
 						toast={pushToast}
 						editorTarget={loreEditorTarget}
 						onOpenEditor={(next) => {
-							setCenterLoreDetail(null);
 							setLoreEditorTarget(next);
 						}}
 					/>
 				);
-			case "roster":
-				return <RosterPanel state={worldState} toast={pushToast} />;
 			case "status":
 				return <StatusPanel state={worldState} toast={pushToast} />;
-			case "uploads":
-				return (
-					<UploadsPanel
-						toast={pushToast}
-						onAttach={(u) => {
-							setPending((prev) =>
-								prev.some((x) => x.file === u.file) ? prev : [...prev, { ...toAttachmentView(u.file), size: u.size }],
-							);
-							pushToast("info", t("已附到待发送：{name}", { name: u.name }));
-						}}
-					/>
-				);
 			case "theme":
 				return <ThemePanel toast={pushToast} />;
+			case "ws-sessions":
+				return (
+					<WorkspaceSessionsDrawer
+						workspaceId={currentWorkspaceId}
+						conversationMode={conversationMode === "agent" ? "agent" : "roleplay"}
+						sessions={sessions}
+						worldlineActive={floatPanel === "worldline"}
+						busy={busy}
+						onOpenSession={handleOpenSession}
+						onNewSession={() => void handleNewSessionInChat()}
+						onOpenWorldline={() => {
+							toggleRight("worldline");
+						}}
+						onImportStChat={() => openLeft("ws-artifacts")}
+						onRefreshSessions={() => ws.send({ type: "sessions" })}
+						toast={pushToast}
+					/>
+				);
+			case "ws-story":
+				return (
+					<WorkspaceStoryDrawer
+						workspaceId={currentWorkspaceId}
+						workspaceName={charName}
+						storyOutline={storyOutline}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-story"] ?? 0)}
+						detail={wsDrawerDetail}
+						canOpenInReader={
+							conversationMode === "agent" ||
+							(conversationMode === "roleplay" && Boolean(currentWorkspaceId) && storyOutline !== null)
+						}
+						onSelectDetail={setWsDrawerDetail}
+						onOpenStoryChapter={(fileName) => {
+							openLeft(null);
+							setStoryFocus({ file: fileName, tick: Date.now() });
+							setStoryTab("story");
+						}}
+						onQuoteRef={handleQuoteFsRef}
+						onChanged={() => setChatAssetTick((n) => n + 1)}
+						toast={pushToast}
+					/>
+				);
+			case "ws-panels":
+				return (
+					<WorkspacePanelsDrawer
+						workspaceId={currentWorkspaceId}
+						charName={charName}
+						agentPanels={agentPanels}
+						statusPanelActive={rightPanel === "status"}
+						activeAgentPanelName={activeAgentPanelName}
+						panelBusy={panelBusy}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-panels"] ?? 0)}
+						detail={wsDrawerDetail}
+						onSelectDetail={setWsDrawerDetail}
+						onToggleStatusPanel={() => {
+							toggleRight("status");
+						}}
+						onToggleAgentPanel={(name) => {
+							toggleRight(agentId(name));
+						}}
+						onImportPanelsFile={handleImportPanelsFile}
+						onDeleteAgentPanel={handleDeleteAgentPanel}
+						onChanged={() => setChatAssetTick((n) => n + 1)}
+						toast={pushToast}
+					/>
+				);
+			case "ws-artifacts":
+				return (
+					<WorkspaceArtifactsDrawer
+						workspaceId={currentWorkspaceId}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-artifacts"] ?? 0)}
+						detail={wsDrawerDetail}
+						onSelectDetail={setWsDrawerDetail}
+						onQuoteRef={handleQuoteFsRef}
+						onChanged={() => {
+							setChatAssetTick((n) => n + 1);
+							bumpWatchPanels();
+						}}
+						toast={pushToast}
+					/>
+				);
+			case "ws-profile":
+				return (
+					<WorkspaceProfileDrawer
+						workspaceId={currentWorkspaceId}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-profile"] ?? 0)}
+						detail={wsDrawerDetail}
+						onSelectDetail={setWsDrawerDetail}
+						onOpenCardStudio={() => {
+							if (currentWorkspaceId) openStudio(`cards/${currentWorkspaceId}`, { fromList: false });
+						}}
+						onQuoteRef={handleQuoteFsRef}
+						onChanged={() => {
+							setChatAssetTick((n) => n + 1);
+							apiGetCacheClear("/api/card");
+							apiGetCacheClear("/api/workspaces");
+							bumpWatchPanels();
+						}}
+						toast={pushToast}
+					/>
+				);
+			case "ws-greetings":
+				return (
+					<WorkspaceGreetingsDrawer
+						workspaceId={currentWorkspaceId}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-greetings"] ?? 0)}
+						detail={wsDrawerDetail}
+						onSelectDetail={setWsDrawerDetail}
+						onQuoteRef={handleQuoteFsRef}
+						onChanged={() => {
+							setChatAssetTick((n) => n + 1);
+							apiGetCacheClear("/api/card");
+							refreshAvatars();
+						}}
+						toast={pushToast}
+					/>
+				);
+			case "ws-lore":
+				return (
+					<WorkspaceLoreDrawer
+						workspaceId={currentWorkspaceId}
+						revisionKey={chatAssetTick + agentTick + (panelManualTicks["ws-lore"] ?? 0)}
+						detail={wsDrawerDetail}
+						onSelectDetail={setWsDrawerDetail}
+						onChanged={() => {
+							setChatAssetTick((n) => n + 1);
+							bumpWatchPanels();
+						}}
+						toast={pushToast}
+					/>
+				);
 		}
 	};
 
@@ -2714,7 +2795,69 @@ export default function App() {
 		[pushToast],
 	);
 
-	const leftSidebar = () => (
+	const activeAgentPanelName =
+		floatPanel?.startsWith("agent:")
+			? floatPanel.slice("agent:".length)
+			: rightPanel?.startsWith("agent:")
+				? rightPanel.slice("agent:".length)
+				: null;
+
+	const handleImportPanelsFile = useCallback(
+		async (f: File) => {
+			try {
+				const body: unknown = JSON.parse(await f.text());
+				const r = await apiPost<{ imported: number; names: string[]; errors: string[] }>("/api/panels/import", body);
+				if (r.errors?.length) {
+					pushToast("warning", t("导入完成但有失败：\n{errors}", { errors: r.errors.join("\n") }));
+				}
+				if (r.names?.[0]) {
+					openRight(agentId(r.names[0]));
+				}
+			} catch (err) {
+				pushToast("error", t("导入失败：{err}", { err: err instanceof Error ? err.message : String(err) }));
+			}
+		},
+		[pushToast, openRight],
+	);
+
+	const handleDeleteAgentPanel = useCallback(
+		async (name: string) => {
+			if (panelBusy) return;
+			setPanelBusy(true);
+			try {
+				await apiDelete(`/api/panels?name=${encodeURIComponent(name)}`);
+			} catch (err) {
+				pushToast("error", err instanceof Error ? err.message : String(err));
+			} finally {
+				setPanelBusy(false);
+			}
+		},
+		[panelBusy, pushToast],
+	);
+
+	const leftSidebar = () => {
+		const wsHasActive = Boolean(
+			(leftPanel && WS_DRAWER_PANELS.includes(leftPanel as WorkspaceDrawerPanelId)) ||
+				(leftPanel === "roles" && studioOpen) ||
+				(leftPanel === "roles" && cardDirectMode && cardEditorTarget?.kind === "history") ||
+				fsSelection?.scope.kind === "workspace",
+		);
+		const globalHasActive = Boolean(
+			leftPanel === "connect" ||
+				leftPanel === "preset" ||
+				leftPanel === "skills" ||
+				leftPanel === "mcp" ||
+				(leftPanel === "roles" && !studioOpen && !cardDirectMode) ||
+				leftPanel === "lorebook" ||
+				leftPanel === "persona" ||
+				fsSelection?.scope.kind === "library" ||
+				fsSelection?.scope.kind === "uploads",
+		);
+		const activePersonaName =
+			personaStore?.personas.find((p) => p.id === personaStore.activeId)?.name?.trim() ||
+			userName.trim() ||
+			"";
+		return (
 		<aside
 			className={`side side-left wb-sidebar ${sidebarOpen ? "" : "side-collapsed"}`}
 			aria-hidden={!sidebarOpen}
@@ -2723,266 +2866,126 @@ export default function App() {
 				<button
 					type="button"
 					className="wb-brand-btn"
-					title={t("欢迎页")}
-					aria-label={t("打开欢迎页")}
+					title={t("返回工作区总览")}
+					aria-label={t("返回工作区总览")}
 					onClick={() => {
-						setCenterChatAsset(null);
+						if (!confirmDiscardPromptEditor()) return;
 						setFsSelection(null);
-						setProjectViewerSelection(null);
+						setCenterDenylist(false);
 						setLeftPanel(null);
-						if (welcome) listRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-						else showWelcome();
-						if (mobileRef.current) setSidebarOpen(false);
+						setRightPanel(null);
+						setFloatPanel(null);
+						setChatTocOpen(false);
+						switchSidebarDomain("workspace");
+						setOverviewReturnTick((n) => n + 1);
 					}}
 				>
 					<BrandLogo className="brand-logo" size={24} />
 					<span className="wb-brand-title">{t("梨园")}</span>
 				</button>
-			</div>
-
-			{/* 第一段：纯功能区（模型设置 / 提示词 / 预设库 / 扩展 / 项目资产） + 常态展开「面板」文件夹 */}
-			<nav className="wb-nav" aria-label={t("板块")}>
-				<input
-					ref={panelImportRef}
-					type="file"
-					accept=".json,application/json"
-					hidden
-					onChange={(e) => {
-						const f = e.target.files?.[0];
-						e.target.value = "";
-						if (!f) return;
-						void (async () => {
-							try {
-								const body: unknown = JSON.parse(await f.text());
-								const r = await apiPost<{ imported: number; names: string[]; errors: string[] }>("/api/panels/import", body);
-								if (r.errors?.length) {
-									pushToast("warning", t("导入完成但有失败：\n{errors}", { errors: r.errors.join("\n") }));
-								}
-								if (r.names?.[0]) {
-									if (welcome) dismissWelcome();
-									openRight(agentId(r.names[0]));
-								}
-							} catch (err) {
-								pushToast("error", t("导入失败：{err}", { err: err instanceof Error ? err.message : String(err) }));
-							}
-						})();
+				<UpdateChip
+					update={updateInfo}
+					onClick={() => {
+						if (updateInfo?.phase === "ready") {
+							setUpdateToastDismissed(false);
+						} else {
+							setUpdateModalOpen(true);
+						}
 					}}
 				/>
-				{PRIMARY_NAV_SECTIONS.map((sid) => {
-					const Ic = PANEL_ICON[sid];
-					const active = leftPanel === sid;
-					return (
-						<button
-							key={sid}
-							type="button"
-							className={`wb-nav-item ${active ? "active" : ""}`}
-							onClick={() => openLeft(active ? null : sid)}
-							aria-current={active}
-						>
-							<Ic size={15.5} />
-							<span>{panelLabel(sid)}</span>
-						</button>
-					);
-				})}
+			</div>
 
-				{/* 常态展开的「面板」文件夹（从项目资产重复提拔的高频视图：世界状态 / 世界线 / 登场名录 + 本局自建面板） */}
-				<div className="wb-panels-folder">
-					<div
-						className="wb-panels-head"
-						role="button"
-						tabIndex={0}
-						aria-expanded={panelsFolderOpen}
-						onClick={() => setPanelsFolderOpen((v) => !v)}
-						onKeyDown={(e) => {
-							if (e.key === "Enter" || e.key === " ") {
-								e.preventDefault();
-								setPanelsFolderOpen((v) => !v);
+			{/* 顶部双域切换器：左「全局空间（引擎 + 身份 + 共享仓库）」→ 右「工作区（局部存档）」 */}
+			<div className="v3-domain-bar">
+				<div className="v3-domain-switch" role="tablist" aria-label={t("侧栏视角切换")}>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={sidebarDomain === "global"}
+						className={`v3-domain-tab ${sidebarDomain === "global" ? "active" : ""}`}
+						onClick={() => switchSidebarDomain("global")}
+					>
+						<IconLibrary size={13} />
+						<span>{t("全局空间")}</span>
+						{sidebarDomain !== "global" && globalHasActive && <span className="v3-domain-dot" aria-hidden="true" />}
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={sidebarDomain === "workspace"}
+						className={`v3-domain-tab ${sidebarDomain === "workspace" ? "active" : ""}`}
+						onClick={() => {
+							if (sidebarDomain === "global" && globalHasActive) {
+								if (!confirmDiscardPromptEditor()) return;
+								openLeft(null);
 							}
+							switchSidebarDomain("workspace");
 						}}
 					>
-						<span className="wb-panels-chev">
-							{panelsFolderOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
-						</span>
-						<IconDock size={14} className="wb-panels-ico" />
-						<span className="wb-panels-title">{t("面板")}</span>
-						<span className="wb-panels-acts" onClick={(e) => e.stopPropagation()}>
-							<button
-								type="button"
-								className="wb-panels-mini"
-								title={t("导入面板")}
-								aria-label={t("导入面板")}
-								onClick={() => panelImportRef.current?.click()}
-							>
-								<IconUpload size={11.5} />
-							</button>
-							{agentPanels.length > 0 && (
-								<button
-									type="button"
-									className="wb-panels-mini"
-									title={t("全部导出")}
-									aria-label={t("全部导出")}
-									onClick={() => {
-										const data = {
-											format: "liyuan-panels",
-											version: 1,
-											exported: new Date().toISOString(),
-											card: charName,
-											panels: agentPanels.map(({ name, kind, content }) => ({ name, kind, content })),
-										};
-										const blob = new Blob([JSON.stringify(data, null, "\t")], { type: "application/json" });
-										const a = document.createElement("a");
-										a.href = URL.createObjectURL(blob);
-										a.download = `${charName || "panels"}.liyuan-panels.json`;
-										a.click();
-										URL.revokeObjectURL(a.href);
-									}}
-								>
-									<IconDownload size={11.5} />
-								</button>
-							)}
-						</span>
-					</div>
-					{panelsFolderOpen && (
-						<div className="wb-panels-list">
-							{(
-								[
-									{ id: "status", label: t("世界状态"), Icon: IconStatus },
-									{ id: "worldline", label: t("世界线"), Icon: IconWorldline },
-									{ id: "roster", label: t("登场名录"), Icon: IconRoster },
-								] as Array<{ id: PanelId; label: string; Icon: (p: { size?: number }) => React.JSX.Element }>
-							).map(({ id, label, Icon }) => {
-								const active = rightPanel === id;
-								return (
-									<button
-										key={id}
-										type="button"
-										className={`wb-panel-item ${active ? "active" : ""}`}
-										aria-current={active}
-										onClick={() => {
-											if (welcome) dismissWelcome();
-											toggleRight(id);
-											if (mobileRef.current) setSidebarOpen(false);
-										}}
-									>
-										<Icon size={13.5} />
-										<span className="wb-panel-item-label">{label}</span>
-									</button>
-								);
-							})}
-							{agentPanels.map((p) => {
-								const pid = agentId(p.name);
-								const active = floatPanel === pid || rightPanel === pid;
-								return (
-									<div key={p.name} className={`wb-panel-item-row ${active ? "active" : ""}`}>
-										<button
-											type="button"
-											className={`wb-panel-item ${active ? "active" : ""}`}
-											title={p.name}
-											aria-current={active}
-											onClick={() => {
-												if (welcome) dismissWelcome();
-												toggleRight(pid);
-												if (mobileRef.current) setSidebarOpen(false);
-											}}
-										>
-											<IconDock size={13.5} />
-											<span className="wb-panel-item-label">{p.name}</span>
-											<span className="wb-panel-item-kind">{t(PANEL_KIND_LABEL[p.kind] ?? p.kind)}</span>
-										</button>
-										<span className="wb-panel-item-acts">
-											<button
-												type="button"
-												className="wb-panels-mini"
-												title={t("导出此面板")}
-												aria-label={t("导出此面板")}
-												onClick={() => {
-													const data = {
-														format: "liyuan-panels",
-														version: 1,
-														exported: new Date().toISOString(),
-														card: charName,
-														panels: [{ name: p.name, kind: p.kind, content: p.content }],
-													};
-													const blob = new Blob([JSON.stringify(data, null, "\t")], { type: "application/json" });
-													const a = document.createElement("a");
-													a.href = URL.createObjectURL(blob);
-													a.download = `${p.name}.liyuan-panels.json`;
-													a.click();
-													URL.revokeObjectURL(a.href);
-												}}
-											>
-												<IconDownload size={11} />
-											</button>
-											<ConfirmButton
-												className="wb-panels-mini danger"
-												disabled={panelBusy}
-												title={t("删除此面板")}
-												aria-label={t("删除面板「{name}」", { name: p.name })}
-												confirmText={t("确认")}
-												onConfirm={async () => {
-													if (panelBusy) return;
-													setPanelBusy(true);
-													try {
-														await apiDelete(`/api/panels?name=${encodeURIComponent(p.name)}`);
-													} catch (err) {
-														pushToast("error", err instanceof Error ? err.message : String(err));
-													} finally {
-														setPanelBusy(false);
-													}
-												}}
-											>
-												<IconTrash size={11} />
-											</ConfirmButton>
-										</span>
-									</div>
-								);
-							})}
-						</div>
-					)}
+						<IconFolder size={13} />
+						<span>{t("工作区")}</span>
+						{sidebarDomain !== "workspace" && wsHasActive && <span className="v3-domain-dot" aria-hidden="true" />}
+					</button>
 				</div>
-			</nav>
+			</div>
 
-			{/* 第二段：混合式真实文件浏览器区（用户角色 / 助手 / 角色卡 / 世界书 / 资料） */}
+			{/* 双视角专属主体：一次只呈现当前所选域，各自独享整栏高度 */}
 			<div className="wb-sessions wb-explorer-host">
 				<FileExplorerSidebar
+					domain={sidebarDomain}
+					sessionScope={sessionScope}
+					currentWorkspaceId={currentWorkspaceId}
+					conversationMode={conversationMode === "agent" ? "agent" : "roleplay"}
+					charName={charName}
+					activePersonaName={activePersonaName}
 					sessions={sessions}
-					chats={chats}
-					conversationMode={conversationMode}
 					fsSelection={fsSelection}
 					fsRevision={chatAssetTick + agentTick}
-					btwProfile={btwProfile}
-					personaOverviewOpen={leftPanel === "persona" && !personaDirectMode}
-					viewingPersonaId={
-						leftPanel === "persona" && personaEditorTarget?.kind === "detail"
-							? personaEditorTarget.id
-							: null
-					}
-					btwOverviewOpen={leftPanel === "btw" && !btwDirectMode}
-					viewingBtwTarget={leftPanel === "btw" ? btwEditorTarget : null}
+					agentPanels={agentPanels}
+					panelBusy={panelBusy}
+					statusPanelActive={rightPanel === "status"}
+					activeAgentPanelName={activeAgentPanelName}
+					connectOpen={leftPanel === "connect"}
+					promptsOpen={leftPanel === "preset"}
+					mcpOpen={leftPanel === "mcp"}
+					personaOverviewOpen={leftPanel === "persona"}
 					cardOverviewOpen={leftPanel === "roles" && !studioOpen && !cardDirectMode}
-					viewingCardPath={
-						leftPanel === "roles" && !studioOpen && cardEditorTarget?.kind === "history"
+					studioCardPath={leftPanel === "roles" && studioOpen ? studioCardPath : null}
+					historyCardPath={
+						leftPanel === "roles" && cardDirectMode && cardEditorTarget?.kind === "history"
 							? cardEditorTarget.path
 							: null
 					}
-					studioCardPath={leftPanel === "roles" && studioOpen ? studioCardPath : null}
-					loreOverviewOpen={leftPanel === "lorebook" && !loreDirectMode}
-					viewingLorePath={
-						leftPanel === "lorebook" && loreEditorTarget?.kind === "book"
-							? loreEditorTarget.path
-							: null
-					}
+					loreOverviewOpen={leftPanel === "lorebook"}
+					libSkillsOpen={leftPanel === "skills"}
+					worldlineActive={floatPanel === "worldline"}
+					activeWorkspacePanel={leftPanel}
+					storyCount={storyOutline?.length}
 					busy={busy}
+					onOpenWorkspacePanel={(panelId) => openLeft(leftPanel === panelId ? null : panelId)}
+					onOpenConnect={() => openLeft(leftPanel === "connect" ? null : "connect")}
+					onOpenPrompts={() => openLeft(leftPanel === "preset" ? null : "preset")}
+					onOpenMcp={() => openLeft(leftPanel === "mcp" ? null : "mcp")}
+					onOpenSkillLibrary={() => openLeft(leftPanel === "skills" ? null : "skills")}
 					onOpenPersonaOverview={openPersonaOverview}
-					onOpenPersonaDetail={openPersonaDetail}
-					onPersonasChanged={refreshPersonaStore}
-					onOpenBtwOverview={openBtwOverview}
-					onOpenBtwDetail={openBtwDetail}
 					onOpenCardOverview={openCardOverview}
 					onOpenCardHistory={openCardHistory}
 					onOpenCardStudio={(cardPath) => openStudio(cardPath, { fromList: false })}
 					onOpenLoreOverview={openLoreOverview}
-					onOpenLoreBook={openLoreBook}
+					onOpenWorldline={() => {
+						toggleRight("worldline");
+						if (mobileRef.current) setSidebarOpen(false);
+					}}
+					onToggleStatusPanel={() => {
+						toggleRight("status");
+						if (mobileRef.current) setSidebarOpen(false);
+					}}
+					onToggleAgentPanel={(name) => {
+						toggleRight(agentId(name));
+						if (mobileRef.current) setSidebarOpen(false);
+					}}
+					onImportPanelsFile={handleImportPanelsFile}
+					onDeleteAgentPanel={handleDeleteAgentPanel}
 					onSelectFs={(sel) => {
 						if (!sel) {
 							setFsSelection(null);
@@ -2997,21 +3000,83 @@ export default function App() {
 							setFsSelection(null);
 							return;
 						}
+						if (!confirmDiscardPromptEditor()) return;
+						restoreSidebarFromStudio();
 						setFsSelection(sel);
-						setProjectViewerSelection(null);
+						setCenterDenylist(false);
 						setLeftPanel(null);
-						setCenterChatAsset(null);
 						setRightPanel(null);
-						setStudioOpen(false);
+						setWsDrawerDetail(null);
+						setPresetEditorTarget(null);
 						if (mobileRef.current) setSidebarOpen(false);
 					}}
 					onQuoteRef={handleQuoteFsRef}
 					onOpenSession={handleOpenSession}
-					onNewProject={handleNewProject}
 					onNewSessionInChat={handleNewSessionInChat}
-					onSwitchCard={async (cardPath) => {
-						await handleSwitchCard(cardPath);
+					onSwitchWorkspace={async (wsId) => {
+						if (!confirmDiscardPromptEditor()) return;
+						await switchWorkspaceApi(wsId);
+						enterWorkspaceView(wsId);
+					}}
+					onOpenWorkspaceSession={async (wsId, sessionPath) => {
+						if (!confirmDiscardPromptEditor()) return;
+						await switchWorkspaceApi(wsId, { switchSession: true, sessionPath });
+						enterWorkspaceView(wsId);
+					}}
+					onCreateGlobalSession={async (name) => {
+						if (!confirmDiscardPromptEditor()) return;
+						await createGlobalSessionApi(name);
+						restoreSidebarFromStudio();
+						sessionScopeRef.current = "global";
+						setSessionScope("global");
+						currentWorkspaceIdRef.current = null;
+						setCurrentWorkspaceId(null);
+						apiGetCacheClear("/api/global-sessions");
+						bumpWatchPanels();
 						setLeftPanel(null);
+						setRightPanel(null);
+						setFloatPanel(null);
+						setFsSelection((cur) => (cur?.scope.kind === "workspace" ? null : cur));
+						setWsDrawerDetail(null);
+						setPresetEditorTarget(null);
+						setCenterDenylist(false);
+						setChatTocOpen(false);
+						setNoteRows([]);
+						setStoryFocus(null);
+						if (mobileRef.current) setSidebarOpen(false);
+					}}
+					onOpenGlobalSession={async (path) => {
+						if (!confirmDiscardPromptEditor()) return;
+						await openGlobalSessionApi({ path });
+						restoreSidebarFromStudio();
+						sessionScopeRef.current = "global";
+						setSessionScope("global");
+						currentWorkspaceIdRef.current = null;
+						setCurrentWorkspaceId(null);
+						apiGetCacheClear("/api/global-sessions");
+						bumpWatchPanels();
+						setLeftPanel(null);
+						setRightPanel(null);
+						setFloatPanel(null);
+						setFsSelection((cur) => (cur?.scope.kind === "workspace" ? null : cur));
+						setWsDrawerDetail(null);
+						setPresetEditorTarget(null);
+						setCenterDenylist(false);
+						setChatTocOpen(false);
+						setNoteRows([]);
+						setStoryFocus(null);
+						if (mobileRef.current) setSidebarOpen(false);
+					}}
+					overviewReturnTick={overviewReturnTick}
+					onDeletedWorkspace={(_deletedId, nextWsId) => {
+						currentWorkspaceIdRef.current = nextWsId;
+						setCurrentWorkspaceId(nextWsId);
+						setFsSelection(null);
+						setWsDrawerDetail(null);
+						setCenterDenylist(false);
+						setLeftPanel(null);
+						setRightPanel(null);
+						setFloatPanel(null);
 					}}
 					onRefreshSessions={() => {
 						ws.send({ type: "sessions" });
@@ -3060,7 +3125,8 @@ export default function App() {
 				<LocaleSwitch compact onError={(msg) => pushToast("error", msg)} />
 			</div>
 		</aside>
-	);
+		);
+	};
 
 	/**
 	 * 右侧主工作区的全宽板块视图（当左栏选中某个板块时铺满主工作区；保活 leftKeep 不卸载）
@@ -3081,9 +3147,15 @@ export default function App() {
 		const HeadIcon = agent ? IconDock : PANEL_ICON[headId as PanelId];
 		const refreshable = !agent;
 		const doRefresh = () => {
-			if (id && !id.startsWith("agent:")) apiGetCacheClearForPanel(id);
-			bumpWatchPanels();
-			setChatAssetTick((n) => n + 1);
+			if (!id) return;
+			if (!id.startsWith("agent:")) apiGetCacheClearForPanel(id);
+			setPanelManualTicks((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+			if (id === "connect") bumpPanelTopic("models");
+			if (id === "settings") {
+				bumpPanelTopic("config");
+				bumpPanelTopic("memory");
+				bumpPanelTopic("workspaces");
+			}
 		};
 
 		return (
@@ -3101,16 +3173,80 @@ export default function App() {
 								: headId === "roles" && cardDirectMode
 									? cardEditorTarget?.kind === "new"
 										? t("新建角色卡")
-										: t("历史记录")
-									: headId === "lorebook" && loreDirectMode
-										? loreEditorTarget?.kind === "new"
-											? t("新建世界书")
-											: loreEditorTarget?.kind === "book"
-												? loreEditorTarget.name || loreNameFromPath(loreEditorTarget.path)
-												: panelLabel(headId)
-										: panelLabel(headId)}
+										: cardEditorTarget?.kind === "archive"
+											? cardEditorTarget.name || t("角色卡详情")
+											: t("版本历史")
+									: headId === "roles"
+										? t("角色卡库")
+										: headId === "lorebook"
+											? t("世界书仓库")
+											: panelLabel(headId)}
 						</span>
 						<span className="panel-head-actions">
+							{headId === "roles" && !cardDirectMode && (
+								<button
+									type="button"
+									className="icon-btn"
+									title={t("查看原包目录")}
+									aria-label={t("查看原包目录")}
+									onClick={() => {
+										setLeftPanel(null);
+										setCardEditorTarget(null);
+										setFsSelection({
+											scope: { kind: "library", lib: "cards" },
+											scopeLabel: t("角色卡库"),
+											relPath: "",
+											kind: "directory",
+										});
+									}}
+								>
+									<IconFolderOpen size={14.5} />
+								</button>
+							)}
+							{headId === "lorebook" && (
+								<button
+									type="button"
+									className="icon-btn"
+									title={t("查看世界书目录")}
+									aria-label={t("查看世界书目录")}
+									onClick={() => {
+										setLeftPanel(null);
+										setLoreEditorTarget(null);
+										setFsSelection({
+											scope: { kind: "library", lib: "lorebooks" },
+											scopeLabel: t("世界书仓库"),
+											relPath: "",
+											kind: "directory",
+										});
+									}}
+								>
+									<IconFolderOpen size={14.5} />
+								</button>
+							)}
+							{currentWorkspaceId && (() => {
+								const rawTarget = WS_RAW_FS_TARGET[headId as PanelId];
+								if (!rawTarget) return null;
+								return (
+									<button
+										type="button"
+										className="icon-btn"
+										title={t("查看对应原始文件")}
+										aria-label={t("查看对应原始文件")}
+										onClick={() => {
+											setLeftPanel(null);
+											setWsDrawerDetail(null);
+											setFsSelection({
+												scope: { kind: "workspace", workspace: currentWorkspaceId },
+												scopeLabel: charName || currentWorkspaceId,
+												relPath: rawTarget.relPath,
+												kind: rawTarget.kind,
+											});
+										}}
+									>
+										<IconFolderOpen size={14.5} />
+									</button>
+								);
+							})()}
 							{refreshable && (
 								<button className="icon-btn" onClick={doRefresh} title={t("刷新")} aria-label={t("刷新面板")}>
 									<IconRefresh size={15} />
@@ -3119,7 +3255,6 @@ export default function App() {
 							<button
 								className="icon-btn"
 								onClick={() => {
-									setCenterLoreDetail(null);
 									setCenterDenylist(false);
 									openLeft(null);
 								}}
@@ -3133,9 +3268,7 @@ export default function App() {
 				)}
 				<div className="workspace-section-body">
 					{ids.map((pid) => {
-						const isAgent = pid.startsWith("agent:");
-						const ag = isAgent ? agentPanels.find((p) => agentId(p.name) === pid) : undefined;
-						if (isAgent && !ag) return null;
+						if (pid.startsWith("agent:")) return null;
 						const visible = open && pid === id;
 						return (
 							<div
@@ -3145,23 +3278,9 @@ export default function App() {
 								aria-hidden={!visible}
 								style={visible ? { flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" } : { display: "none" }}
 							>
-								{ag ? (
-									<ArtifactPanel
-										panel={ag}
-										data={worldState?.panelData?.[ag.name]}
-										onSaved={(p) => {
-											setAgentPanels((list) =>
-												list.map((x) =>
-													x.name === p.name
-														? { ...x, kind: p.kind as typeof x.kind, content: p.content, updatedAt: p.updatedAt }
-														: x,
-												),
-											);
-										}}
-									/>
-								) : (
-									<Fragment>{renderPanel(pid as PanelId)}</Fragment>
-								)}
+								<PanelManualRefreshContext.Provider value={panelManualTicks[pid] ?? 0}>
+									{renderPanel(pid as PanelId)}
+								</PanelManualRefreshContext.Provider>
 							</div>
 						);
 					})}
@@ -3180,114 +3299,253 @@ export default function App() {
 
 	const activeAgentName = floatPanel?.startsWith("agent:") ? floatPanel.slice("agent:".length) : null;
 
-	const openSessionFromWelcome = (path: string) => {
-		// 主页点当前会话 = 展开进对话；点其它 = 切换后进入
-		const isCur = sessions?.some((s) => s.current && s.path === path);
-		if (!isCur) ws.send({ type: "open", path });
-		dismissWelcome();
-	};
-
-	const newSessionFromWelcome = () => {
-		ws.send({ type: "new" });
-		dismissWelcome();
-	};
-
+	const switchingSessionRef = useRef(false);
 	const handleOpenSession = useCallback(
 		async (path: string, cardPath?: string) => {
-			setLeftPanel(null);
-			setProjectViewerSelection(null);
-			setFsSelection(null);
-			setCenterChatAsset(null);
+			if (switchingSessionRef.current) return;
+			if (!confirmDiscardPromptEditor()) return;
+			switchingSessionRef.current = true;
+			openLeft(null);
+			setRightPanel(null);
+			setFloatPanel(null);
+			setChatTocOpen(false);
+			setNoteRows([]);
 			if (mobileRef.current) setSidebarOpen(false);
-			if (cardPath) {
-				try {
-					await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
-					bumpWatchPanels();
-				} catch (err) {
-					pushToast("error", err instanceof Error ? err.message : String(err));
-					return;
-				}
-			}
-			ws.send({ type: "open", path });
-			dismissWelcome();
-		},
-		[ws, dismissWelcome, pushToast],
-	);
-	const handleNewProject = useCallback(
-		(mode: "rp" | "agent", cardPath?: string) => {
-			setNamingProject({
-				mode: mode === "agent" ? "agent" : "roleplay",
-				...(cardPath ? { cardPath } : {}),
-			});
-		},
-		[],
-	);
-	const handleNewSessionInChat = useCallback(
-		async (chatId: string, cardPath?: string) => {
-			setLeftPanel(null);
-			setProjectViewerSelection(null);
-			setFsSelection(null);
-			if (mobileRef.current) setSidebarOpen(false);
-			if (cardPath) {
-				try {
-					const curCards = await apiGet<{ current: string }>("/api/cards");
-					if (curCards.current !== cardPath) {
+			try {
+				const sameWs =
+					Boolean(cardPath) &&
+					Boolean(currentWorkspaceIdRef.current) &&
+					cardPath === `cards/${currentWorkspaceIdRef.current}`;
+				if (cardPath && !sameWs) {
+					pushToast("info", t("正在切换对话…"));
+					const isV3WorkspaceRef =
+						cardPath.startsWith("cards/") &&
+						!cardPath.slice("cards/".length).includes("/") &&
+						!/\.(png|json)$/i.test(cardPath);
+					if (isV3WorkspaceRef) {
+						await switchWorkspaceApi(cardPath.slice("cards/".length), { switchSession: false });
+					} else {
 						await apiPost("/api/card/switch", { card: cardPath, switchSession: false });
 					}
-				} catch (err) {
-					pushToast("error", err instanceof Error ? err.message : String(err));
-					return;
+					bumpWatchPanels();
 				}
-			}
-			ws.send({ type: "chat_new_session", chatId });
-			bumpWatchPanels();
-			dismissWelcome();
-		},
-		[ws, dismissWelcome, pushToast],
-	);
-	const handleSwitchCard = useCallback(
-		async (cardPath: string) => {
-			try {
-				await apiPost("/api/card/switch", { card: cardPath, switchSession: true });
-				setFsSelection(null);
-				setChatAssetTick((n) => n + 1);
-				bumpWatchPanels();
-				dismissWelcome();
+				ws.send({ type: "open", path });
 			} catch (err) {
 				pushToast("error", err instanceof Error ? err.message : String(err));
+			} finally {
+				switchingSessionRef.current = false;
 			}
 		},
-		[dismissWelcome, pushToast],
+		[ws, pushToast, openLeft],
 	);
-
-	const openPanelFromWelcome = (
-		id: "connect" | "card" | "powers" | "sessions" | "lorebook" | "preset" | "persona",
-	) => {
-		if (id === "sessions") {
-			setSidebarOpen(true);
-			ws.send({ type: "sessions" });
-			return;
-		}
-		if (id === "card") {
-			openCardOverview();
-			return;
-		}
-		if (id === "persona") {
-			openPersonaOverview();
-			return;
-		}
-		if (id === "lorebook") {
-			openLoreOverview();
-			return;
-		}
-		openLeft(id);
-	};
+	const handleNewSessionInChat = useCallback(
+		async () => {
+			if (switchingSessionRef.current) return;
+			if (!confirmDiscardPromptEditor()) return;
+			switchingSessionRef.current = true;
+			openLeft(null);
+			setRightPanel(null);
+			setFloatPanel(null);
+			setChatTocOpen(false);
+			setNoteRows([]);
+			if (mobileRef.current) setSidebarOpen(false);
+			try {
+				ws.send({ type: "new" });
+				bumpWatchPanels();
+			} catch (err) {
+				pushToast("error", err instanceof Error ? err.message : String(err));
+			} finally {
+				switchingSessionRef.current = false;
+			}
+		},
+		[ws, pushToast, openLeft],
+	);
 
 	/** 顶栏主标题：当前会话与卡名 */
 	const currentSession = sessions?.find((s) => s.current);
-	const homeHasHistory = sessions !== null && sessions.some((s) => s.preview);
-	/** agent 子项目的分栏：主页时让位 */
-	const agentSplit = conversationMode === "agent" && !welcome;
+	/** 当前是否处于无工作区独立会话 */
+	const isGlobalSession = sessionScope === "global";
+	/** agent 子项目的分栏：无工作区独立会话时让位为单栏全宽对话 */
+	const agentSplit = conversationMode === "agent" && !isGlobalSession;
+	const roleplayReader = !isGlobalSession && conversationMode === "roleplay" && Boolean(currentWorkspaceId) && storyOutline !== null;
+	const switchModeTo = useCallback(
+		(target: "roleplay" | "agent") => {
+			if (busy || conversationMode === target) return;
+			if (!confirmDiscardPromptEditor()) return;
+			openLeft(null);
+			setNoteRows([]);
+			ws.send({ type: "switch_mode", mode: target });
+		},
+		[busy, conversationMode, ws, openLeft],
+	);
+	const handleStoryEdit = useCallback(
+		async (f: StoryFileView, text: string) => {
+			try {
+				await apiPost("/api/story/edit", { name: f.name, text });
+			} catch (e) {
+				pushToast("error", t("保存失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
+				throw e;
+			}
+		},
+		[pushToast],
+	);
+	const handleStoryBatch = useCallback(
+		async (payload: StoryBatchPayload) => {
+			try {
+				await apiPost("/api/story/batch", payload);
+				const refreshed = await apiGet<{ files: StoryFileView[] }>("/api/story", { bypassCache: true });
+				setStoryFiles(refreshed.files);
+			} catch (e) {
+				pushToast("error", t("操作失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
+				throw e;
+			}
+		},
+		[pushToast],
+	);
+	const handleStoryRestore = useCallback(
+		(cp: WireCheckpoint, scope: "files" | "both", repoScope?: "story" | "card" | "all") => {
+			const q =
+				scope === "both"
+					? t("文件和对话一起回到「{msg}」这轮输入之前？之后的讨论会从当前会话里截掉。", { msg: cp.message })
+					: repoScope === "card"
+						? t("仅将设定、世界书与界面恢复到「{msg}」时的版本？（正文章节不受影响，恢复本身也会记一条历史）", { msg: cp.message })
+						: repoScope === "all"
+							? t("将正文与设定全部文件恢复到「{msg}」时的版本？讨论不变，恢复本身也会记一条历史。", { msg: cp.message })
+							: t("仅将正文恢复到「{msg}」时的样子？（角色设定与界面不变，恢复本身也会记一条历史）", { msg: cp.message });
+			if (window.confirm(q)) {
+				ws.send({
+					type: "story_restore",
+					checkpointId: cp.id,
+					scope,
+					...(repoScope ? { repoScope } : {}),
+				});
+			}
+		},
+		[ws],
+	);
+
+	// 扮演模式流式生成中的待落盘玩家发言（最新一条在末条 narrative 之后的非幕后 user）
+	const pendingRoleplayUserText = useMemo(() => {
+		if (!busy || streamMode !== "roleplay") return undefined;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const m = messages[i];
+			if (!m) continue;
+			if (m.channel === "narrative" || m.channel === "greeting") break;
+			if (m.channel === "user" && !m.backstage) return m.text;
+		}
+		return undefined;
+	}, [busy, streamMode, messages]);
+	pendingRpUserRef.current = pendingRoleplayUserText;
+
+	const roleplayLiveTurn =
+		roleplayReader && busy && (!turnHasCommittedReply || streamText || streamThinking || toolNote || liveSegs.length > 0)
+			? {
+					charName,
+					userName: userName || t("你"),
+					pendingUserText: pendingRoleplayUserText,
+					segments: liveSegs,
+					liveSkin,
+					thinkingLive,
+					toolNote,
+					hasStreamText: Boolean(streamText),
+					hasStreamThinking: Boolean(streamThinking),
+				}
+			: null;
+
+	const roleplayStoryActions = useMemo(
+		() => ({
+			onSwipe: (dir: "prev" | "next" | "new") => {
+				setRpLeftover(null);
+				if (dir === "new" || dir === "next") {
+					if (sendNotes()) {
+						const runtimeInjections = collectLiyuanInjections();
+						ws.send({ type: "swipe", dir, ...(runtimeInjections ? { runtimeInjections } : {}) });
+					}
+					return;
+				}
+				ws.send({ type: "swipe", dir });
+			},
+			onGreetingSwitch: (dir: "prev" | "next") => switchGreeting(dir),
+			onStore: openStoreModal,
+			onRewindLatest:
+				storyUserIdxs.length > 0
+					? () => {
+							if (!window.confirm(t("回退删除本轮对话（你的输入 + 角色回复）？历史仍保留在世界线分叉中，可随时找回。"))) return;
+							setRpLeftover(null);
+							rewindToUser(storyUserIdxs[storyUserIdxs.length - 1]!);
+						}
+					: undefined,
+			onDropLatestReply: lastNarrativeIdx >= 0 ? dropLastReply : undefined,
+			onEditLatestReply: (newReplyText: string) => {
+				const clean = newReplyText.trim();
+				if (!clean) return;
+				ws.send({ type: "prompt", text: `/editreply ${clean}` });
+			},
+			onEditLatestUser: (newUserText: string) => {
+				const clean = newUserText.trim();
+				if (!clean) return;
+				if (!sendNotes()) {
+					pushToast("warning", t("连接还没好，请稍后再试"));
+					return;
+				}
+				setRpLeftover(null);
+				const runtimeInjections = collectLiyuanInjections();
+				ws.send({ type: "reroll", text: clean, ...(runtimeInjections ? { runtimeInjections } : {}) });
+			},
+			onRetryLeftover: () => {
+				const pendingText = rpLeftover?.pendingUserText?.trim();
+				setRpLeftover(null);
+				if (sendNotes()) {
+					const runtimeInjections = collectLiyuanInjections();
+					if (pendingText) {
+						ws.send({ type: "reroll", text: pendingText, ...(runtimeInjections ? { runtimeInjections } : {}) });
+					} else {
+						ws.send({ type: "swipe", dir: "new", ...(runtimeInjections ? { runtimeInjections } : {}) });
+					}
+				}
+			},
+			onDismissLeftover: () => setRpLeftover(null),
+			onTts: doTts,
+			ttsBusy,
+			onCopy: doCopy,
+		}),
+		[sendNotes, collectLiyuanInjections, ws, switchGreeting, openStoreModal, storyUserIdxs, rewindToUser, lastNarrativeIdx, dropLastReply, pushToast, rpLeftover, doTts, ttsBusy, doCopy],
+	);
+
+	// 扮演模式下末尾附加的非小说媒体/幕后交付（show_image / tts / show_html / backstage）
+	const roleplayExtraMedia = useMemo(() => {
+		if (!roleplayReader) return [];
+		const out: Array<{ idx: number; msg: (typeof messages)[number] }> = [];
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const m = messages[i];
+			if (!m) continue;
+			if (m.channel === "narrative" || m.channel === "greeting" || (m.channel === "user" && !m.backstage)) break;
+			if (m.channel === "image" || m.channel === "audio" || m.channel === "video" || m.channel === "html" || m.channel === "backstage") {
+				out.unshift({ idx: i, msg: m });
+			}
+		}
+		return out;
+	}, [roleplayReader, messages]);
+
+	const roleplayTailWidgets = (
+		<>
+			{draftWorkspace && <DraftPanel workspace={draftWorkspace} busy={busy}
+				revisions={draftHistory?.id === draftWorkspace.id ? draftHistory.revisions : undefined}
+				onInspect={() => ws.send({ type: "draft_history", id: draftWorkspace.id })}
+				onRestore={(version) => ws.send({ type: "draft_restore", id: draftWorkspace.id, version, expectedVersion: draftWorkspace.version })} />}
+			{activeChoice && (
+				<ChoiceCard
+					choice={activeChoice}
+					onReply={(r) => {
+						if (activeChoice.id) {
+							ws.send({ type: "choice_reply", id: activeChoice.id, ...r });
+						}
+						setActiveChoice(null);
+					}}
+				/>
+			)}
+		</>
+	);
 
 	// 手机：两页横滑切换。
 	// 双轨保障：原生 scroll-snap 滚动 + 触摸滑移手势识别。
@@ -3312,6 +3570,20 @@ export default function App() {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let startX = 0;
 		let startY = 0;
+		let swipeBlockedByInnerScroll = false;
+
+		const hasHorizontalScrollAncestor = (target: EventTarget | null): boolean => {
+			let cur = target instanceof HTMLElement ? target : null;
+			while (cur && cur !== el) {
+				if (cur.scrollWidth > cur.clientWidth + 4) {
+					const ov = window.getComputedStyle(cur).overflowX;
+					if (ov === "auto" || ov === "scroll") return true;
+				}
+				if (cur.tagName === "IFRAME") return true;
+				cur = cur.parentElement;
+			}
+			return false;
+		};
 
 		const settle = () => {
 			if (!mobileRef.current || el.clientWidth === 0 || touchingRef.current) return;
@@ -3334,16 +3606,17 @@ export default function App() {
 		const onTouchStart = (e: TouchEvent) => {
 			touchingRef.current = true;
 			pendingLeftRef.current = null;
+			swipeBlockedByInnerScroll = hasHorizontalScrollAncestor(e.target);
 			const t0 = e.touches[0];
 			if (t0) { startX = t0.clientX; startY = t0.clientY; }
 		};
 		const onTouchEnd = (e: TouchEvent) => {
 			touchingRef.current = false;
 			const t0 = e.changedTouches[0];
-			if (t0 && mobileRef.current) {
+			if (t0 && mobileRef.current && !swipeBlockedByInnerScroll) {
 				const dx = t0.clientX - startX;
 				const dy = t0.clientY - startY;
-				if (Math.abs(dx) > 35 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+				if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.3) {
 					if (dx > 0 && storyTabRef.current === "chat") {
 						setStoryTab("story");
 						return;
@@ -3374,7 +3647,7 @@ export default function App() {
 			el.removeEventListener("touchend", onTouchEnd);
 			el.removeEventListener("touchcancel", onTouchCancel);
 		};
-	}, [agentSplit]);
+	}, [agentSplit, isMobileView]);
 	useEffect(() => {
 		try { localStorage.setItem("liyuan.storyFrac", String(storyFrac)); } catch { /* 隐私模式等 */ }
 	}, [storyFrac]);
@@ -3394,13 +3667,12 @@ export default function App() {
 	}, [agentSplit]);
 	/** 桌面分隔条：按住拖动改稿子占比；双击回到 60%。拖动期间给容器挂 dragging，让卡皮肤 iframe 不吃指针 */
 	const onSplitterDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-		const box = pagesRef.current?.parentElement ?? pagesRef.current;
+		const box = (e.currentTarget.parentElement as HTMLElement | null) ?? pagesRef.current;
 		if (!box) return;
 		e.preventDefault();
 		e.currentTarget.setPointerCapture(e.pointerId);
 		storyDragRef.current = true;
 		box.classList.add("agent-pages-dragging");
-		pagesRef.current?.classList.add("agent-pages-dragging");
 		const rect = box.getBoundingClientRect();
 		const move = (ev: PointerEvent) => {
 			if (!storyDragRef.current || rect.width === 0) return;
@@ -3409,7 +3681,6 @@ export default function App() {
 		const up = () => {
 			storyDragRef.current = false;
 			box.classList.remove("agent-pages-dragging");
-			pagesRef.current?.classList.remove("agent-pages-dragging");
 			window.removeEventListener("pointermove", move);
 			window.removeEventListener("pointerup", up);
 			window.removeEventListener("pointercancel", up);
@@ -3419,24 +3690,19 @@ export default function App() {
 		window.addEventListener("pointercancel", up);
 	}, []);
 
-	const middleOpen = Boolean(leftPanel || centerChatAsset || fsSelection);
+	const middleOpen = Boolean(leftPanel || fsSelection);
 	const showCardSub = leftPanel === "roles" && !studioOpen && !cardDirectMode && cardEditorTarget !== null;
 	const showCardDirect = leftPanel === "roles" && !studioOpen && cardDirectMode && cardEditorTarget !== null;
 	const showConnectSub = leftPanel === "connect" && connectEditorTarget !== null;
-	const showPresetSub = (leftPanel === "preset" || leftPanel === "presets") && presetEditorTarget !== null;
-	const showPersonaSub = leftPanel === "persona" && !personaDirectMode && personaEditorTarget !== null;
-	const showPersonaDirect = leftPanel === "persona" && personaDirectMode && personaEditorTarget !== null;
-	const showBtwSub = leftPanel === "btw" && !btwDirectMode && btwEditorTarget !== null;
-	const showBtwDirect = leftPanel === "btw" && btwDirectMode && btwEditorTarget !== null;
-	const showLoreSub = leftPanel === "lorebook" && !loreDirectMode && loreEditorTarget !== null;
-	const showLoreDirect = leftPanel === "lorebook" && loreDirectMode && loreEditorTarget !== null;
-	const showProjectSub = leftPanel === "project" && projectViewerSelection !== null;
-	const middleSubOpen = showCardSub || showConnectSub || showPresetSub || showPersonaSub || showBtwSub || showLoreSub || showProjectSub;
+	const showPresetSub = leftPanel === "preset" && presetEditorTarget !== null;
+	const showPersonaSub = leftPanel === "persona" && personaEditorTarget !== null;
+	const showLoreSub = leftPanel === "lorebook" && loreEditorTarget !== null;
+	const showWsDrawerSub = Boolean(leftPanel && WS_DRAWER_SUB_PANELS.has(leftPanel) && wsDrawerDetail !== null);
+	const middleSubOpen =
+		showCardSub || showConnectSub || showPresetSub || showPersonaSub || showLoreSub || showWsDrawerSub;
 	const middleWide = Boolean(
-		centerChatAsset ||
 		fsSelection ||
 		(leftPanel === "roles" && studioOpen) ||
-		centerLoreDetail ||
 		centerDenylist ||
 		leftPanel?.startsWith("agent:"),
 	);
@@ -3479,41 +3745,6 @@ export default function App() {
 				<UpdateModal update={updateInfo} onClose={() => setUpdateModalOpen(false)} onToast={pushToast} />
 			)}
 
-			{/* 顶栏「新建项目」起名弹窗（与左栏/历史记录同一条 onNew 通道；确认后才切目标卡，取消不污染当前卡） */}
-			{namingProject && (
-				<NewProjectBox
-					initial={nextProjectName(chats ?? [])}
-					defaultMode={namingProject.mode}
-					cardPath={namingProject.cardPath}
-					busy={busy}
-					onDone={(name, mode, greeting) => {
-						const targetCard = namingProject.cardPath;
-						setNamingProject(false);
-						if (!name) return;
-						void (async () => {
-							if (targetCard) {
-								try {
-									const curCards = await apiGet<{ current: string }>("/api/cards");
-									if (curCards.current !== targetCard) {
-										await apiPost("/api/card/switch", { card: targetCard, switchSession: false });
-									}
-								} catch (err) {
-									pushToast("error", err instanceof Error ? err.message : String(err));
-									return;
-								}
-							}
-							setLeftPanel(null);
-							setProjectViewerSelection(null);
-							setFsSelection(null);
-							ws.send({ type: "new", name, ...(mode ? { mode } : {}), ...(greeting !== undefined ? { greeting } : {}) });
-							setChatAssetTick((n) => n + 1);
-							bumpWatchPanels();
-							dismissWelcome();
-						})();
-					}}
-				/>
-			)}
-
 			{/* 左侧栏：上下分栏（上板块导航、下会话树），在桌面为平级满高分栏；移动端为半屏浮层抽屉 */}
 			{sidebarOpen && (
 				<div
@@ -3538,85 +3769,73 @@ export default function App() {
 						>
 							<IconPanelLeft size={18} />
 						</button>
-						{chats ? (
-							<div className="tb-new-wrap">
-								<button
-									type="button"
-									className={`tb-btn ${newMenuOpen ? "active" : ""}`}
-									onClick={() => setNewMenuOpen((v) => !v)}
-									disabled={conn !== "open"}
-									aria-label={t("新建")}
-									aria-expanded={newMenuOpen}
-									data-tip={t("新建")}
-									title={t("新建项目 / 新建对话")}
-								>
-									<IconNewChat size={18} />
-								</button>
-								{newMenuOpen && (
-									<>
-										<div className="tb-new-backdrop" onClick={() => setNewMenuOpen(false)} />
-										<div className="tb-new-menu" role="menu">
-											<button
-												type="button"
-												role="menuitem"
-												className="tb-new-item"
-												onClick={() => {
-													setNewMenuOpen(false);
-													setNamingProject({ mode: conversationMode === "agent" ? "agent" : "roleplay" });
-												}}
-											>
-												{t("新建项目")}
-												<span className="tb-new-item-sub">{t("新的一层，起名后建")}</span>
-											</button>
-											<button
-												type="button"
-												role="menuitem"
-												className="tb-new-item"
-												onClick={() => {
-													setNewMenuOpen(false);
-													setLeftPanel(null);
-													// 当前项目里再开一个＝chat_new_session（项目行「＋」同通道）；
-													// 裸 new 在两层布局下是新建项目，别用。
-													const currentChatId = sessions?.find((s) => s.current)?.chatId;
-													if (currentChatId) ws.send({ type: "chat_new_session", chatId: currentChatId });
-													else ws.send({ type: "new" });
-													dismissWelcome();
-												}}
-											>
-												{t("新建对话")}
-												<span className="tb-new-item-sub">{t("在当前项目里再开一个")}</span>
-											</button>
-										</div>
-									</>
-								)}
-							</div>
-						) : (
-							<button
-								type="button"
-								className="tb-btn"
-								onClick={() => {
-									setLeftPanel(null);
-									ws.send({ type: "new" });
-									dismissWelcome();
-								}}
-								disabled={conn !== "open"}
-								aria-label={t("新建对话")}
-								data-tip={t("新建")}
-								title={t("新建对话")}
-							>
-								<IconNewChat size={18} />
-							</button>
-						)}
+						<button
+							type="button"
+							className="tb-btn"
+							onClick={() => void handleNewSessionInChat()}
+							disabled={conn !== "open" || busy}
+							aria-label={t("新建对话")}
+							data-tip={t("新建对话")}
+							title={isGlobalSession ? t("开启新的独立会话") : t("在当前工作区开启新会话")}
+						>
+							<IconNewChat size={18} />
+						</button>
 					</div>
 				{/*
 				  * 中：会话名 + 一行状态。
 				  */}
 				<div className="tb-title">
-					<span className="tb-title-main" title={currentSession?.name ? `${charName || t("新对话")} · ${currentSession.name}` : (charName || t("新对话"))}>
-						{charName || t("新对话")}
+					<span
+						className="tb-title-main"
+						title={
+							isGlobalSession
+								? t("无工作区独立会话")
+								: currentSession?.name
+									? `${charName || t("新对话")} · ${currentSession.name}`
+									: (charName || t("新对话"))
+						}
+					>
+						{isGlobalSession ? t("独立会话") : (charName || t("新对话"))}
 					</span>
 					<span className="tb-title-sub">
-						{conversationMode === "agent" ? (
+						{isGlobalSession ? (
+							<span className="tb-sub-mode-global" title={t("无工作区独立会话：继承全局默认写作预设")}>
+								{t("全局模式")}
+							</span>
+						) : currentWorkspaceId ? (
+							<>
+								<span className="tb-mode-seg" role="group" aria-label={t("切换运行模式")}>
+									<button
+										type="button"
+										className={`tb-mode-seg-btn ${conversationMode !== "agent" ? "active" : ""}`}
+										disabled={busy || conn !== "open"}
+										onClick={() => switchModeTo("roleplay")}
+										title={t("扮演模式：沉浸对戏，正文直接落在统一小说阅读器")}
+									>
+										{t("扮演")}
+									</button>
+									<button
+										type="button"
+										className={`tb-mode-seg-btn ${conversationMode === "agent" ? "active" : ""}`}
+										disabled={busy || conn !== "open"}
+										onClick={() => switchModeTo("agent")}
+										title={t("写作模式：左侧小说正文与右侧 agent 讨论区协同创作")}
+									>
+										{t("写作")}
+									</button>
+								</span>
+								{conversationMode === "agent" && (
+									<button
+										type="button"
+										className="tb-sub-mode tb-sub-mode-agent"
+										title={t("写作模式：正文是独立章节文件，这里的对话是讨论；手机上点它看正文")}
+										onClick={() => { setLeftPanel(null); setStoryTab("story"); }}
+									>
+										<span className="tb-sub-mode-agent-story">{storyOutline?.length ? t("正文 {n} 章", { n: storyOutline.length }) : t("正文")}</span>
+									</button>
+								)}
+							</>
+						) : conversationMode === "agent" ? (
 							<button type="button" className="tb-sub-mode tb-sub-mode-agent" title={t("写作模式：正文是独立章节文件，这里的对话是讨论；手机上点它看正文")} onClick={() => { setLeftPanel(null); setStoryTab("story"); }}>
 								{t("写作模式")}<span className="tb-sub-mode-agent-story">{storyOutline?.length ? t("· 正文 {n} 章", { n: storyOutline.length }) : t("· 正文")}</span>
 							</button>
@@ -3647,32 +3866,59 @@ export default function App() {
 						)}
 					</span>
 					{bellOpen && (
-						<div className="bell-pop">
-							{warnings.length === 0 && <div className="sp-empty">{t("暂无告警（旁侧审计的警告会留在这里）")}</div>}
-							{warnings.map((w, i) => (
-								<div key={i} className={`sp-warn ${w.level === "error" ? "sp-warn-error" : ""}`}>
-									<span className="sp-warn-time">{new Date(w.ts).toLocaleTimeString()}</span>
-									{w.text}
-								</div>
-							))}
-							{warnings.length > 0 && (
-								<button
-									type="button"
-									className="act"
-									onClick={() => {
-										setWarnings([]);
-										setBellOpen(false);
-									}}
-								>
-									{t("清空")}
-								</button>
-							)}
-						</div>
+						<>
+							<div className="tb-new-backdrop" onClick={() => setBellOpen(false)} />
+							<div className="bell-pop">
+								{warnings.length === 0 && <div className="sp-empty">{t("暂无告警（旁侧审计的警告会留在这里）")}</div>}
+								{warnings.map((w, i) => (
+									<div key={i} className={`sp-warn ${w.level === "error" ? "sp-warn-error" : ""}`}>
+										<span className="sp-warn-time">{new Date(w.ts).toLocaleTimeString()}</span>
+										{w.text}
+									</div>
+								))}
+								{warnings.length > 0 && (
+									<button
+										type="button"
+										className="act"
+										onClick={() => {
+											setWarnings([]);
+											setBellOpen(false);
+										}}
+									>
+										{t("清空")}
+									</button>
+								)}
+							</div>
+						</>
 					)}
 				</div>
-				{/* 右侧：扮演对话目录导航 + 当前用户角色（Persona）快速选择气泡 */}
+				{/* 右侧：局内状态（常驻）+ 世界线 + 扮演对话目录导航 + 当前用户角色（Persona）快速选择气泡 */}
 				<div className="tb-side tb-side-right">
-					{!welcome && !agentSplit && (!isMobileView || !middleOpen) && messages.length > 0 && (
+					{!isGlobalSession && (!isMobileView || !middleOpen) && (
+						<button
+							type="button"
+							className={`tb-btn ${rightPanel === "status" ? "active" : ""}`}
+							onClick={() => toggleRight("status")}
+							aria-expanded={rightPanel === "status"}
+							aria-label={t("局内状态")}
+							title={t("打开/收起局内状态与变量面板")}
+						>
+							<IconStatus size={17} />
+						</button>
+					)}
+					{(!isMobileView || !middleOpen) && (
+						<button
+							type="button"
+							className={`tb-btn ${floatPanel === "worldline" ? "active" : ""}`}
+							onClick={() => toggleRight("worldline")}
+							aria-expanded={floatPanel === "worldline"}
+							aria-label={t("世界线")}
+							title={t("世界线分叉与存档")}
+						>
+							<IconWorldline size={17} />
+						</button>
+					)}
+					{!agentSplit && !roleplayReader && (!isMobileView || !middleOpen) && messages.length > 0 && (
 						<button
 							type="button"
 							className={`tb-btn ${chatTocOpen ? "active" : ""}`}
@@ -3693,9 +3939,9 @@ export default function App() {
 								setPersonaMenuOpen(next);
 								if (next) {
 									apiGetCacheClear("/api/personas");
-									void apiGet<PersonasResponse>("/api/personas")
+									void apiGet<PersonasResponse>("/api/personas", { bypassCache: true })
 										.then((pr) => setPersonaStore(pr))
-										.catch(() => {});
+										.catch((err) => pushToast("error", err instanceof Error ? err.message : String(err)));
 								}
 							}}
 							aria-expanded={personaMenuOpen}
@@ -3719,7 +3965,9 @@ export default function App() {
 										<span>{t("切换用户角色")}</span>
 									</div>
 									<div className="tb-persona-pop-list">
-										{(personaStore?.personas ?? []).length === 0 ? (
+										{personaStore === null ? (
+											<div className="tb-persona-pop-empty">{t("加载中…")}</div>
+										) : personaStore.personas.length === 0 ? (
 											<div className="tb-persona-pop-empty">{t("暂无用户角色")}</div>
 										) : (
 											(personaStore?.personas ?? []).map((p) => {
@@ -3735,6 +3983,8 @@ export default function App() {
 														disabled={personaSwitching}
 														className={`tb-persona-pop-item ${isActive ? "on" : ""}`}
 														onClick={() => {
+															const prevName = userName;
+															const prevAvatar = userAvatarUrl;
 															setPersonaSwitching(true);
 															setUserName(p.name);
 															setUserAvatarUrl(p.avatar ? personaAvatarUrl(p.id) : null);
@@ -3742,11 +3992,13 @@ export default function App() {
 															void apiPost("/api/personas/select", { id: p.id })
 																.then(async () => {
 																	apiGetCacheClear("/api/personas");
-																	const pr = await apiGet<PersonasResponse>("/api/personas");
+																	const pr = await apiGet<PersonasResponse>("/api/personas", { bypassCache: true });
 																	setPersonaStore(pr);
 																	bumpWatchPanels();
 																})
 																.catch((err) => {
+																	setUserName(prevName);
+																	setUserAvatarUrl(prevAvatar);
 																	pushToast("error", err instanceof Error ? err.message : String(err));
 																})
 																.finally(() => setPersonaSwitching(false));
@@ -3817,7 +4069,7 @@ export default function App() {
 					style={{ "--story-frac": storyFrac } as React.CSSProperties}
 				>
 					<div
-						className={`workspace-middle-slot ${middleOpen ? "workspace-middle-slot-open" : "workspace-middle-slot-hidden"} ${middleWide ? "workspace-middle-slot-wide" : "workspace-middle-slot-compact"} ${showCardDirect || showPersonaDirect || showBtwDirect || showLoreDirect ? "workspace-middle-slot-detail" : ""} ${middleSubOpen ? "workspace-middle-slot-subopen" : ""} ${showCardSub || showConnectSub || showPresetSub || showPersonaSub || showBtwSub || showLoreSub ? "workspace-middle-slot-subwide" : ""} ${showProjectSub ? "workspace-middle-slot-subproj" : ""}`}
+						className={`workspace-middle-slot ${middleOpen ? "workspace-middle-slot-open" : "workspace-middle-slot-hidden"} ${middleWide ? "workspace-middle-slot-wide" : "workspace-middle-slot-compact"} ${showCardDirect ? "workspace-middle-slot-detail" : ""} ${middleSubOpen ? "workspace-middle-slot-subopen" : ""} ${showCardSub || showConnectSub || showPresetSub || showPersonaSub || showLoreSub || showWsDrawerSub ? "workspace-middle-slot-subwide" : ""}`}
 						hidden={!middleOpen}
 						aria-hidden={!middleOpen}
 					>
@@ -3825,28 +4077,23 @@ export default function App() {
 						{showCardSub && cardEditorTarget && (
 							<CardHistoryPane
 								target={cardEditorTarget}
-								currentSessionPath={currentSession?.path ?? null}
+								currentWorkspaceId={currentWorkspaceId}
 								onClose={() => setCardEditorTarget(null)}
 								onCreated={(path) => setCardEditorTarget({ kind: "history", path })}
 								onOpenStudio={(path) => openStudio(path, { fromList: true })}
-								onSwitchCard={handleSwitchCard}
-								onEnterChat={() => {
-									if (mobileRef.current) openLeft(null);
-									dismissWelcome();
-								}}
-								onOpenSession={handleOpenSession}
-								onNewProject={handleNewProject}
-								onNewSessionInChat={handleNewSessionInChat}
 								onCardLibraryChanged={() => setChatAssetTick((n) => n + 1)}
+								onWorkspaceSwitched={enterWorkspaceView}
 								toast={pushToast}
 							/>
 						)}
 						{showConnectSub && connectEditorTarget && (
-							<ConnectEditorPane
-								target={connectEditorTarget}
-								onClose={() => setConnectEditorTarget(null)}
-								toast={pushToast}
-							/>
+							<PanelManualRefreshContext.Provider value={panelManualTicks["connect"] ?? 0}>
+								<ConnectEditorPane
+									target={connectEditorTarget}
+									onClose={() => setConnectEditorTarget(null)}
+									toast={pushToast}
+								/>
+							</PanelManualRefreshContext.Provider>
 						)}
 						{showPresetSub && presetEditorTarget && (
 							<PresetEditorPane
@@ -3859,18 +4106,10 @@ export default function App() {
 						{showPersonaSub && personaEditorTarget && (
 							<PersonaEditorPane
 								target={personaEditorTarget}
+								hasWorkspace={Boolean(currentWorkspaceId && !isGlobalSession)}
 								onClose={() => setPersonaEditorTarget(null)}
 								onCreated={(id) => setPersonaEditorTarget({ kind: "detail", id })}
 								onPersonasChanged={refreshPersonaStore}
-								toast={pushToast}
-							/>
-						)}
-						{showBtwSub && btwEditorTarget && (
-							<BtwEditorPane
-								target={btwEditorTarget}
-								onClose={() => setBtwEditorTarget(null)}
-								onSelectTarget={setBtwEditorTarget}
-								onProfileChange={setBtwProfile}
 								toast={pushToast}
 							/>
 						)}
@@ -3878,47 +4117,44 @@ export default function App() {
 							<LorebookDetailPane
 								target={loreEditorTarget}
 								onClose={() => {
-									setCenterLoreDetail(null);
 									setLoreEditorTarget(null);
 								}}
 								onCreated={(path, name) => setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) })}
-								onOpenEntryDetail={(entry, scopePath, bookName) => setCenterLoreDetail({ entry, scopePath, bookName })}
+								onSelectBook={(path, name) => setLoreEditorTarget({ kind: "book", path, ...(name ? { name } : {}) })}
 								toast={pushToast}
 							/>
 						)}
-						{showProjectSub && projectViewerSelection && (
-							<aside className="rc-lore-picker conn-editor-sub proj-viewer-sub" aria-label={projectViewerSelection.relPath || projectViewerSelection.scopeLabel}>
-								<FileViewerCenter
-									embedded
-									selection={projectViewerSelection}
-									revisionKey={chatAssetTick + agentTick}
-									busy={busy}
-									onSelect={(next) => setProjectViewerSelection(next)}
-									onClose={() => setProjectViewerSelection(null)}
-									onChanged={() => setChatAssetTick((n) => n + 1)}
-									onDeletedFile={() => setProjectViewerSelection(null)}
-									onQuoteRef={handleQuoteFsRef}
-									toast={pushToast}
-								/>
-							</aside>
-						)}
-						{leftPanel === "lorebook" && centerLoreDetail && !isMobileView && (
-							<LoreDetailCenter
-								entry={centerLoreDetail.entry}
-								scopePath={centerLoreDetail.scopePath}
-								bookName={centerLoreDetail.bookName}
-								onClose={() => setCenterLoreDetail(null)}
-								toast={pushToast}
-							/>
-						)}
-						{centerChatAsset && (
-							<ChatAssetCenter
-								asset={centerChatAsset}
-								onClose={() => setCenterChatAsset(null)}
-								onChanged={() => setChatAssetTick((n) => n + 1)}
-								onSelectAsset={(relPath) =>
-									setCenterChatAsset((prev) => (prev ? { ...prev, relPath } : null))
-								}
+						{showWsDrawerSub && wsDrawerDetail && (
+							<WorkspaceDrawerDetailPane
+								workspaceId={currentWorkspaceId}
+								detail={wsDrawerDetail}
+								revisionKey={chatAssetTick + agentTick}
+								busy={busy}
+								worldState={worldState}
+								canOpenInReader={Boolean(agentSplit || roleplayReader)}
+								onOpenStoryChapter={(fileName) => {
+									openLeft(null);
+									setStoryFocus({ file: fileName, tick: Date.now() });
+									setStoryTab("story");
+								}}
+								onOpenInRawViewer={(relPath) => {
+									if (!currentWorkspaceId) return;
+									setLeftPanel(null);
+									setWsDrawerDetail(null);
+									setFsSelection({
+										scope: { kind: "workspace", workspace: currentWorkspaceId },
+										scopeLabel: charName || currentWorkspaceId,
+										relPath,
+										kind: "file",
+									});
+								}}
+								onQuoteRef={handleQuoteFsRef}
+								onChanged={() => {
+									setChatAssetTick((n) => n + 1);
+									apiGetCacheClear("/api/card");
+									bumpWatchPanels();
+								}}
+								onClose={() => setWsDrawerDetail(null)}
 								toast={pushToast}
 							/>
 						)}
@@ -3927,6 +4163,12 @@ export default function App() {
 								selection={fsSelection}
 								revisionKey={chatAssetTick + agentTick}
 								busy={busy}
+								worldState={worldState}
+								panels={agentPanels}
+								onOpenCustomPanel={(panelName) => {
+									setFsSelection(null);
+									setFloatPanel(agentId(panelName));
+								}}
 								onSelect={(next) => setFsSelection(next)}
 								onClose={() => setFsSelection(null)}
 								onChanged={() => setChatAssetTick((n) => n + 1)}
@@ -3955,6 +4197,8 @@ export default function App() {
 					{agentSplit && (
 						<aside className={`story-pane ${storyTab === "story" ? "story-pane-active" : ""}`} aria-label={t("正文")}>
 							<StoryPane
+								key={currentWorkspaceId ?? "none"}
+								mode="agent"
 								files={storyFiles}
 								checkpoints={storyCheckpoints}
 								skin={cardSkin}
@@ -3967,34 +4211,14 @@ export default function App() {
 									undefined
 								}
 								chatId={currentSession?.chatId ?? null}
+								workspaceId={currentWorkspaceId}
 								onBack={() => setStoryTab("chat")}
 								chatCollapsed={chatCollapsed}
 								onToggleChat={() => setChatCollapsed((v) => !v)}
-								onEdit={async (f, text) => {
-									try {
-										await apiPost("/api/story/edit", { name: f.name, text });
-									} catch (e) {
-										pushToast("error", t("保存失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
-										throw e;
-									}
-								}}
-								onBatch={async (payload: StoryBatchPayload) => {
-									try {
-										await apiPost("/api/story/batch", payload);
-										const refreshed = await apiGet<{ files: StoryFileView[] }>("/api/story", { bypassCache: true });
-										setStoryFiles(refreshed.files);
-									} catch (e) {
-										pushToast("error", t("操作失败：{err}", { err: e instanceof Error ? e.message : String(e) }));
-										throw e;
-									}
-								}}
+								onEdit={handleStoryEdit}
+								onBatch={handleStoryBatch}
 								loadDiff={loadStoryDiff}
-								onRestore={(cp, scope) => {
-									const q = scope === "both"
-										? t("文件和对话一起回到「{msg}」这轮输入之前？之后的讨论会从当前会话里截掉。", { msg: cp.message })
-										: t("把正文恢复到「{msg}」之后的样子？讨论不变，恢复本身也会记成一条检查点。", { msg: cp.message });
-									if (window.confirm(q)) ws.send({ type: "story_restore", checkpointId: cp.id, scope });
-								}}
+								onRestore={handleStoryRestore}
 							/>
 						</aside>
 					)}
@@ -4009,44 +4233,68 @@ export default function App() {
 							onDoubleClick={() => setStoryFrac(0.6)}
 						/>
 					)}
-					<main className={`center ${welcome && sessions !== null && !homeHasHistory ? "center-home-empty" : ""} ${welcome && homeHasHistory ? "center-home-filled" : ""} ${middleOpen && !agentSplit ? "center-middle-split" : ""} ${agentSplit ? "center-agent-split" : ""}`}>
+					<main className={`center ${middleOpen && !agentSplit ? "center-middle-split" : ""} ${agentSplit ? "center-agent-split" : ""}`}>
 					<div className={`stage-wrap ${rightPanel ? "split-active" : ""} ${agentSplit && rightPanel ? "agent-panel-cover" : ""}`}>
 					<div className="stage-col stage-col-left">
-						{(rightPanel || agentSplit || middleOpen) && (
+						{(rightPanel || agentSplit || middleOpen) && !roleplayReader && (
 							<div className="stage-col-head">
 								<span className="stage-col-title">
 									<IconCard size={14} />
-									<span>{agentSplit ? t("讨论") : t("剧情推演")}</span>
+									<span>{isGlobalSession ? t("独立会话") : agentSplit ? t("讨论") : t("剧情推演")}</span>
 								</span>
 								{agentSplit && (
-									<button type="button" className="story-tab-btn" onClick={() => setStoryTab("story")}>
+									<button type="button" className={`story-tab-btn ${hasUnreadStoryUpdate ? "active" : ""}`} onClick={() => setStoryTab("story")}>
 										{storyOutline?.length ? t("正文（{n} 章）", { n: storyOutline.length }) : t("正文")}
+										{hasUnreadStoryUpdate ? " •" : ""}
 									</button>
 								)}
 							</div>
 						)}
+					{roleplayReader ? (
+						<div className="rp-reader-wrap" onPointerDown={() => composerTools && setComposerTools(false)}>
+							<StoryPane
+								key={currentWorkspaceId ?? "none"}
+								mode="roleplay"
+								files={storyFiles}
+								checkpoints={storyCheckpoints}
+								skin={cardSkin}
+								focus={storyFocus}
+								busy={busy}
+								bookTitle={
+									chats?.find((c) => c.id === currentSession?.chatId)?.name ||
+									currentSession?.name ||
+									charName ||
+									undefined
+								}
+								chatId={currentSession?.chatId ?? null}
+								workspaceId={currentWorkspaceId}
+								onEdit={handleStoryEdit}
+								onBatch={handleStoryBatch}
+								loadDiff={loadStoryDiff}
+								onRestore={handleStoryRestore}
+								roleplayLive={roleplayLiveTurn}
+								roleplayLeftover={rpLeftover}
+								roleplayActions={roleplayStoryActions}
+								afterContent={
+									<>
+										{roleplayExtraMedia.map(({ idx, msg }) => (
+											<Bubble
+												key={`rp-extra-${idx}`}
+												msg={msg}
+												fallbackName={charName}
+												avatarUrl={charAvatarUrl}
+												skin={cardSkin}
+												onCopy={doCopy}
+											/>
+										))}
+										{roleplayTailWidgets}
+									</>
+								}
+							/>
+						</div>
+					) : (
 					<div className="list" ref={listRef} onScroll={onScroll} onPointerDown={() => composerTools && setComposerTools(false)}>
 						<div id="chat" className="flow">
-							{/* 欢迎区嵌在聊天流（学 ST）：顶栏/侧栏/输入框仍可用 */}
-							{welcome ? (
-								<WelcomePanel
-									update={updateInfo}
-									onUpdateClick={() => setUpdateModalOpen(true)}
-									sessions={sessions}
-									conn={conn}
-									charName={charName}
-									userName={userName}
-									charAvatarUrl={charAvatarUrl}
-									onOpen={openSessionFromWelcome}
-									onNew={newSessionFromWelcome}
-									onBrowseAll={() => {
-										setSidebarOpen(true);
-										ws.send({ type: "sessions" });
-									}}
-									onOpenPanel={openPanelFromWelcome}
-								/>
-							) : (
-								<>
 									{messages.length === 0 && !busy && (
 										<div className="empty-state">
 											<div className="empty-brand" aria-hidden="true">
@@ -4054,19 +4302,19 @@ export default function App() {
 												<span className="empty-title">{t("梨园")}</span>
 											</div>
 											<div className="empty-hint">
-													{conn === "open"
-														? (agentSplit && isMobileView ? (
-															<button
-																type="button"
-																className="empty-hint-action"
-																onClick={() => setStoryTab("story")}
-																title={t("右划进入正文页面")}
-															>
-																{t("右划进入正文页面")} ›
-															</button>
-														) : t("新的会话，开始对话吧。"))
-														: t("连接后台中…")}
-												</div>
+												{conn === "open"
+													? (agentSplit && isMobileView ? (
+														<button
+															type="button"
+															className="empty-hint-action"
+															onClick={() => setStoryTab("story")}
+															title={t("右划进入正文页面")}
+														>
+															{t("右划进入正文页面")} ›
+														</button>
+													) : t("新的会话，开始对话吧。"))
+													: t("连接后台中…")}
+											</div>
 										</div>
 									)}
 									{blocks.map((b, bi) =>
@@ -4085,8 +4333,21 @@ export default function App() {
 												floor={b.floor}
 												fallbackName={b.msg.channel === "user" ? userName || t("你") : charName}
 												avatarUrl={b.msg.channel === "user" ? userAvatarUrl : charAvatarUrl}
+												authorName={isGlobalSession ? (charName || t("梨园助手")) : undefined}
 												skin={cardSkin}
-												onChapter={agentSplit || conversationMode === "agent" ? (checkpointId) => { setStoryFocus({ checkpointId, tick: Date.now() }); setStoryTab("story"); } : undefined}
+												onChapter={
+													agentSplit || conversationMode === "agent"
+														? (checkpointId, preferredFile, openHistory) => {
+																setStoryFocus({
+																	checkpointId,
+																	...(preferredFile ? { file: preferredFile } : {}),
+																	...(openHistory ? { openHistory: true } : {}),
+																	tick: Date.now(),
+																});
+																setStoryTab("story");
+															}
+														: undefined
+												}
 												onReroll={
 													!busy && !msgEdit
 														? b.msg.channel === "narrative" && b.idx === lastNarrativeIdx
@@ -4111,8 +4372,10 @@ export default function App() {
 																total: b.msg.swipe?.total ?? 1,
 																onPrev: () => ws.send({ type: "swipe", dir: "prev" }),
 																onNext: () => {
-																	const runtimeInjections = collectLiyuanInjections();
-																	ws.send({ type: "swipe", dir: "next", ...(runtimeInjections ? { runtimeInjections } : {}) });
+																	if (sendNotes()) {
+																		const runtimeInjections = collectLiyuanInjections();
+																		ws.send({ type: "swipe", dir: "next", ...(runtimeInjections ? { runtimeInjections } : {}) });
+																	}
 																},
 															}
 														: undefined
@@ -4160,7 +4423,7 @@ export default function App() {
 														: undefined
 												}
 												onStore={
-													!busy && !msgEdit
+													!busy && !msgEdit && !isGlobalSession
 														? isAgentMode
 															? b.idx === lastNarrativeIdx || b.idx === lastUserIdx
 																? () => saveAgentCheckpoint()
@@ -4211,32 +4474,38 @@ export default function App() {
 																onSubmit: submitMsgEdit,
 																submitLabel:
 																	msgEdit.kind === "user"
-																		? t("按修改后的输入重新生成")
-																		: t("采用改写（或未改时重新生成）"),
+																		? t("重新生成")
+																		: t("保存修改"),
 															}
 														: undefined
 												}
 											/>
 										),
 									)}
-								</>
-							)}
-							{/* 整轮生成共用一个实时角色泡：时间线按发生顺序依次上屏（codex 式），定稿后随消息收进折叠 */}
+							{/* 整轮生成共用一个实时角色泡：写作模式复用 msg-authoring 壳，定稿前后零跳变 */}
 							{busy && (!turnHasCommittedReply || streamText || streamThinking || toolNote || liveSegs.length > 0) && (
-								<div className="msg msg-char msg-live">
+								<div className={`msg ${streamMode !== "roleplay" ? "msg-authoring" : "msg-char"} msg-live`}>
 									<div className="msg-head">
 										<MsgAvatar src={charAvatarUrl} name={charName} kind="char" />
-										<span className="msg-name msg-name-char">{streamMode === "authoring" ? t("工作") : streamMode === "agent" ? t("写作") : charName}</span>
+										<span className="msg-name msg-name-char">
+											{isGlobalSession ? (charName || t("梨园助手")) : streamMode === "agent" ? t("写作") : charName}
+										</span>
 										<span className="msg-live-tag">{t("生成中")}</span>
 									</div>
 									{liveSegs.length > 0 ? (
-										<TurnTimeline segments={liveSegs} skin={streamMode !== "roleplay" ? null : liveSkin} plain={streamMode !== "roleplay"} live />
+										<TurnTimeline
+											segments={liveSegs}
+											skin={streamMode !== "roleplay" ? null : liveSkin}
+											plain={streamMode !== "roleplay"}
+											layout={streamMode !== "roleplay" ? "interleaved" : "prose"}
+											live
+										/>
 									) : (
 										<div className="info-line pulse" style={{ margin: "0.4rem 0 0" }}>
-											{`${streamMode === "authoring" ? t("工作") : streamMode === "agent" ? t("写作") : charName} ${thinkingLive ? t("正在思考…") : t("工作中…")}`}
+											{`${isGlobalSession ? (charName || t("梨园助手")) : streamMode === "agent" ? t("写作") : charName} ${thinkingLive ? t("正在思考…") : t("工作中…")}`}
 										</div>
 									)}
-									{toolNote && (
+									{toolNote && (liveSegs.length === 0 || /组装|参数|重试/.test(toolNote)) && (
 										<div className="info-line pulse" style={{ margin: "0.4rem 0 0" }}>
 											{toolNote}
 										</div>
@@ -4244,258 +4513,21 @@ export default function App() {
 									{(streamText || streamThinking) && <span className="caret" />}
 								</div>
 							)}
-							{!welcome && conversationMode === "roleplay" && (btwMessages.length > 0 || btwStreaming) && (() => {
-								const turns: Array<{ user?: WireBtwMsg; assistant?: WireBtwMsg }> = [];
-								for (const m of btwMessages) {
-									if (m.role === "user") {
-										turns.push({ user: m });
-									} else {
-										const last = turns[turns.length - 1];
-										if (last && !last.assistant) last.assistant = m;
-										else turns.push({ assistant: m });
-									}
-								}
-								const clipLine = (s: string, max = 48) => {
-									const line = s.split(/\r?\n/).map((x) => x.trim()).find(Boolean) ?? "";
-									return line.length > max ? `${line.slice(0, max)}…` : line;
-								};
-								return (
-									<div className={`btw-inline-block ${btwCardCollapsed ? "btw-inline-collapsed" : ""}`} role="region" aria-label={btwName}>
-										<div className="btw-inline-head">
-											<div
-												className="btw-inline-identity"
-												onClick={() => setBtwCardCollapsed((c) => !c)}
-												style={{ cursor: "pointer" }}
-											>
-												<span className="btw-inline-avatar" aria-hidden="true">
-													{btwProfile.avatar ? (
-														<img src={personaAvatarUrl("__btw__", btwProfile.bust)} alt="" />
-													) : (
-														btwName.slice(0, 1)
-													)}
-												</span>
-												<span className="btw-inline-name">{btwName}</span>
-												<span className="btw-inline-badge">
-													{btwCardCollapsed
-														? t("已折叠 {n} 轮对话 · 点击展开", { n: turns.length })
-														: t("旁路协作 · 不入剧情历史")}
-												</span>
-											</div>
-											<div className="btw-inline-head-acts">
-												{btwStreaming ? (
-													<button
-														type="button"
-														className="btw-inline-btn"
-														onClick={() => ws.send({ type: "prompt", text: "/btw stop" })}
-													>
-														{t("停止")}
-													</button>
-												) : (
-													<button
-														type="button"
-														className="btw-inline-btn"
-														onClick={() => ws.send({ type: "prompt", text: "/btw clear" })}
-														title={t("清空助手记忆并重新开始")}
-													>
-														{t("清空")}
-													</button>
-												)}
-												<button
-													type="button"
-													className={`btw-inline-close ${btwCardCollapsed ? "is-collapsed" : ""}`}
-													onClick={() => setBtwCardCollapsed((c) => !c)}
-													title={btwCardCollapsed ? t("展开旁路对话") : t("折叠旁路对话")}
-													aria-label={btwCardCollapsed ? t("展开旁路对话") : t("折叠旁路对话")}
-												>
-													<IconChevronDown size={15} />
-												</button>
-											</div>
-										</div>
-										{!btwCardCollapsed && (
-											<div className="btw-inline-body">
-												{turns.map((turn, ti) => {
-													const isLast = ti === turns.length - 1;
-													const uText = turn.user?.text ?? "";
-													const aMsg = turn.assistant;
-													const aText = aMsg?.text ?? "";
-													return (
-														<details key={ti} className="btw-turn-fold" open={isLast}>
-															<summary className="btw-turn-summary">
-																<span className="btw-mention-pill">@{btwName}</span>
-																<span className="btw-turn-summary-q">{clipLine(uText, 42) || t("提问")}</span>
-																{aText.trim() && (
-																	<span className="btw-turn-summary-a">· {clipLine(aText, 48)}</span>
-																)}
-															</summary>
-															<div className="btw-turn-content">
-																{btwEditingTurn === ti ? (
-																	<div className="btw-turn btw-turn-user">
-																		<textarea
-																			className="panel-search ta"
-																			rows={3}
-																			value={btwEditDraft}
-																			autoFocus
-																			onChange={(e) => setBtwEditDraft(e.target.value)}
-																		/>
-																		<div className="btw-turn-foot" style={{ marginTop: 6 }}>
-																			<button
-																				type="button"
-																				className="btw-inline-btn"
-																				disabled={!btwEditDraft.trim()}
-																				onClick={() => {
-																					const nextQ = btwEditDraft.trim();
-																					if (!nextQ) return;
-																					setBtwEditingTurn(null);
-																					ws.send({ type: "prompt", text: `/btw retry #${ti + 1} ${nextQ}` });
-																				}}
-																			>
-																				{t("保存并重试")}
-																			</button>
-																			<button
-																				type="button"
-																				className="btw-inline-btn"
-																				onClick={() => setBtwEditingTurn(null)}
-																			>
-																				{t("取消")}
-																			</button>
-																		</div>
-																	</div>
-																) : (
-																	uText && (
-																		<div className="btw-turn btw-turn-user">
-																			<span className="btw-user-text">{uText}</span>
-																		</div>
-																	)
-																)}
-																{aMsg && (
-																	<div className="btw-turn btw-turn-assistant">
-																		{aMsg.tools && aMsg.tools.length > 0 && (
-																			<div className="btw-tool-chips">
-																				{aMsg.tools.map((tl, tli) => (
-																					<span key={tli} className="btw-tool-chip">
-																						{tl}
-																					</span>
-																				))}
-																			</div>
-																		)}
-																		{aMsg.thinking && aMsg.thinking.trim().length > 0 && (
-																			<details className="btw-thinking">
-																				<summary>{t("思考过程")}</summary>
-																				<div className="btw-thinking-body">{aMsg.thinking}</div>
-																			</details>
-																		)}
-																		{aText.trim() ? (
-																			<div className="btw-reply-md">{renderMarkdown(aText)}</div>
-																		) : btwStreaming && isLast ? (
-																			<div className="info-line pulse">{t("正在思考…")}</div>
-																		) : null}
-																	</div>
-																)}
-																{!btwStreaming && btwEditingTurn !== ti && (
-																	<div className="btw-turn-foot">
-																		<button
-																			type="button"
-																			className="btw-inline-btn"
-																			onClick={() => ws.send({ type: "prompt", text: `/btw retry #${ti + 1}` })}
-																			title={t("重新生成本轮助手回复")}
-																		>
-																			{t("重试")}
-																		</button>
-																		{uText && (
-																			<button
-																				type="button"
-																				className="btw-inline-btn"
-																				onClick={() => {
-																					setBtwEditDraft(uText);
-																					setBtwEditingTurn(ti);
-																				}}
-																				title={t("修改本轮提问并重新生成")}
-																			>
-																				{t("修改")}
-																			</button>
-																		)}
-																		<button
-																			type="button"
-																			className="btw-inline-btn"
-																			onClick={() => ws.send({ type: "prompt", text: `/btw rewind ${turns.length - ti}` })}
-																			title={t("回退到此轮之前（撤销本轮及之后的旁路对话）")}
-																		>
-																			{t("回退")}
-																		</button>
-																		<button
-																			type="button"
-																			className="btw-inline-btn"
-																			onClick={() => ws.send({ type: "prompt", text: `/btw delete ${ti + 1}` })}
-																			title={t("删除本轮旁路对话")}
-																		>
-																			{t("删除")}
-																		</button>
-																		{aText.trim() && (
-																			<>
-																				<button
-																					type="button"
-																					className="btw-inline-btn"
-																					onClick={() => {
-																						const lines = aText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-																						const noteLine = lines.find((l) => /导演备注/.test(l)) ?? lines.find((l) => l.startsWith(">")) ?? aText.trim();
-																						const cleaned = noteLine
-																							.replace(/^>\s*/, "")
-																							.replace(/^\*\*【?导演备注】?\*\*[：:]?\s*/, "")
-																							.replace(/^【?导演备注】?[：:]?\s*/, "")
-																							.trim();
-																						if (cleaned) {
-																							setNoteRows((rs) => [...rs.filter((x) => x.trim()), cleaned]);
-																							pushToast("info", t("已填入备注行"));
-																						}
-																					}}
-																				>
-																					{t("填入备注")}
-																				</button>
-																				<button
-																					type="button"
-																					className="btw-inline-btn"
-																					onClick={() => doCopy(aText)}
-																				>
-																					{t("复制")}
-																				</button>
-																			</>
-																		)}
-																	</div>
-																)}
-															</div>
-														</details>
-													);
-												})}
-											</div>
-										)}
-									</div>
-								);
-							})()}
-								{!welcome && draftWorkspace && <DraftPanel workspace={draftWorkspace} busy={busy}
-									revisions={draftHistory?.id === draftWorkspace.id ? draftHistory.revisions : undefined}
-									onInspect={() => ws.send({ type: "draft_history", id: draftWorkspace.id })}
-									onRestore={(version) => ws.send({ type: "draft_restore", id: draftWorkspace.id, version, expectedVersion: draftWorkspace.version })} />}
-								{!welcome && activeChoice && (
-								<ChoiceCard
-									choice={activeChoice}
-									onReply={(r) => {
-										ws.send({ type: "choice_reply", id: activeChoice.id, ...r });
-										setActiveChoice(null);
-									}}
-								/>
-							)}
+							{roleplayTailWidgets}
 						</div>
 					</div>
+					)}
 
-					{!welcome && !atBottom && (
+					{!roleplayReader && !atBottom && (
 						<button className="jump-bottom" onClick={jumpToBottom} title={t("回到最新")} aria-label={t("回到最新")}>
 							<IconChevronDown size={17} />
 						</button>
 					)}
 					</div>
-					{!welcome && !agentSplit && chatTocOpen && (
+					{!agentSplit && !roleplayReader && chatTocOpen && (
 						<ChatOutlineDrawer
 							floors={extractOutlineFloors(blocks, charName, userName)}
+							workspaceId={currentWorkspaceId}
 							chatId={currentSession?.chatId ?? null}
 							onClose={() => setChatTocOpen(false)}
 							onJump={(floor) => {
@@ -4511,57 +4543,30 @@ export default function App() {
 							}}
 						/>
 					)}
-					{rightPanel && (() => {
+					{rightPanel && !rightPanel.startsWith("agent:") && (() => {
+						const Icon = PANEL_ICON[rightPanel as PanelId] || IconStatus;
 						const pane = (
-							<aside className="stage-col stage-col-right" aria-label={panelLabel(rightPanel) || t("状态栏")}>
+							<aside
+								className={`stage-col stage-col-right ${isMobileView && agentSplit ? "stage-col-right-agent-mobile" : ""}`}
+								aria-label={panelLabel(rightPanel) || t("局内状态")}
+							>
 								<div className="stage-col-head">
 									<span className="stage-col-title">
-										{(() => {
-											const isAg = rightPanel.startsWith("agent:");
-											const ag = isAg ? agentPanels.find((p) => agentId(p.name) === rightPanel) : undefined;
-											const Icon = ag ? IconDock : PANEL_ICON[rightPanel as PanelId] || IconStatus;
-											return (
-												<>
-													<Icon size={14} />
-													<span>{ag ? ag.name : panelLabel(rightPanel) || t("状态栏")}</span>
-												</>
-											);
-										})()}
+										<Icon size={14} />
+										<span>{panelLabel(rightPanel) || t("局内状态")}</span>
 									</span>
 									<button
 										type="button"
 										className="icon-btn"
 										onClick={() => openRight(null)}
 										title={t("收起")}
-										aria-label={t("收起状态栏")}
+										aria-label={t("收起局内状态")}
 									>
 										<IconClose size={15} />
 									</button>
 								</div>
 								<div className="stage-col-body">
-									{(() => {
-										if (rightPanel.startsWith("agent:")) {
-											const ag = agentPanels.find((p) => agentId(p.name) === rightPanel);
-											if (!ag) return null;
-											return (
-												<ArtifactPanel
-													key={ag.name}
-													panel={ag}
-													data={worldState?.panelData?.[ag.name]}
-													onSaved={(p) => {
-														setAgentPanels((list) =>
-															list.map((x) =>
-																x.name === p.name
-																	? { ...x, kind: p.kind as typeof x.kind, content: p.content, updatedAt: p.updatedAt }
-																	: x,
-															),
-														);
-													}}
-												/>
-											);
-										}
-										return renderPanel(rightPanel as PanelId);
-									})()}
+									{renderPanel(rightPanel as PanelId)}
 								</div>
 							</aside>
 						);
@@ -4586,8 +4591,7 @@ export default function App() {
 						}}
 					>
 						{/* 生效世界状态与角色卡脚本快捷按钮：输入框上方，与输入同宽一排 */}
-						{!welcome && (
-							<div className="composer-shell status-above">
+						<div className="composer-shell status-above">
 							{conversationMode === "roleplay" && (
 								<StatusStrip
 									state={worldState}
@@ -4612,7 +4616,6 @@ export default function App() {
 								</div>
 							)}
 						</div>
-						)}
 						{/* 扮演/工作的开关已上移到顶栏副标题（PLAN-FRONTEND-V2 §四），此处不再重复一条 */}
 						{(pending.length > 0 || uploading) && (
 							<div className="composer-shell attach-row">
@@ -4638,30 +4641,6 @@ export default function App() {
 							</div>
 						)}
 						<div className="composer-shell composer-box">
-							{showBtwMentionPop && (
-								<div className="cmd-pop">
-									<button
-										type="button"
-										className="cmd-item active"
-										onMouseDown={(e) => {
-											e.preventDefault();
-											completeBtwMention();
-										}}
-									>
-										<span className="cmd-name btw-pop-name">
-											<span className="btw-pop-avatar" aria-hidden="true">
-												{btwProfile.avatar ? (
-													<img src={personaAvatarUrl("__btw__", btwProfile.bust)} alt="" />
-												) : (
-													btwName.slice(0, 1)
-												)}
-											</span>
-											@{btwName}
-										</span>
-										<span className="cmd-desc">{t("向旁路助手提问、点评剧情或修改设定（不进入剧情历史）")}</span>
-									</button>
-								</div>
-							)}
 							{suggestions.length > 0 && (
 								<div className="cmd-pop">
 									{suggestions.map((c, i) => (
@@ -4698,9 +4677,9 @@ export default function App() {
 												autoFocus={i === noteRows.length - 1}
 												onChange={(e) => setNoteRows((rs) => rs.map((r, j) => (j === i ? e.target.value : r)))}
 												onKeyDown={(e) => {
-													if (!coarse && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+													if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
 														e.preventDefault();
-														send();
+														inputRef.current?.focus();
 													}
 												}}
 											/>
@@ -4731,7 +4710,17 @@ export default function App() {
 								id="send_textarea"
 								ref={inputRef}
 								value={input}
-								placeholder={conn === "open" ? (conversationMode === "authoring" ? t("描述要做的事：改卡、写前端或脚本、整理文件…") : conversationMode === "agent" ? t("讨论剧情、下达写作指令；正文由 agent 写入文件…") : userName ? t("以「{name}」的身份发言…", { name: userName }) : t("输入消息…")) : t("等待连接…")}
+								placeholder={
+									conn === "open"
+										? isGlobalSession
+											? t("全局独立对话：聊聊想法、移植预设、整理素材或管理工作区…")
+											: conversationMode === "agent"
+												? t("讨论剧情、下达写作指令；正文由 agent 写入文件…")
+												: userName
+													? t("以「{name}」的身份发言…", { name: userName })
+													: t("输入消息…")
+										: t("等待连接…")
+								}
 								rows={2}
 								onFocus={() => {
 									setComposerTools(false);
@@ -4751,17 +4740,6 @@ export default function App() {
 									e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
 								}}
 								onKeyDown={(e) => {
-									if (showBtwMentionPop) {
-										if (e.key === "Escape") {
-											setCmdDismissed(true);
-											return;
-										}
-										if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing)) {
-											e.preventDefault();
-											completeBtwMention();
-											return;
-										}
-									}
 									if (suggestions.length > 0) {
 										const sel = suggestions[cmdIndex] ?? suggestions[0];
 										if (e.key === "ArrowDown") {
@@ -4860,27 +4838,6 @@ export default function App() {
 											</button>
 											<button
 												type="button"
-												className={`dock-btn ${isAddressingBtw ? "active" : ""}`}
-												title={t("在输入框插入 @{name}，向旁路助手提问或修改设定（不进入剧情历史）", { name: btwName })}
-												aria-label={t("唤出助手")}
-												onClick={() => {
-													setInput((prev) => {
-														const s = prev.trimStart();
-														const prefix = `@${btwName}`;
-														if (s.toLowerCase().startsWith(prefix.toLowerCase()) && (s.length === prefix.length || /^\s/.test(s.slice(prefix.length)))) {
-															return s.slice(prefix.length).replace(/^\s+/, "");
-														}
-														return `@${btwName} ${s}`;
-													});
-													setComposerTools(false);
-													requestAnimationFrame(() => inputRef.current?.focus());
-												}}
-											>
-												<span className="btw-at-glyph" aria-hidden="true">@</span>
-												<span className="composer-tool-label">{btwName}</span>
-											</button>
-											<button
-												type="button"
 												className="dock-btn"
 												title={t("上传图片/文件（也可拖入或粘贴）")}
 												aria-label={t("上传图片或文件")}
@@ -4899,29 +4856,7 @@ export default function App() {
 									toast={pushToast}
 									onOpenConnect={() => openLeft("connect")}
 								/>
-								{isAddressingBtw ? (
-									btwStreaming ? (
-										<button
-											id="mes_stop"
-											className="btn btn-stop mes_stop"
-											onClick={() => ws.send({ type: "prompt", text: "/btw stop" })}
-											title={t("停止")}
-											aria-label={t("停止生成")}
-										>
-											<IconStop size={18} />
-										</button>
-									) : (
-										<button
-											className="btn btn-send"
-											onClick={send}
-											disabled={!parseBtwText(input) || conn !== "open"}
-											title={t("发送")}
-											aria-label={t("发送")}
-										>
-											<IconSend size={17} />
-										</button>
-									)
-								) : busy ? (
+								{busy ? (
 									<button
 										id="mes_stop"
 										className="btn btn-stop mes_stop"
@@ -4933,11 +4868,21 @@ export default function App() {
 											setThinkingLive(false);
 											setToolNote(null);
 											// 无条件留痕：刚开拍就停（无正文无思考）也不许消息凭空消失（8/05）。
-											// 正文没有时给占位——有思考引用思考，都没有明示「已停止」。
-											const text = streamRef.current;
-											const thinking = streamThinkingRef.current.trim();
+											// 正文没有时给占位——有思考引用思考，都没有明示「已停止」；兼顾工具后 turnSegsRef 里的已生成片段。
 											const acts = turnActsRef.current;
 											const segs = turnSegsRef.current;
+											const segText = segs
+												.filter((s): s is { kind: "text"; text: string; draft?: boolean } => s.kind === "text")
+												.map((s) => s.text)
+												.join("\n\n")
+												.trim();
+											const segThinking = segs
+												.filter((s): s is { kind: "thinking"; text: string } => s.kind === "thinking")
+												.map((s) => s.text)
+												.join("\n\n")
+												.trim();
+											const text = streamRef.current.trim() ? streamRef.current : segText;
+											const thinking = streamThinkingRef.current.trim() || segThinking;
 											resetActs();
 											resetSegs();
 											clearStream();
@@ -4955,6 +4900,17 @@ export default function App() {
 												unfinished: true,
 											};
 											setMessages((ms) => upsertTurnReply(ms, leftover));
+											if (streamModeRef.current === "roleplay") {
+												setRpLeftover({
+													charName,
+													userName: userName || t("你"),
+													pendingUserText: pendingRpUserRef.current,
+													text: leftover.text,
+													...(thinking ? { thinking } : {}),
+													...(segs.length ? { segments: segs } : {}),
+													liveSkin,
+												});
+											}
 											ws.send({ type: "abort" });
 										}}
 										title={t("停止")}
@@ -4976,11 +4932,9 @@ export default function App() {
 							</div>
 						</div>
 						{/* 会话用量：输入框下方，右缘与输入框齐平 */}
-						{!welcome && (
-							<div className="composer-shell session-stats-wrap">
+						<div className="composer-shell session-stats-wrap">
 							<SessionStatsBar stats={stats} compacting={compacting} />
 						</div>
-						)}
 					</footer>
 				</main>
 				</div>
@@ -5026,6 +4980,23 @@ export default function App() {
 									key={ag.name}
 									panel={ag}
 									data={worldState?.panelData?.[ag.name]}
+									onEditSource={
+										currentWorkspaceId
+											? (fileRelPath) => {
+													setFloatPanel(null);
+													setRightPanel(null);
+													setLeftPanel(null);
+													setStudioOpen(false);
+													setFsSelection({
+														scope: { kind: "workspace", workspace: currentWorkspaceId },
+														scopeLabel: charName || currentWorkspaceId,
+														relPath: fileRelPath,
+														kind: "file",
+													});
+													if (mobileRef.current) setSidebarOpen(false);
+												}
+											: undefined
+									}
 									onSaved={(p) => {
 										setAgentPanels((list) =>
 											list.map((x) =>
@@ -5043,15 +5014,14 @@ export default function App() {
 					);
 				})()}
 			{/*
-			  * 梨园自己的悬浮球：常驻的面板启动器（世界线 / 登场名录 / agent 自建面板）。
-			  * 顶栏与底栏的老入口都留着——它是多一条路，不是替换掉肌肉记忆。
+			  * 梨园悬浮球：仅在左栏收起或移动端展示，避免桌面端与左栏「面板」区冗余重叠。
 			  */}
-			{!studioOpen && !welcome && (!isMobileView || (!middleOpen && !rightPanel && !chatTocOpen && !composerTools && !sidebarOpen && !namingProject && !storeOpen)) && (
+			{!studioOpen && !isGlobalSession && (!sidebarOpen || isMobileView) && (!isMobileView || (!middleOpen && !rightPanel && !chatTocOpen && !composerTools && !sidebarOpen && !storeOpen)) && (
 				<PanelOrb
 					entries={[
 					{
 						id: "status",
-						label: t("状态栏"),
+						label: t("局内状态"),
 						icon: <IconStatus size={14} />,
 						active: rightPanel === "status",
 					},
@@ -5059,19 +5029,13 @@ export default function App() {
 						id: "worldline",
 						label: t("世界线"),
 						icon: <IconWorldline size={14} />,
-						active: rightPanel === "worldline",
-					},
-					{
-						id: "roster",
-						label: t("登场名录"),
-						icon: <IconRoster size={14} />,
-						active: rightPanel === "roster",
+						active: floatPanel === "worldline",
 					},
 					...agentPanels.map((p) => ({
 						id: agentId(p.name),
 						label: p.name,
 						icon: <IconDock size={14} />,
-						active: floatPanel === agentId(p.name) || rightPanel === agentId(p.name),
+						active: floatPanel === agentId(p.name),
 					})),
 				]}
 				onPick={(id) => {

@@ -90,7 +90,9 @@ function globSource(pattern: string): string {
 		.join("[\\s\\S]*");
 }
 
-/** 词边界匹配：命中必须起于词首、止于词尾（`rm -rf /` 不误伤 `rm -rf /var/log`） */
+const DENY_BOUNDARY_RE = /[\s;&|()\r\n]/;
+
+/** 词边界匹配：命中必须起于词首、止于词尾（空格及 shell 分隔符 `;`/`&`/`|` 均视作词边界，防 `rm -rf /; echo ok` 绕过） */
 export function matchDenylist(command: string, rules: DenylistRule[]): DenylistRule | undefined {
 	const norm = normalizeCommand(command);
 	if (!norm) return undefined;
@@ -100,8 +102,8 @@ export function matchDenylist(command: string, rules: DenylistRule[]): DenylistR
 		for (const m of norm.matchAll(re)) {
 			const start = m.index ?? 0;
 			const end = start + m[0].length;
-			const before = start === 0 || norm[start - 1] === " ";
-			const after = end === norm.length || norm[end] === " ";
+			const before = start === 0 || DENY_BOUNDARY_RE.test(norm[start - 1]!);
+			const after = end === norm.length || DENY_BOUNDARY_RE.test(norm[end]!);
 			if (before && after) return rule;
 		}
 	}

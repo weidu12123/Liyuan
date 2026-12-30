@@ -15,6 +15,41 @@ import { t } from "../i18n/index.ts";
  */
 export const PanelRefreshContext = createContext(0);
 
+/** 单面板定向手动刷新上下文：点工作区右上角刷新图标时只递增当前面板的 tick，绝不连累其他保活面板 */
+export const PanelManualRefreshContext = createContext(0);
+
+export function usePanelManualRefreshTick(): number {
+	return useContext(PanelManualRefreshContext);
+}
+
+/** 轻量按主题订阅的面板刷新通道（如 "models" / "config" / "memory"），避免改一次模型牵连全站大面板重拉 */
+const topicEpochs = new Map<string, number>();
+const topicListeners = new Map<string, Set<(n: number) => void>>();
+
+export function bumpPanelTopic(topic: string): void {
+	const next = (topicEpochs.get(topic) ?? 0) + 1;
+	topicEpochs.set(topic, next);
+	const set = topicListeners.get(topic);
+	if (set) for (const fn of set) fn(next);
+}
+
+export function usePanelTopicTick(topic: string): number {
+	const [tick, setTick] = useState(0);
+	useEffect(() => {
+		let set = topicListeners.get(topic);
+		if (!set) {
+			set = new Set();
+			topicListeners.set(topic, set);
+		}
+		const onBump = (n: number) => setTick(n);
+		set.add(onBump);
+		return () => {
+			set!.delete(onBump);
+		};
+	}, [topic]);
+	return tick;
+}
+
 /** watchAgent 面板额外订阅的外部 bump（与 agentTick 正交） */
 let watchBumpEpoch = 0;
 const watchBumpListeners = new Set<(n: number) => void>();
@@ -63,6 +98,8 @@ export interface PanelData<T> {
 	data: T | null;
 	error: string | null;
 	loading: boolean;
+	/** 任意一次后台或前台拉取进行中（包括有缓存后的静默重拉，供刷新按钮禁用与反馈用） */
+	refreshing: boolean;
 	reload: () => void;
 }
 
@@ -79,21 +116,34 @@ export interface PanelData<T> {
  */
 export function usePanelData<T>(
 	loader: () => Promise<T>,
-	opts?: { watchAgent?: boolean; /** 与 apiGet 路径一致，用于同步水合 */ cacheKey?: string },
+	opts?: {
+		watchAgent?: boolean;
+		/** 仅订阅指定主题的定点刷新（如 ["models", "config"]），互不干扰其他面板 */
+		topics?: string[];
+		/** 与 apiGet 路径一致，用于同步水合 */
+		cacheKey?: string;
+		/** false 时跳过网络拉取（用于保活多实例面板按 tab/section 惰性启用） */
+		enabled?: boolean;
+	},
 ): PanelData<T> {
+	const enabled = opts?.enabled !== false;
 	const cacheKey = opts?.cacheKey;
-	const seeded = cacheKey ? apiGetPeek<T>(cacheKey) : null;
+	const topicsKey = opts?.topics?.join("|") ?? "";
+	const seeded = enabled && cacheKey ? apiGetPeek<T>(cacheKey) : null;
 	const [data, setData] = useState<T | null>(() => seeded);
 	const [error, setError] = useState<string | null>(null);
-	const [loading, setLoading] = useState(() => seeded == null);
+	const [loading, setLoading] = useState(() => enabled && seeded == null);
+	const [refreshing, setRefreshing] = useState(false);
 	const [tick, setTick] = useState(0);
 	const [watchBump, setWatchBump] = useState(0);
+	const [topicTick, setTopicTick] = useState(0);
 	const agentTick = useContext(PanelRefreshContext);
+	const manualTick = useContext(PanelManualRefreshContext);
 	const effectiveAgentTick = opts?.watchAgent ? agentTick + watchBump : 0;
 	const hasDataRef = useRef(seeded != null);
 	/** 上一轮 effect 用的 cacheKey：变了＝换了一份数据（换书/换目标），旧 data 必须先撤 */
 	const keyRef = useRef(cacheKey);
-	/** 本次挂载是否已跑过 effect：区分「打开面板」与「reload/agentTick」 */
+	/** 本次挂载是否已跑过 effect：区分「打开面板」与「reload/agentTick/manualTick」 */
 	const ranOnceRef = useRef(false);
 	const loaderRef = useRef(loader);
 	loaderRef.current = loader;
@@ -108,6 +158,28 @@ export function usePanelData<T>(
 	}, [opts?.watchAgent]);
 
 	useEffect(() => {
+		if (!topicsKey) return;
+		const list = topicsKey.split("|").filter(Boolean);
+		const onBump = () => setTopicTick((v) => v + 1);
+		for (const tp of list) {
+			let set = topicListeners.get(tp);
+			if (!set) {
+				set = new Set();
+				topicListeners.set(tp, set);
+			}
+			set.add(onBump);
+		}
+		return () => {
+			for (const tp of list) topicListeners.get(tp)?.delete(onBump);
+		};
+	}, [topicsKey]);
+
+	useEffect(() => {
+		if (!enabled) {
+			setLoading(false);
+			setRefreshing(false);
+			return;
+		}
 		let alive = true;
 		// cacheKey 换了：现在显示的是另一份数据，不撤旧 data 会把 A 的内容当 B 显示
 		const keyChanged = keyRef.current !== cacheKey;
@@ -125,18 +197,20 @@ export function usePanelData<T>(
 				hasDataRef.current = true;
 			}
 		}
-		// 「打开面板」且缓存新鲜 ⇒ 收工，不发请求
+		// 「打开面板」且缓存新鲜 ⇒ 收工，不发请求（但手动刷新/topicTick/reload 必走网络）
 		const openingWithCache = (!ranOnceRef.current || keyChanged) && hasDataRef.current;
 		ranOnceRef.current = true;
 		if (openingWithCache) {
 			setLoading(false);
+			setRefreshing(false);
 			setError(null);
 			return;
 		}
 		const silent = hasDataRef.current;
 		if (!silent) setLoading(true);
+		setRefreshing(true);
 		setError(null);
-		// 走到这里的都是「要真数据」：reload / 右上角刷新 / agentTick / 缓存未命中
+		// 走到这里的都是「要真数据」：reload / 右上角定向刷新 / topicTick / agentTick / 缓存未命中
 		runWithPanelFetchBypass(() => loaderRef.current())
 			.then((d) => {
 				if (alive) {
@@ -148,23 +222,28 @@ export function usePanelData<T>(
 				if (alive) setError(e instanceof Error ? e.message : String(e));
 			})
 			.finally(() => {
-				if (alive) setLoading(false);
+				if (alive) {
+					setLoading(false);
+					setRefreshing(false);
+				}
 			});
 		return () => {
 			alive = false;
 		};
-	}, [tick, effectiveAgentTick, cacheKey]);
+	}, [enabled, tick, effectiveAgentTick, manualTick, topicTick, cacheKey]);
 
 	const reload = useCallback(() => setTick((t) => t + 1), []);
-	return { data, error, loading, reload };
+	return { data, error, loading, refreshing, reload };
 }
 
-/** 异步动作按钮状态：防重入 + 错误回显 */
+/** 异步动作按钮状态：同步 ref 防同帧双击重入 + 错误回显 */
 export function useAction(toast?: (level: "info" | "warning" | "error", text: string) => void) {
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
 	const run = useCallback(
 		async (fn: () => Promise<void>, doneText?: string) => {
-			if (busy) return;
+			if (busyRef.current) return;
+			busyRef.current = true;
 			setBusy(true);
 			try {
 				await fn();
@@ -172,10 +251,11 @@ export function useAction(toast?: (level: "info" | "warning" | "error", text: st
 			} catch (e) {
 				toast?.("error", e instanceof Error ? e.message : String(e));
 			} finally {
+				busyRef.current = false;
 				setBusy(false);
 			}
 		},
-		[busy, toast],
+		[toast],
 	);
 	return { busy, run };
 }

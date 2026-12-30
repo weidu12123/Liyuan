@@ -20,8 +20,20 @@ const loadMermaid = (): Promise<MermaidApi> => {
 		const s = document.createElement("script");
 		s.src = MERMAID_SRC;
 		s.async = true;
-		s.onload = () => (w.mermaid ? resolve(w.mermaid) : reject(new Error("mermaid 未挂上"))); // i18n-ignore：内部错误，只进 catch，不上屏
-		s.onerror = () => reject(new Error("mermaid 加载失败")); // i18n-ignore：同上
+		// 显式放行：避免启用作者脚本时被 ScriptHost 的外链脚本守卫拦截
+		s.setAttribute("data-liyuan-allow", "1");
+		s.onload = () => {
+			if (w.mermaid) {
+				resolve(w.mermaid);
+			} else {
+				loading = null;
+				reject(new Error("mermaid 未挂上")); // i18n-ignore：内部错误，只进 catch，不上屏
+			}
+		};
+		s.onerror = () => {
+			loading = null;
+			reject(new Error("mermaid 加载失败")); // i18n-ignore：同上
+		};
 		document.head.appendChild(s);
 	});
 	return loading;
@@ -32,6 +44,12 @@ let seq = 0;
 export function MermaidBlock({ code }: { code: string }) {
 	const [svg, setSvg] = useState<string | null>(null);
 	const [failed, setFailed] = useState(false);
+	const [themeTick, setThemeTick] = useState(0);
+	useEffect(() => {
+		const onTheme = () => setThemeTick((n) => n + 1);
+		window.addEventListener("liyuan:theme-change", onTheme);
+		return () => window.removeEventListener("liyuan:theme-change", onTheme);
+	}, []);
 	useEffect(() => {
 		let live = true;
 		setSvg(null);
@@ -45,7 +63,7 @@ export function MermaidBlock({ code }: { code: string }) {
 			})
 			.catch(() => { if (live) setFailed(true); });
 		return () => { live = false; };
-	}, [code]);
+	}, [code, themeTick]);
 	if (failed) return <pre className="msg-md-code" data-lang="mermaid"><code>{code}</code></pre>;
 	if (!svg) return <pre className="msg-md-code msg-mermaid-pending" data-lang="mermaid"><code>{code}</code></pre>;
 	return <div className="msg-mermaid" dangerouslySetInnerHTML={{ __html: svg }} />;

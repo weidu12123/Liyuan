@@ -34,52 +34,142 @@ export function apiGetPeek<T>(path: string): T | null {
 /** 写接口路径 → 需要失效的 GET 前缀（精细化，避免牵连无关面板） */
 function invalidateAfterWrite(writePath: string): void {
 	const p = writePath.split("?")[0];
-	// 更具体的规则须排在前面（先匹配先清；可多规则命中）
-	const rules: Array<{ test: RegExp; prefixes: string[] }> = [
-		// 卡内嵌世界书另存并挂载：同时改 lorebooks 文件列表 + config 挂载
+	// 更具体的规则须排在前面（先匹配先清；stop=true 表示不再落入后续宽泛规则）
+	const rules: Array<{ test: RegExp; prefixes: string[]; clearAll?: boolean; stop?: boolean }> = [
+		// V3 工作区切换/增删/打包/回滚
 		{
-			test: /^\/api\/card\/import-embedded-lore$/,
-			prefixes: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card", "/api/cards", "/api/cardfront"],
+			test: /^\/api\/workspaces\/switch$/,
+			prefixes: [
+				"/api/workspaces",
+				"/api/workspace",
+				"/api/card",
+				"/api/cardfront",
+				"/api/rules",
+				"/api/personas",
+				"/api/config",
+				"/api/fs",
+				"/api/memory",
+				"/api/worldline",
+				"/api/story",
+				"/api/stage-skills",
+				"/api/mcp",
+				"/api/sessions",
+			],
+			stop: true,
 		},
-		// 换卡 / 卡详情写：必须连带清 cardfront 与 lorebooks（目标卡若保存过世界书选择会自动切换）
-		{ test: /^\/api\/cardfront/, prefixes: ["/api/cardfront"] },
-		{ test: /^\/api\/cards?/, prefixes: ["/api/card", "/api/cards", "/api/cardfront", "/api/card-agents", "/api/rules", "/api/lorebooks", "/api/lorebook", "/api/personas", "/api/config", "/api/fs"] },
+		{
+			test: /^\/api\/workspaces?/,
+			prefixes: [
+				"/api/workspaces",
+				"/api/workspace",
+				"/api/library",
+				"/api/card",
+				"/api/cardfront",
+				"/api/rules",
+				"/api/fs",
+				"/api/config",
+				"/api/story",
+				"/api/memory",
+				"/api/stage-skills",
+				"/api/mcp",
+				"/api/worldline",
+				"/api/sessions",
+			],
+			stop: true,
+		},
+		{
+			test: /^\/api\/library\//,
+			prefixes: ["/api/library", "/api/workspaces", "/api/workspace", "/api/card", "/api/fs", "/api/config"],
+			stop: true,
+		},
+		// 换卡：同时影响记忆、世界线、正文、卡技能、MCP 与面板配置
+		{
+			test: /^\/api\/card\/switch$/,
+			prefixes: [
+				"/api/card",
+				"/api/cardfront",
+				"/api/rules",
+				"/api/personas",
+				"/api/config",
+				"/api/fs",
+				"/api/memory",
+				"/api/worldline",
+				"/api/story",
+				"/api/stage-skills",
+				"/api/mcp",
+				"/api/sessions",
+			],
+			stop: true,
+		},
+		// 皮肤开关只影响 cardfront 与 config，不误杀其余 10 个前缀
+		{ test: /^\/api\/cardfront/, prefixes: ["/api/cardfront", "/api/config"], stop: true },
+		// 卡详情/工坊写：包含回收站与保险库
+		{
+			test: /^\/api\/card\b/,
+			prefixes: [
+				"/api/card",
+				"/api/cardfront",
+				"/api/rules",
+				"/api/personas",
+				"/api/config",
+				"/api/fs",
+				"/api/assets/trash",
+				"/api/assets/vault",
+			],
+		},
 		{ test: /^\/api\/persona/, prefixes: ["/api/personas", "/api/config"] },
-		// 挂载/改书 ⇒ 卡档案里的（世界书·…）镜像条目随之重写；装载/拨开关 ⇒ （预设）条目落进卡文件——两份文件的缓存一起失效
-		{ test: /^\/api\/lorebook/, prefixes: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents", "/api/rules", "/api/fs"] },
-		{ test: /^\/api\/preset/, prefixes: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules", "/api/fs"] },
 		{ test: /^\/api\/mcp/, prefixes: ["/api/mcp"] },
-		{ test: /^\/api\/(?:stage-)?skills/, prefixes: ["/api/skills", "/api/stage-skills", "/api/fs"] },
+		{ test: /^\/api\/stage-skills/, prefixes: ["/api/stage-skills", "/api/fs"] },
 		{ test: /^\/api\/memory/, prefixes: ["/api/memory", "/api/fs"] },
-		{ test: /^\/api\/agent-/, prefixes: ["/api/agent-config", "/api/agent-profiles", "/api/models"] },
-		{ test: /^\/api\/models/, prefixes: ["/api/models", "/api/agent-config"] },
-		{ test: /^\/api\/channels/, prefixes: ["/api/models", "/api/agent-config", "/api/agent-profiles"] },
-		{ test: /^\/api\/config/, prefixes: ["/api/config", "/api/commands", "/api/rules"] },
-		{ test: /^\/api\/chats/, prefixes: ["/api/chats", "/api/fs", "/api/sessions"] },
-		{ test: /^\/api\/sessions/, prefixes: ["/api/sessions", "/api/fs"] },
+		{ test: /^\/api\/agent-/, prefixes: ["/api/agent-config", "/api/models", "/api/channels"] },
+		{ test: /^\/api\/models/, prefixes: ["/api/models", "/api/agent-config", "/api/channels"] },
+		{ test: /^\/api\/channels/, prefixes: ["/api/models", "/api/agent-config", "/api/channels"] },
+		{ test: /^\/api\/auth/, prefixes: ["/api/auth", "/api/models", "/api/agent-config"] },
+		{
+			test: /^\/api\/config/,
+			prefixes: ["/api/config", "/api/commands", "/api/rules", "/api/cardfront"],
+		},
+		{ test: /^\/api\/sessions/, prefixes: ["/api/sessions", "/api/fs", "/api/worldline"] },
+		{
+			test: /^\/api\/global-sessions/,
+			prefixes: ["/api/global-sessions", "/api/sessions", "/api/workspaces", "/api/card", "/api/cardfront", "/api/memory", "/api/story"],
+		},
+		{ test: /^\/api\/worldline/, prefixes: ["/api/worldline", "/api/sessions"] },
 		{ test: /^\/api\/story/, prefixes: ["/api/story", "/api/fs"] },
-		{ test: /^\/api\/fs/, prefixes: ["/api/fs", "/api/chats", "/api/uploads", "/api/story", "/api/card-agents", "/api/rules", "/api/stage-skills", "/api/skills"] },
-		{ test: /^\/api\/backup/, prefixes: [] },
+		{ test: /^\/api\/fs/, prefixes: ["/api/fs", "/api/workspaces", "/api/workspace", "/api/cardfront", "/api/card", "/api/uploads", "/api/story", "/api/rules", "/api/stage-skills"] },
+		{ test: /^\/api\/assets\//, prefixes: ["/api/assets/", "/api/library", "/api/card", "/api/fs"] },
+		{ test: /^\/api\/rules/, prefixes: ["/api/rules"] },
+		{ test: /^\/api\/prompt-presets/, prefixes: ["/api/prompt-presets", "/api/rules", "/api/stage-skills"] },
+		{ test: /^\/api\/bash-denylist/, prefixes: ["/api/bash-denylist"] },
+		// 备份导入整库还原：必须清全表缓存；创建备份不改数据，不清缓存
+		{ test: /^\/api\/backup\/import$/, prefixes: [], clearAll: true, stop: true },
+		{ test: /^\/api\/backup/, prefixes: [], stop: true },
+		// 只走 WS 或无 GET 缓存的写操作：显式登记避免落入全表清空
+		{ test: /^\/api\/(?:state|panels|update|tts|greeting|script|access|preview)/, prefixes: [], stop: true },
 		{ test: /^\/api\/upload/, prefixes: ["/api/uploads", "/api/fs"] },
 	];
 	let hit = false;
 	for (const r of rules) {
 		if (r.test.test(p)) {
+			if (r.clearAll) {
+				apiGetCacheClear();
+				return;
+			}
 			for (const pref of r.prefixes) apiGetCacheClear(pref);
 			hit = true;
-			// 具体规则已处理完则不必再吃宽松 cards? 规则的重复清（仍允许其它规则叠加）
-			if (r.test.source.includes("import-embedded-lore")) break;
+			if (r.stop) break;
 		}
 	}
 	// 未识别的写：整表清，保守
 	if (!hit) apiGetCacheClear();
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-	const method = (init?.method ?? "GET").toUpperCase();
+export async function api<T>(path: string, init?: RequestInit & { skipInvalidate?: boolean }): Promise<T> {
+	const { skipInvalidate, ...fetchInit } = init ?? {};
+	const method = (fetchInit.method ?? "GET").toUpperCase();
 	const res = await fetch(path, {
 		headers: { "content-type": "application/json" },
-		...init,
+		...fetchInit,
 	});
 	let data: unknown = null;
 	try {
@@ -89,7 +179,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 	}
 	const err = (data as { error?: string } | null)?.error;
 	if (!res.ok || err) throw new Error(err || t("请求失败（HTTP {status}）", { status: res.status }));
-	if (method !== "GET" && method !== "HEAD") invalidateAfterWrite(path);
+	if (!skipInvalidate && method !== "GET" && method !== "HEAD") invalidateAfterWrite(path);
 	return data as T;
 }
 
@@ -117,8 +207,15 @@ let panelFetchBypassDepth = 0;
 /** @internal 由 usePanelData 包一层；业务代码勿直接调 */
 export function runWithPanelFetchBypass<T>(fn: () => Promise<T>): Promise<T> {
 	panelFetchBypassDepth += 1;
-	return fn().finally(() => {
-		panelFetchBypassDepth -= 1;
+	let p: Promise<T>;
+	try {
+		p = fn();
+	} catch (err) {
+		panelFetchBypassDepth = Math.max(0, panelFetchBypassDepth - 1);
+		return Promise.reject(err);
+	}
+	return p.finally(() => {
+		panelFetchBypassDepth = Math.max(0, panelFetchBypassDepth - 1);
 	});
 }
 
@@ -148,22 +245,22 @@ export async function apiGet<T>(path: string, opts?: { bypassCache?: boolean }):
 export function apiGetCacheClearForPanel(panelId: string): void {
 	const map: Record<string, string[]> = {
 		// 角色板块＝卡库 + 用户角色两页签，刷新一次清两边
-		roles: ["/api/card", "/api/cards", "/api/cardfront", "/api/personas", "/api/config", "/api/lorebooks", "/api/fs"],
-		card: ["/api/card", "/api/cards", "/api/cardfront", "/api/lorebooks"],
-		lorebook: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents"],
+		roles: ["/api/workspaces", "/api/workspace", "/api/library", "/api/card", "/api/cards", "/api/cardfront", "/api/personas", "/api/config", "/api/fs", "/api/assets/trash", "/api/assets/vault"],
+		lorebook: ["/api/library/lorebooks", "/api/workspace", "/api/config", "/api/assets/trash", "/api/assets/vault"],
 		persona: ["/api/personas", "/api/config"],
-		btw: ["/api/config", "/api/agent-config"],
-		preset: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
-		presets: ["/api/preset", "/api/presets", "/api/card-agents", "/api/rules"],
-		connect: ["/api/models", "/api/agent-config", "/api/agent-profiles"],
-		powers: ["/api/mcp", "/api/skills", "/api/stage-skills"],
-		skills: ["/api/skills", "/api/stage-skills"],
+		preset: ["/api/rules", "/api/stage-skills", "/api/prompt-presets"],
+		connect: ["/api/models", "/api/agent-config", "/api/channels", "/api/config", "/api/auth"],
+		skills: ["/api/stage-skills"],
 		mcp: ["/api/mcp"],
-		settings: ["/api/config"],
-		// 媒体列表挂在 GET /api/uploads 的 media 字段，无独立 /api/media
-		uploads: ["/api/uploads", "/api/fs"],
-		project: ["/api/fs", "/api/cards"],
+		settings: ["/api/config", "/api/memory", "/api/access/status", "/api/workspaces/sandbox-grants"],
 		worldline: ["/api/worldline"],
+		"ws-sessions": ["/api/sessions", "/api/workspaces/sessions"],
+		"ws-story": ["/api/story", "/api/fs", "/api/workspace"],
+		"ws-lore": ["/api/workspace", "/api/fs", "/api/library/lorebooks"],
+		"ws-greetings": ["/api/workspace", "/api/fs", "/api/card"],
+		"ws-profile": ["/api/workspace", "/api/fs", "/api/card"],
+		"ws-artifacts": ["/api/fs", "/api/workspace"],
+		"ws-panels": ["/api/workspace", "/api/fs", "/api/cardfront"],
 	};
 	const prefixes = map[panelId];
 	if (!prefixes) {
@@ -183,16 +280,26 @@ export function apiGetCacheClearForPanel(panelId: string): void {
  * 表里没有的工具名 → 不清（宁可漏清一格靠 180s TTL 兜，也不要每拍全表清）。
  */
 const TOOL_WRITE_PREFIXES: Record<string, string[]> = {
-	lorebook_write: ["/api/lorebook", "/api/lorebooks", "/api/card-agents"],
-	lorebook_update: ["/api/lorebook", "/api/lorebooks", "/api/card-agents"],
-	lorebook_delete: ["/api/lorebook", "/api/lorebooks", "/api/card-agents"],
-	lorebook_toggle: ["/api/lorebook", "/api/lorebooks", "/api/card-agents"],
-	lorebook_create: ["/api/lorebook", "/api/lorebooks", "/api/config", "/api/card-agents"],
-	lorebook_mount: ["/api/lorebooks", "/api/config", "/api/card-agents"],
-	memory_add: ["/api/memory"],
-	memory_delete: ["/api/memory"],
-	card_create: ["/api/card", "/api/cards", "/api/cardfront"],
-	card_project: ["/api/card", "/api/cards", "/api/cardfront"],
+	card_create: ["/api/workspaces", "/api/workspace", "/api/library", "/api/card", "/api/cards", "/api/cardfront", "/api/fs"],
+	card_check: ["/api/workspace"],
+	write: ["/api/fs", "/api/cardfront", "/api/workspaces", "/api/workspace", "/api/card", "/api/story"],
+	edit: ["/api/fs", "/api/cardfront", "/api/workspaces", "/api/workspace", "/api/card", "/api/story"],
+	bash: ["/api/fs", "/api/cardfront", "/api/workspaces", "/api/workspace", "/api/card", "/api/story"],
+	project_control: [
+		"/api/workspaces",
+		"/api/workspace",
+		"/api/rules",
+		"/api/prompt-presets",
+		"/api/stage-skills",
+		"/api/config",
+		"/api/personas",
+		"/api/models",
+		"/api/channels",
+		"/api/sessions",
+		"/api/global-sessions",
+		"/api/fs",
+		"/api/story",
+	],
 };
 
 /**
@@ -212,8 +319,8 @@ export function apiGetCacheClearForToolNames(toolNames: Iterable<string>): boole
 	return prefixes.size > 0;
 }
 
-export const apiPost = <T,>(path: string, body: unknown) =>
-	api<T>(path, { method: "POST", body: JSON.stringify(body) });
+export const apiPost = <T,>(path: string, body: unknown, opts?: { skipInvalidate?: boolean }) =>
+	api<T>(path, { method: "POST", body: JSON.stringify(body), ...(opts?.skipInvalidate ? { skipInvalidate: true } : {}) });
 export const apiPut = <T,>(path: string, body: unknown) =>
 	api<T>(path, { method: "PUT", body: JSON.stringify(body) });
 export const apiDelete = <T,>(path: string) => api<T>(path, { method: "DELETE" });
@@ -221,19 +328,16 @@ export const apiDelete = <T,>(path: string) => api<T>(path, { method: "DELETE" }
 /** 连接就绪后预热常用面板数据 */
 export function prefetchPanelApis(): void {
 	const paths = [
-		"/api/cards",
+		"/api/workspaces",
+		"/api/library/cards",
+		"/api/library/lorebooks",
 		"/api/card",
 		"/api/personas",
 		"/api/config",
-		"/api/lorebooks",
-		"/api/preset",
-		"/api/presets",
-		"/api/skills",
+		"/api/stage-skills",
 		"/api/mcp",
 		"/api/models",
 		"/api/agent-config",
-		"/api/agent-profiles",
-		"/api/uploads",
 	];
 	for (const p of paths) void apiGet(p).catch(() => {});
 }
@@ -331,21 +435,27 @@ export interface RpConfigView {
 	maxLoreInjections: number;
 	greeting: boolean;
 	greetingIndex?: number;
-	importStripTags?: string[];
-	preset?: string;
 	disabledLore?: string[];
 	backendControl?: boolean;
 	turboMode?: boolean;
-	creationMode?: "ask" | "silent";
-	btwName?: string;
-	btwAvatar?: string;
-	btwPersona?: string;
-	btwPersonaTemplates?: Array<{ id: string; name: string; content: string }>;
-	btwModel?: { provider: string; entry: string };
 	/** 固定楼层压缩：每 N 个叙事轮主动压缩早期正文；0=仅被动压缩 */
 	compactEveryNTurns?: number;
 	/** 旁路模型（记账/压缩）：指向连接配置里的一条模型条目；缺省=跟随剧情模型 */
 	sideModel?: { provider: string; entry: string };
+	/** 执笔模型（写作模式脱壳执笔专用）：指向连接配置里的一条模型条目；缺省=跟随剧情模型 */
+	writerModel?: { provider: string; entry: string };
+	/** 演员模型（扮演模式脱壳纯文本演员专用）：指向连接配置里的一条模型条目；缺省=跟随主模型 */
+	actorModel?: { provider: string; entry: string };
+	/** 写作模式新建章延时推演守卫（默认开启） */
+	novelDelayGuard?: boolean;
+	/** 扮演模式演前推演防偷懒守卫（默认开启） */
+	rpDelayGuard?: boolean;
+	/** 旁路补全角色卡前端（默认开启） */
+	cardFrontSidecar?: boolean;
+	/** 全局中转防拦截与发包策略 */
+	relayPolicy?: RelayPolicyView;
+	/** 全局采样参数 */
+	samplers?: Record<string, number>;
 }
 
 export interface CardResponse {
@@ -365,139 +475,12 @@ export interface CardResponse {
 	greetings: Array<{ index: number; label: string; text: string }>;
 }
 
-export interface LoreEntryView {
-	fingerprint: string;
-	comment: string;
-	keys: string[];
-	secondaryKeys: string[];
-	constant: boolean;
-	enabled: boolean;
-	/** 是否要求次要关键词也命中（ST selective） */
-	selective: boolean;
-	/** 插入优先级（ST order / insertion_order，越小越靠前） */
-	order: number;
-	chars: number;
-	source: "card" | "file" | "agent";
-	preview: string;
-}
-
-/** 写回世界书源文件的条目补丁 */
-export interface LoreEntryPatchBody {
-	fingerprint: string;
-	path?: string;
-	constant?: boolean;
-	order?: number;
-	keys?: string[];
-	secondaryKeys?: string[];
-	selective?: boolean;
-	comment?: string;
-	content?: string;
-}
-
-export interface LorebookResponse {
-	/** @deprecated 兼容字段；现等于 viewPath */
-	lorebookPath: string | null;
-	/** 会话中已挂载的路径（多本） */
-	lorebookPaths?: string[];
-	/** 当前条目列表对应的书（点选浏览，非合并） */
-	viewPath?: string | null;
-	viewSource?: "file" | "agent" | null;
-	viewName?: string | null;
-	total: number;
-	entries: LoreEntryView[];
-}
-
-export interface LoreSearchHit {
-	comment: string;
-	keys: string[];
-	score: number;
-	preview: string;
-}
-
-export interface PresetBlockView {
-	id: string;
-	name: string;
-	/** 派生只读值：相对 chatHistory 槽位的前后（酒馆里这是位置，不是可选属性） */
-	channel: "system" | "postHistory";
-	role: string;
-	enabled: boolean;
-	/** 酒馆内置槽位（Chat History / Char Description…）：占位，无正文 */
-	marker: boolean;
-	/** in-chat 深度注入才有 */
-	depth?: number;
-	chars: number;
-}
-
-/** PUT /api/preset 的块补丁——只发改动，原文其余字节不动 */
-export interface PresetBlockPatch {
-	id: string;
-	enabled?: boolean;
-	name?: string;
-	content?: string;
-	/** 从预设整块移除 */
-	remove?: boolean;
-}
-
-export interface PresetResponse {
-	path?: string;
-	missing?: string;
-	/** 是否有未写入磁盘的运行时草稿 */
-	dirty?: boolean;
-	preset: {
-		name: string;
-		/** st＝酒馆原文；rp＝v1.4.1 及以前导入的旧梨园格式 */
-		kind?: "st" | "rp";
-		samplers: Record<string, number>;
-		blocks: Array<PresetBlockView & { content?: string }>;
-	} | null;
-}
-
 export interface CommandMeta {
 	name: string;
 	usage: string;
 	description: string;
 	takesArgs: boolean;
 	mode?: "roleplay" | "agent" | "all";
-}
-
-export interface UploadInfo {
-	file: string;
-	name: string;
-	size: string;
-	mtimeMs: number;
-}
-
-/** GET /api/uploads：我的上传 + 本地图片（AI 出图） */
-export interface UploadsResponse {
-	uploads: UploadInfo[];
-	media: UploadInfo[];
-}
-
-export interface CardLibItem {
-	path: string;
-	name: string;
-	tags: string[];
-	isPng: boolean;
-	/** 有封面可显示：PNG 卡恒真；JSON 卡看侧挂封面（同名 .png）在不在 */
-	hasCover?: boolean;
-	mtimeMs: number;
-	lastUsedAt?: number;
-	fav: boolean;
-}
-
-export interface CardsResponse {
-	current: string;
-	cards: CardLibItem[];
-}
-
-export interface SessionSearchHit {
-	path: string;
-	name?: string;
-	firstMessage: string;
-	modified: number;
-	messageCount: number;
-	snippet: string;
-	current: boolean;
 }
 
 export interface StatePatchResult {
@@ -525,15 +508,6 @@ export interface PersonasResponse {
 	activeId: string | null;
 }
 
-export interface PresetFileInfo {
-	file: string;
-	name: string;
-	mtimeMs?: number;
-	lastUsedAt?: number;
-	/** 机制自选（2026-09-14）：declare＝快速处理（默认，分类照搬）；process＝深度处理（模型重组） */
-	mode?: "declare" | "process";
-}
-
 export interface RelayPolicyView {
 	toolOutputMode?: "auto" | "on" | "off";
 	contextPackMode?: "off" | "auto" | "tool-desc";
@@ -545,38 +519,13 @@ export interface RelayPolicyView {
 	refusalRetry?: boolean;
 }
 
-export interface RelayRulesResponse {
-	path: string;
-	content: string;
-	rules: {
-		splits: string[];
-		replacements: Array<{ from: string; to: string }>;
-	};
-}
-
-export interface PresetsResponse {
-	active: string | null;
-	relayPolicy?: RelayPolicyView;
-	presets: PresetFileInfo[];
-}
-
-/** GET /api/presets/blocks：库内任意预设的块视图（不装载也能展开拨开关） */
-export interface PresetBlocksResponse {
-	file: string;
-	active: boolean;
-	/** 活动预设：有未落盘草稿 */
-	dirty: boolean;
-	name: string;
-	blocks: Array<PresetBlockView & { content?: string }>;
-}
-
-/** 用户提示词：SYSTEM.md（全局系统提示词）+ 全局追加三份（扮演 APPEND_SYSTEM.md / 写作模式 AGENT_APPEND_SYSTEM.md）+ 这张卡的 APPEND_SYSTEM.md */
+/** 全局系统提示词：启动前加载（SYSTEM / APPEND_SYSTEM / AGENT_APPEND_SYSTEM）+ 动笔写正文（RP_WRITER / AGENT_WRITER） */
 export interface RulesResponse {
 	global: { content: string; path: string };
 	agent: { content: string; path: string };
-	btw?: { content: string; path: string };
-	card: { content: string; path: string; cardName: string };
 	system: { content: string; path: string };
+	rpWriter: { content: string; path: string };
+	agentWriter: { content: string; path: string };
 }
 
 export interface RulesSaveResponse {
@@ -584,60 +533,6 @@ export interface RulesSaveResponse {
 	path: string;
 	chars: number;
 }
-
-/** 卡档案 AGENTS.md（刀3）：文件为准 / 投影兜底两态 */
-export interface CardAgentsResponse {
-	exists: boolean;
-	active: "file" | "projection";
-	content: string;
-	/** 生效投影（diff 基准）：装配真正送的那份（协议判死已滤） */
-	projection: string;
-	/** 未过滤全量投影（生成素材）：含被运行时判死/归属剥离的条目，交模型重新判断 */
-	unfilteredProjection: string;
-	/** 被判死条目名单（标题 + 判定原因） */
-	droppedTitles: string[];
-	path: string;
-	cardName: string;
-}
-
-export interface CardAgentsSaveResponse {
-	ok: boolean;
-	path: string;
-	chars: number;
-}
-
-export interface LorebookFileInfo {
-	path: string;
-	name: string;
-	entryCount: number;
-	mtimeMs?: number;
-	lastUsedAt?: number;
-}
-
-export interface LorebooksResponse {
-	/** 多本同时挂载的路径列表（可为空） */
-	active: string[] | string | null;
-	books: LorebookFileInfo[];
-	/** 当前角色卡是否已保存专属世界书选择（`cards/<卡>/卡.json` 的 `lorebooks`） */
-	lockedForCard?: boolean;
-}
-
-/** 规范化挂载列表（兼容旧 API 返回 string / null） */
-export function normalizeActiveLorebooks(active: LorebooksResponse["active"]): string[] {
-	if (Array.isArray(active)) return active.filter((p): p is string => typeof p === "string" && !!p);
-	if (typeof active === "string" && active) return [active];
-	return [];
-}
-
-export const importCard = (file: File) =>
-	api<{ ok: true; path: string; name: string; embeddedLoreCount?: number }>(
-		`/api/cards/import?name=${encodeURIComponent(file.name)}`,
-		{
-			method: "POST",
-			headers: { "content-type": "application/octet-stream" },
-			body: file,
-		},
-	);
 
 // ---------- 项目完整备份 / 恢复 ----------
 
@@ -663,16 +558,6 @@ export const importBackup = (file: File) =>
 		headers: { "content-type": "application/octet-stream" },
 		body: file,
 	});
-
-export function downloadJson(filename: string, data: unknown): void {
-	const blob = new Blob([JSON.stringify(data, null, "\t")], { type: "application/json" });
-	const url = URL.createObjectURL(blob);
-	const a = document.createElement("a");
-	a.href = url;
-	a.download = filename;
-	a.click();
-	URL.revokeObjectURL(url);
-}
 
 export function downloadText(filename: string, text: string): void {
 	const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -702,35 +587,9 @@ export interface FsTreeNode {
 }
 
 export type FsScope =
-	| { kind: "card"; card: string }
-	| { kind: "chat"; card: string; chatId: string }
+	| { kind: "workspace"; workspace: string }
+	| { kind: "library"; lib: "cards" | "lorebooks" | "presets" | "skills" }
 	| { kind: "uploads" };
-
-export interface QuickSessionMeta {
-	path: string;
-	fileName: string;
-	name?: string;
-	firstMessage?: string;
-	modified: number;
-	sizeBytes: number;
-}
-
-export interface ExplorerChatEntry {
-	id: string;
-	name: string;
-	mode: "rp" | "agent";
-	modified: number;
-	createdAt: string;
-	sessionCount: number;
-	sessions: QuickSessionMeta[];
-}
-
-export interface FsCardChatsResponse {
-	ok: true;
-	card: string;
-	rpChats: ExplorerChatEntry[];
-	agentChats: ExplorerChatEntry[];
-}
 
 export interface FsTreeResponse {
 	ok: true;
@@ -750,8 +609,8 @@ export interface FsFileResponse {
 function buildFsQuery(scope: FsScope, extra?: Record<string, string | undefined>): string {
 	const p = new URLSearchParams();
 	p.set("scope", scope.kind);
-	if (scope.kind === "card" || scope.kind === "chat") p.set("card", scope.card);
-	if (scope.kind === "chat") p.set("chatId", scope.chatId);
+	if (scope.kind === "workspace") p.set("workspace", scope.workspace);
+	if (scope.kind === "library") p.set("lib", scope.lib);
 	if (extra) {
 		for (const [k, v] of Object.entries(extra)) {
 			if (v !== undefined && v !== "") p.set(k, v);
@@ -760,13 +619,20 @@ function buildFsQuery(scope: FsScope, extra?: Record<string, string | undefined>
 	return p.toString();
 }
 
+function fsScopeBody(scope: FsScope): Record<string, string> {
+	if (scope.kind === "workspace") return { scope: "workspace", workspace: scope.workspace };
+	if (scope.kind === "library") return { scope: "library", lib: scope.lib };
+	return { scope: "uploads" };
+}
+
+function fsWriteQuerySuffix(scope: FsScope): string {
+	return scope.kind === "workspace" || scope.kind === "library" ? `?${buildFsQuery(scope)}` : "";
+}
+
 export function fsRawUrl(scope: FsScope, relPath: string, rev?: number): string {
 	const qs = buildFsQuery(scope, { path: relPath, ...(rev !== undefined ? { v: String(rev) } : {}) });
 	return `/api/fs/raw?${qs}`;
 }
-
-export const fsCardChats = (card: string) =>
-	apiGet<FsCardChatsResponse>(`/api/fs/card-chats?card=${encodeURIComponent(card)}`);
 
 export const fsTree = (scope: FsScope) =>
 	apiGet<FsTreeResponse>(`/api/fs/tree?${buildFsQuery(scope)}`);
@@ -780,10 +646,8 @@ export const fsWriteFile = (
 	content: string,
 	opts?: { createOnly?: boolean },
 ) =>
-	apiPut<{ ok: true; relPath: string; sizeBytes: number }>("/api/fs/file", {
-		scope: scope.kind,
-		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
-		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+	apiPut<{ ok: true; relPath: string; sizeBytes: number }>(`/api/fs/file${fsWriteQuerySuffix(scope)}`, {
+		...fsScopeBody(scope),
 		path: relPath,
 		content,
 		...(opts?.createOnly ? { createOnly: true } : {}),
@@ -805,12 +669,16 @@ export function formatFsDiskPath(
 		if (clean.startsWith("media/")) return `.liyuan-media/${clean.slice("media/".length)}`;
 		return `.liyuan-uploads/${clean}`;
 	}
-	const root = rootRelPath?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-	if (root) return clean ? `${root}/${clean}` : root;
-	if (scope.kind === "card") {
-		const folder = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
+	if (scope.kind === "workspace") {
+		const folder = `cards/${scope.workspace}`;
 		return clean ? `${folder}/${clean}` : folder;
 	}
+	if (scope.kind === "library") {
+		const folder = scope.lib === "skills" ? "skills" : `assets/${scope.lib}`;
+		return clean ? `${folder}/${clean}` : folder;
+	}
+	const root = rootRelPath?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	if (root) return clean ? `${root}/${clean}` : root;
 	return clean;
 }
 
@@ -831,26 +699,181 @@ export function classifyFsCategoryClient(relPath: string): FsFileCategory {
 	return "other";
 }
 
+import type {
+	JsonDetectedCollection,
+	JsonFieldStat,
+	JsonInspectResult,
+	JsonNodeChildSummary,
+	JsonNodeResult,
+	JsonOverviewField,
+	JsonOverviewResult,
+	JsonSearchMatch,
+	JsonSearchResult,
+	JsonSliceItem,
+	JsonSliceResult,
+} from "../../src/json-explorer.ts";
+
+import type {
+	StPresetCompilePiece,
+	StPresetCompilePreview,
+	StPresetOrderEntryView,
+	StPresetRegexView,
+} from "../../src/preset-assemble.ts";
+
+export type {
+	JsonDetectedCollection,
+	JsonFieldStat,
+	JsonInspectResult,
+	JsonNodeChildSummary,
+	JsonNodeResult,
+	JsonOverviewField,
+	JsonOverviewResult,
+	JsonSearchMatch,
+	JsonSearchResult,
+	JsonSliceItem,
+	JsonSliceResult,
+	StPresetCompilePiece,
+	StPresetCompilePreview,
+	StPresetOrderEntryView,
+	StPresetRegexView,
+};
+
+export type JsonQueryRequest =
+	| { action: "inspect" }
+	| { action: "overview"; maxValueChars?: number }
+	| {
+			action: "slice";
+			nodePath?: string;
+			offset?: number;
+			limit?: number;
+			reverse?: boolean;
+			fields?: string[];
+			maxValueChars?: number;
+			collapseComplex?: boolean;
+	  }
+	| {
+			action: "search";
+			q: string;
+			regex?: boolean;
+			caseSensitive?: boolean;
+			fields?: string[];
+			nodePath?: string;
+			offset?: number;
+			limit?: number;
+	  }
+	| {
+			action: "get";
+			line?: number;
+			nodePath?: string;
+			fields?: string[];
+			charOffset?: number;
+			charLimit?: number;
+			childOffset?: number;
+			childLimit?: number;
+			previewChars?: number;
+	  };
+
+export function fsJsonQuery<T = Record<string, unknown>>(
+	scope: FsScope,
+	relPath: string,
+	params: JsonQueryRequest,
+): Promise<T & { ok: true; relPath: string }> {
+	const extra: Record<string, string> = {
+		path: relPath,
+		action: params.action,
+	};
+	if (params.action === "overview") {
+		if (params.maxValueChars !== undefined) extra.maxValueChars = String(params.maxValueChars);
+	} else if (params.action === "slice") {
+		if (params.nodePath) extra.nodePath = params.nodePath;
+		if (params.offset !== undefined) extra.offset = String(params.offset);
+		if (params.limit !== undefined) extra.limit = String(params.limit);
+		if (params.reverse) extra.reverse = "1";
+		if (params.fields && params.fields.length > 0) extra.fields = params.fields.join(",");
+		if (params.maxValueChars !== undefined) extra.maxValueChars = String(params.maxValueChars);
+		if (params.collapseComplex) extra.collapseComplex = "1";
+	} else if (params.action === "search") {
+		extra.q = params.q;
+		if (params.regex) extra.regex = "1";
+		if (params.caseSensitive) extra.caseSensitive = "1";
+		if (params.fields && params.fields.length > 0) extra.fields = params.fields.join(",");
+		if (params.nodePath) extra.nodePath = params.nodePath;
+		if (params.offset !== undefined) extra.offset = String(params.offset);
+		if (params.limit !== undefined) extra.limit = String(params.limit);
+	} else if (params.action === "get") {
+		if (params.line !== undefined) extra.line = String(params.line);
+		if (params.nodePath) extra.nodePath = params.nodePath;
+		if (params.fields && params.fields.length > 0) extra.fields = params.fields.join(",");
+		if (params.charOffset !== undefined) extra.charOffset = String(params.charOffset);
+		if (params.charLimit !== undefined) extra.charLimit = String(params.charLimit);
+		if (params.childOffset !== undefined) extra.childOffset = String(params.childOffset);
+		if (params.childLimit !== undefined) extra.childLimit = String(params.childLimit);
+		if (params.previewChars !== undefined) extra.previewChars = String(params.previewChars);
+	}
+	return apiGet<T & { ok: true; relPath: string }>(`/api/fs/json-query?${buildFsQuery(scope, extra)}`);
+}
+
+export const fsPresetCompile = (scope: FsScope, relPath: string) =>
+	apiGet<StPresetCompilePreview & { ok: true; relPath: string }>(
+		`/api/fs/preset-compile?${buildFsQuery(scope, { path: relPath })}`,
+	);
+
+export const fsPresetBlockRaw = (scope: FsScope, relPath: string, blockId: string) =>
+	apiGet<{
+		ok: true;
+		relPath: string;
+		block: {
+			id: string;
+			name: string;
+			role: "system" | "user" | "assistant";
+			enabled: boolean;
+			marker: boolean;
+			channel: "system" | "postHistory";
+			depth?: number;
+			chars: number;
+			content?: string;
+		};
+	}>(`/api/fs/preset-compile?${buildFsQuery(scope, { path: relPath, blockId })}`);
+
+export const fsPresetPatchToggles = (
+	scope: FsScope,
+	relPath: string,
+	blocks: Array<{ id: string; enabled: boolean }>,
+) =>
+	apiPut<StPresetCompilePreview & { ok: true; relPath: string; updated: number }>(
+		`/api/fs/preset-toggles${fsWriteQuerySuffix(scope)}`,
+		{
+			...fsScopeBody(scope),
+			path: relPath,
+			blocks,
+		},
+	);
+
 export const fsMkdir = (scope: FsScope, relPath: string) =>
-	apiPost<{ ok: true; relPath: string }>("/api/fs/mkdir", {
-		scope: scope.kind,
-		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
-		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+	apiPost<{ ok: true; relPath: string }>(`/api/fs/mkdir${fsWriteQuerySuffix(scope)}`, {
+		...fsScopeBody(scope),
 		path: relPath,
 	});
 
 export const fsRename = (scope: FsScope, fromPath: string, toPath: string) =>
-	apiPost<{ ok: true; fromPath: string; toPath: string }>("/api/fs/rename", {
-		scope: scope.kind,
-		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
-		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+	apiPost<{ ok: true; fromPath: string; toPath: string }>(`/api/fs/rename${fsWriteQuerySuffix(scope)}`, {
+		...fsScopeBody(scope),
 		fromPath,
 		toPath,
 	});
 
-export const fsUpload = (scope: FsScope, dirRel: string, file: File) =>
+export const fsUpload = (
+	scope: FsScope,
+	dirRel: string,
+	file: File,
+	opts?: { fileName?: string; createOnly?: boolean },
+) =>
 	apiPostFile<{ ok: true; relPath: string; sizeBytes: number }>(
-		`/api/fs/upload?${buildFsQuery(scope, { dir: dirRel, name: file.name })}`,
+		`/api/fs/upload?${buildFsQuery(scope, {
+			dir: dirRel,
+			name: opts?.fileName ?? file.name,
+			...(opts?.createOnly ? { createOnly: "1" } : {}),
+		})}`,
 		file,
 	);
 
@@ -858,10 +881,8 @@ export const fsDelete = (scope: FsScope, relPath: string) =>
 	apiDelete<{ ok: true; relPath: string }>(`/api/fs/entry?${buildFsQuery(scope, { path: relPath })}`);
 
 export const fsOpenInOs = (scope: FsScope, relPath?: string) =>
-	apiPost<{ ok: true; path: string; revealedFile: boolean }>("/api/fs/open-in-os", {
-		scope: scope.kind,
-		...(scope.kind !== "uploads" ? { card: scope.card } : {}),
-		...(scope.kind === "chat" ? { chatId: scope.chatId } : {}),
+	apiPost<{ ok: true; path: string; revealedFile: boolean }>(`/api/fs/open-in-os${fsWriteQuerySuffix(scope)}`, {
+		...fsScopeBody(scope),
 		...(relPath ? { path: relPath } : {}),
 	});
 
@@ -871,4 +892,632 @@ export function formatFsBytes(bytes?: number): string {
 	if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
 	return `${bytes} B`;
 }
+
+// ---------- V3 工作区与双资源库 API（PLAN-CARD-WORKSPACE-V3） ----------
+
+export interface WorkspaceSummary {
+	id: string;
+	name: string;
+	cardName: string;
+	mode: "roleplay" | "agent";
+	skinEnabled?: boolean;
+	tags: string[];
+	hasCover: boolean;
+	sourceCard: string | null;
+	sessionCount: number;
+	modified: number;
+	createdAt: string;
+}
+
+export interface WorkspacesResponse {
+	ok: true;
+	currentWorkspaceId: string | null;
+	workspaces: WorkspaceSummary[];
+}
+
+export interface WorkspaceCheckpointInfo {
+	id: string;
+	at: number;
+	ts?: number;
+	actor?: "roleplay" | "agent" | "btw" | "user" | "worldline" | "system";
+	message: string;
+	turnId?: string;
+	restoredFrom?: string;
+	restoredScope?: string;
+	hasState?: boolean;
+	hasStoryChanges?: boolean;
+	hasCardChanges?: boolean;
+	fileCount: number;
+	changes?: {
+		added: string[];
+		modified: string[];
+		renamed: Array<[string, string]>;
+		removed: string[];
+	};
+	storyChanges?: {
+		added: string[];
+		modified: string[];
+		renamed: Array<[string, string]>;
+		removed: string[];
+	};
+	cardChanges?: {
+		added: string[];
+		modified: string[];
+		renamed: Array<[string, string]>;
+		removed: string[];
+	};
+}
+
+export interface WorkspaceCheckIssue {
+	file: string;
+	severity: "error" | "warning";
+	message: string;
+}
+
+export interface WorkspaceCheckResult {
+	ok: boolean;
+	errors: WorkspaceCheckIssue[];
+	warnings: WorkspaceCheckIssue[];
+	checked: {
+		loreFiles: number;
+		htmlTemplates: number;
+		scriptFiles: number;
+		regexRules: number;
+	};
+}
+
+export interface WorkspaceLoreEntryDoc {
+	file?: string;
+	uid: number | string;
+	rawObjectKey?: string;
+	title: string;
+	keys: string[];
+	secondary_keys: string[];
+	enabled: boolean;
+	constant: boolean;
+	selective: boolean;
+	order: number;
+	position?: string | number;
+	depth?: number;
+	role?: "system" | "user" | "assistant";
+	outlet?: string;
+	declare?: {
+		label?: string;
+		family?: string;
+		method?: string;
+		signals?: string[];
+	};
+	raw_extra?: Record<string, unknown>;
+	dialect?: "st" | "v2";
+	content: string;
+}
+
+export interface WorkspaceOverviewResponse {
+	mode: "v3-workspace";
+	workspaceRoot: string;
+	cardName: string;
+	hasCover: boolean;
+	greetingIndex?: number;
+	greetingEnabled?: boolean;
+	constantLoreMode?: "auto" | "inline" | "index";
+	constantLoreCount?: number;
+	constantLoreChars?: number;
+	constantLoreAutoLimit?: number;
+	files: {
+		cardMeta: string;
+		profile: Array<{ slot: string; file: string; chars: number }>;
+		greetings: Array<{ index: number; file: string; chars: number; hasPlaceholder: boolean; hasHtml: boolean }>;
+		uiRulesFile: string | null;
+		scriptsManifest: string | null;
+	};
+	loreBooks: Array<{
+		folder: string;
+		name: string;
+		source?: string;
+		count: number;
+		enabledCount: number;
+		constantCount: number;
+		constantChars?: number;
+		entries: Array<{
+			file: string;
+			uid?: number | string;
+			title: string;
+			keys?: string[];
+			enabled: boolean;
+			constant: boolean;
+			order?: number;
+			chars?: number;
+		}>;
+	}>;
+	frontendGraph: {
+		presetDisplayRulesCount: number;
+		cardDisplayRulesCount: number;
+		uiRules: Array<{
+			name: string;
+			findRegex: string;
+			templateFile?: string;
+			placement: number[];
+			disabled: boolean;
+			markdownOnly: boolean;
+			promptOnly: boolean;
+		}>;
+		scripts: Array<{ id: string; name: string; file: string; enabled: boolean }>;
+		mvuInitialKeys: string[];
+		externalHosts: string[];
+	};
+	lint: {
+		ok: boolean;
+		errorCount: number;
+		warningCount: number;
+		errors: WorkspaceCheckIssue[];
+	};
+}
+
+export interface LibraryCardArchiveLinkedWorkspace {
+	id: string;
+	name: string;
+	mode: "roleplay" | "agent";
+	sessionCount?: number;
+	modified: number;
+}
+
+export interface LibraryCardArchiveItem {
+	path: string;
+	fileName: string;
+	name: string;
+	creator?: string;
+	characterVersion?: string;
+	tags: string[];
+	ext: ".png" | ".json";
+	hasCover: boolean;
+	hasEmbeddedLore: boolean;
+	embeddedLoreCount: number;
+	sizeBytes: number;
+	modified: number;
+	linkedWorkspaces: LibraryCardArchiveLinkedWorkspace[];
+}
+
+export interface LibraryCardArchiveDetail {
+	path: string;
+	fileName: string;
+	name: string;
+	creator: string;
+	characterVersion: string;
+	tags: string[];
+	ext: ".png" | ".json";
+	hasCover: boolean;
+	sizeBytes: number;
+	modified: number;
+	description: string;
+	personality: string;
+	scenario: string;
+	firstMes: string;
+	alternateGreetingsCount: number;
+	creatorNotes: string;
+	embeddedLore: {
+		name: string;
+		count: number;
+		entries: Array<{
+			uid: number | string;
+			title: string;
+			keys: string[];
+			enabled: boolean;
+			constant: boolean;
+			chars: number;
+		}>;
+	};
+	linkedWorkspaces: LibraryCardArchiveLinkedWorkspace[];
+}
+
+export interface LibraryLoreBookItem {
+	id: string;
+	name: string;
+	folder: string;
+	relPath: string;
+	isDir: boolean;
+	entryCount: number;
+	enabledCount?: number;
+	constantCount?: number;
+	sizeBytes?: number;
+	source?: string;
+	sourceName?: string;
+	modified: number;
+}
+
+export async function fileToBase64(file: Blob): Promise<string> {
+	const buf = await file.arrayBuffer();
+	const bytes = new Uint8Array(buf);
+	let bin = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+	}
+	return btoa(bin);
+}
+
+export interface WorkspaceSandboxGrantsResponse {
+	workspaceId: string | null;
+	workspaceName: string;
+	sandboxAllow: string[];
+	sandboxBashAllow: string[];
+}
+
+export const fetchWorkspaceSandboxGrants = (workspaceId?: string) =>
+	apiGet<WorkspaceSandboxGrantsResponse>(
+		workspaceId
+			? `/api/workspaces/sandbox-grants?workspace=${encodeURIComponent(workspaceId)}`
+			: "/api/workspaces/sandbox-grants",
+	);
+
+export const saveWorkspaceSandboxGrants = (body: {
+	workspaceId?: string;
+	sandboxAllow?: string[];
+	sandboxBashAllow?: string[];
+}) => apiPut<{ ok: true } & WorkspaceSandboxGrantsResponse>("/api/workspaces/sandbox-grants", body);
+
+export const fetchWorkspaces = () => apiGet<WorkspacesResponse>("/api/workspaces");
+
+export const createWorkspaceApi = (body: {
+	action?: "blank" | "from-archive" | "clone";
+	name?: string;
+	mode?: "roleplay" | "agent";
+	description?: string;
+	personality?: string;
+	scenario?: string;
+	firstMes?: string;
+	archivePath?: string;
+	mountEmbeddedLore?: boolean;
+	sourceWorkspaceId?: string;
+	includeSessionsAndState?: boolean;
+	switch?: boolean;
+}) => apiPost<{ ok: true; workspace: { id: string; meta: { name: string; mode: "roleplay" | "agent" } } }>("/api/workspaces", body);
+
+export const switchWorkspaceApi = (workspaceId: string, opts?: { switchSession?: boolean; sessionPath?: string }) =>
+	apiPost<{ ok: true; workspaceId: string; result: "switched" | "created" }>("/api/workspaces/switch", {
+		workspaceId,
+		...opts,
+	});
+
+export const renameWorkspaceApi = (workspaceId: string, name: string) =>
+	apiPost<{ ok: true }>("/api/workspaces/rename", { workspaceId, name });
+
+export const deleteWorkspaceApi = (workspaceId: string) =>
+	apiDelete<{ ok: true; deleted: string }>(`/api/workspaces?id=${encodeURIComponent(workspaceId)}`);
+
+export const packWorkspaceToLibraryApi = (body: {
+	workspaceId?: string;
+	format?: "png" | "json";
+	loreMode?: "card" | "all" | "none";
+	targetSpec?: "chara_card_v2" | "chara_card_v3";
+	overwriteSource?: boolean;
+	fileNameStem?: string;
+}) => apiPost<{ ok: true; archiveRelPath: string; archiveAbsPath: string; size: number }>("/api/workspaces/pack", body);
+
+export async function downloadPackedWorkspace(body: {
+	workspaceId?: string;
+	format: "png" | "json";
+	loreMode?: "card" | "all" | "none";
+	targetSpec?: "chara_card_v2" | "chara_card_v3";
+	fallbackName?: string;
+}): Promise<void> {
+	const res = await fetch("/api/workspaces/pack", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ ...body, download: true }),
+	});
+	if (!res.ok) {
+		let msg = `HTTP ${res.status}`;
+		try {
+			const j = (await res.json()) as { error?: string };
+			if (j.error) msg = j.error;
+		} catch {
+			/* ignore */
+		}
+		throw new Error(msg);
+	}
+	const blob = await res.blob();
+	const disp = res.headers.get("content-disposition") ?? "";
+	const m = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+	const fileName = m ? decodeURIComponent(m[1]) : `${body.fallbackName || "card"}.${body.format}`;
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = fileName;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	URL.revokeObjectURL(url);
+}
+
+export const setWorkspaceCoverApi = async (workspaceId: string, file: File) =>
+	apiPost<{ ok: true }>("/api/workspaces/cover", {
+		workspaceId,
+		dataBase64: await fileToBase64(file),
+	});
+
+export interface WorkspaceHistoryDiffLine {
+	kind: "ctx" | "add" | "del" | "gap";
+	text: string;
+}
+
+export interface WorkspaceHistoryDiffFile {
+	kind: "added" | "modified" | "renamed" | "removed";
+	name: string;
+	from?: string;
+	hunks: WorkspaceHistoryDiffLine[];
+	binary?: boolean;
+}
+
+export const fetchWorkspaceHistory = (workspaceId?: string, scope?: "all" | "story" | "card") => {
+	const p = new URLSearchParams();
+	if (workspaceId) p.set("workspaceId", workspaceId);
+	if (scope) p.set("scope", scope);
+	const qs = p.toString();
+	return apiGet<{ ok: true; workspaceId: string; checkpoints: WorkspaceCheckpointInfo[] }>(
+		qs ? `/api/workspaces/history?${qs}` : "/api/workspaces/history",
+		{ bypassCache: true },
+	);
+};
+
+export const fetchWorkspaceHistoryDiff = (
+	workspaceId: string,
+	checkpointId: string,
+	scope: "all" | "story" | "card" = "all",
+) => {
+	const p = new URLSearchParams({ workspaceId, checkpoint: checkpointId, scope });
+	return apiGet<{ ok: true; workspaceId: string; files: WorkspaceHistoryDiffFile[] }>(
+		`/api/workspaces/history/diff?${p.toString()}`,
+		{ bypassCache: true },
+	);
+};
+
+export const restoreWorkspaceHistoryApi = (
+	workspaceId: string,
+	checkpointId: string,
+	opts?: { scope?: "all" | "story" | "card" | { paths: string[] }; includeState?: boolean },
+) =>
+	apiPost<{ ok: true; checkpoint: Record<string, unknown> }>("/api/workspaces/history/restore", {
+		workspaceId,
+		checkpointId,
+		...(opts?.scope ? { scope: opts.scope } : {}),
+		...(opts?.includeState ? { includeState: true } : {}),
+	});
+
+export async function downloadWorkspaceArchive(
+	workspaceId: string,
+	opts?: { includeHistory?: boolean; fallbackName?: string },
+): Promise<void> {
+	const p = new URLSearchParams({ workspaceId });
+	if (opts?.includeHistory) p.set("includeHistory", "1");
+	const res = await fetch(`/api/workspaces/export?${p.toString()}`);
+	if (!res.ok) {
+		let msg = `HTTP ${res.status}`;
+		try {
+			const j = (await res.json()) as { error?: string };
+			if (j?.error) msg = j.error;
+		} catch {
+			const txt = await res.text().catch(() => "");
+			if (txt.trim()) msg = txt.trim();
+		}
+		throw new Error(msg);
+	}
+	const blob = await res.blob();
+	const disp = res.headers.get("content-disposition") ?? "";
+	const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+	const asciiMatch = /filename="([^"]+)"/i.exec(disp);
+	const fallback = `${(opts?.fallbackName || workspaceId || "workspace").replace(/[\\/:*?"<>|]/g, "_")}.liyuan-ws.zip`;
+	const fileName = utf8Match ? decodeURIComponent(utf8Match[1]!) : asciiMatch ? asciiMatch[1]! : fallback;
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = fileName;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	URL.revokeObjectURL(url);
+}
+
+export async function importWorkspaceArchiveApi(
+	file: File,
+	name?: string,
+): Promise<{ ok: true; workspace: { id: string; name: string; mode: "roleplay" | "agent" }; importedFiles: number }> {
+	const qs = name?.trim() ? `?name=${encodeURIComponent(name.trim())}` : "";
+	return apiPostFile<{ ok: true; workspace: { id: string; name: string; mode: "roleplay" | "agent" }; importedFiles: number }>(
+		`/api/workspaces/import${qs}`,
+		file,
+	);
+}
+
+export const fetchWorkspaceOverview = (workspaceId?: string, section?: string) => {
+	const p = new URLSearchParams();
+	if (workspaceId) p.set("workspaceId", workspaceId);
+	if (section) p.set("section", section);
+	const qs = p.toString();
+	return apiGet<WorkspaceOverviewResponse>(qs ? `/api/workspace/overview?${qs}` : "/api/workspace/overview");
+};
+
+export const checkWorkspaceApi = (workspaceId?: string) =>
+	apiPost<WorkspaceCheckResult>("/api/workspace/check", workspaceId ? { workspaceId } : {}, { skipInvalidate: true });
+
+export const previewWorkspaceApi = (workspaceId?: string) =>
+	apiPost<{
+		ok: true;
+		preview: import("../../src/card-authoring-types.ts").CardProjectPreview;
+	}>("/api/workspace/preview", workspaceId ? { workspaceId } : {}, { skipInvalidate: true });
+
+export const fetchWorkspaceLoreEntry = (scope: FsScope, relPath: string) => {
+	const p = new URLSearchParams();
+	p.set("scope", scope.kind === "library" ? "library" : "workspace");
+	if (scope.kind === "workspace") p.set("workspace", scope.workspace);
+	if (scope.kind === "library") p.set("lib", scope.lib);
+	p.set("path", relPath);
+	return apiGet<{ ok: true; relPath: string; entry: WorkspaceLoreEntryDoc; raw: string }>(
+		`/api/workspace/lore/entry?${p.toString()}`,
+	);
+};
+
+export const saveWorkspaceLoreEntry = (scope: FsScope, relPath: string, entry: WorkspaceLoreEntryDoc) =>
+	apiPut<{ ok: true; relPath: string; sizeBytes: number; content: string }>("/api/workspace/lore/entry", {
+		scope: scope.kind === "library" ? "library" : "workspace",
+		...(scope.kind === "workspace" ? { workspace: scope.workspace } : {}),
+		...(scope.kind === "library" ? { lib: scope.lib } : {}),
+		path: relPath,
+		entry,
+	});
+
+export const updateWorkspaceMetaApi = (workspaceId: string, patch: Record<string, unknown>) =>
+	apiPut<{ ok: true; meta: Record<string, unknown> }>("/api/workspace/meta", { workspaceId, patch });
+
+export const fetchLibraryCards = () =>
+	apiGet<{ ok: true; cards: LibraryCardArchiveItem[] }>("/api/library/cards");
+
+export const fetchLibraryCardDetail = (relPath: string) =>
+	apiGet<{ ok: true; card: LibraryCardArchiveDetail }>(
+		`/api/library/cards/detail?path=${encodeURIComponent(relPath)}`,
+	);
+
+export const cardArchiveCoverUrl = (relPath: string) =>
+	`/api/cards/image?path=${encodeURIComponent(relPath)}&strip=1`;
+
+export const importLibraryCardApi = async (
+	file: File,
+	opts?: {
+		createWorkspace?: boolean;
+		mountEmbeddedLore?: boolean;
+		mode?: "roleplay" | "agent";
+		workspaceName?: string;
+		switch?: boolean;
+	},
+) =>
+	apiPost<{
+		ok: true;
+		archiveRelPath: string;
+		cardName: string;
+		archivedLoreBook: { folder: string; dir: string; entryCount: number } | null;
+		workspace: { id: string; meta: { name: string; mode: "roleplay" | "agent" } } | null;
+	}>("/api/library/cards/import", {
+		fileName: file.name,
+		dataBase64: await fileToBase64(file),
+		...opts,
+	});
+
+export const deleteLibraryCardApi = (relPath: string) =>
+	apiDelete<{ ok: true; deleted: string; trashed?: boolean }>(
+		`/api/library/cards?path=${encodeURIComponent(relPath)}`,
+	);
+
+export const fetchLibraryLorebooks = () =>
+	apiGet<{ ok: true; books: LibraryLoreBookItem[] }>("/api/library/lorebooks");
+
+export const fetchLibraryLorebookEntries = (relPath: string) =>
+	apiGet<{
+		ok: true;
+		relPath: string;
+		isDir: boolean;
+		meta: Record<string, unknown>;
+		entries: WorkspaceLoreEntryDoc[];
+	}>(`/api/library/lorebooks/entries?path=${encodeURIComponent(relPath)}`);
+
+export const importLibraryLorebookApi = (name: string, content: string) =>
+	apiPost<{ ok: true; folder: string; dir: string; entryCount: number; name: string }>("/api/library/lorebooks/import", {
+		name,
+		content,
+	});
+
+export const copyLibraryLorebookToWorkspaceApi = (body: {
+	bookPath: string;
+	workspaceId?: string;
+	folderName?: string;
+	selectedUids?: Array<number | string>;
+	force?: boolean;
+}) =>
+	apiPost<{
+		ok: true;
+		workspaceId: string;
+		folder: string;
+		dir: string;
+		entryCount: number;
+		bookName: string;
+		skippedDuplicate?: boolean;
+		duplicateOf?: { folder: string; name: string };
+	}>("/api/library/lorebooks/copy-to-workspace", body);
+
+export const saveWorkspaceLoreToLibraryApi = (body: {
+	workspaceId?: string;
+	folder: string;
+	targetName?: string;
+	overwrite?: boolean;
+}) =>
+	apiPost<{ ok: true; folder: string; dir: string; entryCount: number }>("/api/workspace/lore/save-to-library", body);
+
+export const exportLibraryLorebookUrl = (relPath: string) =>
+	`/api/library/lorebooks/export?path=${encodeURIComponent(relPath)}`;
+
+export const convertLibraryLorebookToDirApi = (path: string, keepSource = false) =>
+	apiPost<{
+		ok: true;
+		folder: string;
+		relPath: string;
+		name: string;
+		entryCount: number;
+		trashedSource: boolean;
+	}>("/api/library/lorebooks/convert-to-dir", { path, keepSource });
+
+export const deleteLibraryLorebookApi = (relPath: string) =>
+	apiDelete<{ ok: true; deleted: string; trashed?: boolean }>(
+		`/api/library/lorebooks?path=${encodeURIComponent(relPath)}`,
+	);
+
+// ---------------- 无工作区独立会话 & 按工作区懒查询会话 ----------------
+
+export interface GlobalSessionItem {
+	path: string;
+	id: string;
+	name?: string;
+	firstMessage: string;
+	modified: number;
+	messageCount: number;
+	current: boolean;
+	preview?: string;
+}
+
+export interface GlobalSessionsResponse {
+	ok: boolean;
+	active: boolean;
+	scratchDir: string;
+	sessions: GlobalSessionItem[];
+}
+
+export interface WorkspaceSessionPreview extends GlobalSessionItem {
+	mode: "roleplay" | "agent";
+}
+
+export interface WorkspaceSessionsResponse {
+	ok: boolean;
+	workspaceId: string;
+	sessions: WorkspaceSessionPreview[];
+}
+
+export const fetchGlobalSessions = (bypass = false) =>
+	apiGet<GlobalSessionsResponse>("/api/global-sessions", bypass ? { bypassCache: true } : undefined);
+
+export const createGlobalSessionApi = (name?: string) =>
+	apiPost<{ ok: true; sessionId: string; path: string | null }>("/api/global-sessions", name ? { name } : {});
+
+export const openGlobalSessionApi = (target?: { path?: string; id?: string; index?: number }) =>
+	apiPost<{ ok: true; sessionId: string; path: string | null; created?: boolean }>("/api/global-sessions/open", target ?? {});
+
+export const renameGlobalSessionApi = (path: string, name: string) =>
+	apiPost<{ ok: true }>("/api/global-sessions/rename", { path, name });
+
+export const deleteGlobalSessionApi = (path: string) =>
+	apiDelete<{ ok: true }>(`/api/global-sessions?path=${encodeURIComponent(path)}`);
+
+export const fetchWorkspaceSessionsApi = (workspaceId: string, limit = 12, bypass = false) =>
+	apiGet<WorkspaceSessionsResponse>(
+		`/api/workspaces/sessions?workspaceId=${encodeURIComponent(workspaceId)}&limit=${limit}`,
+		bypass ? { bypassCache: true } : undefined,
+	);
+
+
 

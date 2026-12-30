@@ -420,23 +420,6 @@ export function buildAncestryIndex(entries: TreeEntryLite[]): {
 	return { ancestorsOf, branchIdsFromLeaf };
 }
 
-/** TUI / 通知用的纯文本时间线 */
-export function formatWorldlineText(view: WorldlineView): string {
-	if (view.lines.length === 0) return "尚无存档。用 /store 在当前剧情点钉一个存档。";
-	const lines: string[] = ["世界线：", ""];
-	for (const line of view.lines) {
-		lines.push(`◆ ${line.name}`);
-		for (const s of line.saves) {
-			const mark = s.onCurrentBranch ? (s.id === view.currentSaveId ? "●" : "○") : "·";
-			const cur = s.id === view.currentSaveId ? " ← 当前" : s.onCurrentBranch ? "" : "";
-			lines.push(`  ${mark} ${s.name}${cur}`);
-		}
-		lines.push("");
-	}
-	lines.push("提示：/back <存档名> 回档；/store [名] 存档。");
-	return lines.join("\n").trimEnd();
-}
-
 /* ==================== V2 自动会话树投影 ==================== */
 
 const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi;

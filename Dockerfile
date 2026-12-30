@@ -12,30 +12,23 @@ COPY packages ./packages
 RUN npm install --omit=dev --no-audit --no-fund \
   && npm cache clean --force
 
-# App sources + prebuilt web (if missing, build below)
+# App sources + prebuilt web (web/dist must be built before `docker build`)
 COPY server ./server
 COPY src ./src
 COPY assets ./assets
-# skills/ 默认已无内置 skill（三档退役后 git rm）；git 不存空目录，clean clone 里没有它，
-# 硬 COPY 会挂（CI docker build："/skills": not found）。运行时 /app/skills 由卷提供，
-# 用户自建的 skill 落在那里；下面的 mkdir 保证镜像里有个空目录。
-# presets/（默认预设）刀1 已删：presets/默认.json 随「无预设＝真的无预设」退役，
-# 用户预设住在 assets/presets（随包剔除）。扮演骨架在 assets/SYSTEM.md（上面已 COPY）。
+# 运行时 /app/skills 由卷提供并由首启 seedBuiltinSkills 从 /app/assets/skills/ 播种；
+# 镜像内仅预建空目录，不打包宿主机本地开发态 skills/。
 COPY .liyuan/extensions ./.liyuan/extensions
 COPY liyuan.config.example.json liyuan.agent.example.json ./
 COPY start.sh docker-entrypoint.sh ./
 COPY web/dist ./web/dist
 COPY web/package.json ./web/package.json
 
-# Fallback: build frontend if dist not in build context
-RUN if [ ! -f web/dist/index.html ]; then \
-      npm --prefix web install && npm run web:build && rm -rf web/node_modules; \
-    fi
+RUN test -f web/dist/index.html || (echo "ERROR: web/dist/index.html missing — run 'npm run web:build' before docker build" >&2; exit 1)
 
 # 默认素材备份：assets/cards 与 assets/lorebooks 会被卷挂载遮住，
-# entrypoint 首启时从这里补回默认角色卡/世界书
-# skills 现无内置项：只建空目录（不备份），entrypoint 的 seed_assets 会跳过缺失的 default/skills
-RUN mkdir -p assets/default skills \
+# entrypoint 首启时从这里补回默认示例角色卡与空世界书目录
+RUN mkdir -p assets/default skills assets/cards assets/lorebooks \
   && cp -r assets/cards assets/default/cards \
   && cp -r assets/lorebooks assets/default/lorebooks
 
@@ -52,7 +45,7 @@ EXPOSE 7620
 
 # Persist runtime dirs via anonymous volumes (sessions live under ~/.liyuan/agent by design)
 # /app/config 存 liyuan.config.json / liyuan.agent.json（含 API Key），重建镜像不丢
-VOLUME ["/root/.liyuan", "/app/config", "/app/.liyuan-state", "/app/.liyuan-uploads", "/app/.liyuan-media", "/app/.liyuan-audio", "/app/.liyuan-artifacts", "/app/.liyuan-codex", "/app/.liyuan-lore", "/app/.liyuan-memory", "/app/.liyuan-skills", "/app/.liyuan-worldline", "/app/.liyuan-cache", "/app/assets/presets", "/app/assets/personas", "/app/liyuan-profiles", "/app/skills", "/app/cards"]
+VOLUME ["/root/.liyuan", "/app/config", "/app/.liyuan-global", "/app/.liyuan-state", "/app/.liyuan-uploads", "/app/.liyuan-media", "/app/.liyuan-audio", "/app/.liyuan-artifacts", "/app/.liyuan-lore", "/app/.liyuan-memory", "/app/.liyuan-skills", "/app/.liyuan-worldline", "/app/.liyuan-cache", "/app/assets/presets", "/app/assets/personas", "/app/assets/.vault", "/app/assets/.回收站", "/app/liyuan-profiles", "/app/skills", "/app/cards"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||7620)+'/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

@@ -2,8 +2,8 @@
 
 # 梨园 Liyuan
 
-**基于 pi 构建的 RP Agent**  
-Liyuan is an RP Agent built on pi, designed to bring coding agent capabilities into role-playing.
+**面向角色扮演与长篇小说创作的 Agent 工作台**  
+Liyuan is an Agent-native Role-Play & Creative Writing workspace, bringing coding-agent superpowers to interactive fiction.
 
 📖 **[使用文档](https://docs.liyuan.pro)** · 🚀 **[下载发布版](https://github.com/weidu12123/Liyuan/releases)**
 
@@ -13,7 +13,7 @@ Liyuan is an RP Agent built on pi, designed to bring coding agent capabilities i
 
 ## 梨园是什么
 
-梨园是基于 pi 构建的 RP Agent，将 coding agent 的诸多能力 RP 化。目标是以 agent 架构解决传统 rp 项目的诸多问题，为用户带来更好的角色扮演体验。
+梨园是一款面向角色扮演与小说创作的 Agent 工作台，将 coding agent 的核心能力（明文项目工作区、统一内核循环、分范围版本回退、按需技能库与沙箱工具）RP 化，从架构层面解决传统 RP 前端上下文膨胀、设定漂移、黑盒卡难维护等问题。
 
 ---
 
@@ -31,7 +31,7 @@ Liyuan is an RP Agent built on pi, designed to bring coding agent capabilities i
 | 上下文压缩（Compact） | 剧情向压缩（前情提要） |
 | 跨会话记忆（Codex Memories） | 卡级记忆（复盘、合并与遗忘） |
 | 关键操作确认（Permission Gate） | 剧情分岔决策卡 |
-| 规则分层（SYSTEM.md / AGENTS.md） | 引擎协议与卡片世界法则 |
+| 提示词分层 | 三板块提示词体系（启动前加载 → 幕后推演 Skills → 脱壳执笔规则，支持预设方案快照） |
 
 ---
 
@@ -46,8 +46,9 @@ Liyuan is an RP Agent built on pi, designed to bring coding agent capabilities i
 ![角色设定与登场名录状态](docs/images/character-detail-roster.png)
 
 ### 2. 高度自定义
-- **提示词分层自定义**：开放 `SYSTEM.md`（引擎底层协议）与 `AGENTS.md`（角色世界法则），支持完全透明的文件化编辑与条目级开关。
-- **角色卡协同制作平台**：内置角色卡工坊，支持用户与 Agent 在沙箱内协同编写、修改与测试卡片资源与前端脚本。
+- **V3 明文工作区与双模式融合**：导入角色卡自动解包为透明明文目录（`profile/`、`greetings/`、`lore/`、`story/`、`memory/`、`panels/`、`ui/`、`scripts/`、`skills/`）；同一工作区内一键切换 **扮演** 与 **写作（Agent）** 双模式共用正文阅读器，也支持不绑定工作区的**独立全局会话**。
+- **三板块提示词与方案快照**：按真实调用顺序收敛为「**1. 启动前加载**（`SYSTEM.md` + 模式底盘）→ **2. 幕后推演**（按需 `skill_read`）→ **3. 动笔写正文**（`RP_WRITER.md` / `AGENT_WRITER.md` 脱壳执笔）」，支持一键初始化、自定义预设快照保存/切换、大蓝灯世界书 32k 自动转索引安全阀，以及中立酒馆参考预设编译预览（`assets/presets/`）。
+- **角色卡协同制作平台**：内置工作区表单视图、真实浏览器正则/状态栏沙箱预览与完整 CLI 控制，支持用户与 Agent 协同写卡、调试与无损打包导出。
 
 ![4:6 双轨角色卡工坊](docs/images/card-studio.png)
 
@@ -116,10 +117,10 @@ docker compose up -d
 ## 开发者
 
 ```
-领域层  src/                        角色卡、设定集、场记、记忆、世界线等业务逻辑
-接线层  .liyuan/extensions/roleplay.ts   pi 钩子与工具注册挂载
-Web 层  server/ + web/             服务端调度、WebSocket/REST 协议与前端页面
-内核层  packages/@liyuan/*         本地维护的 pi agent 核心库
+内核层  src/kernel/                 统一会话循环、关卡插件、统一账本与沙箱工具管道
+领域层  src/                        V3 明文工作区、三板块提示词与快照、世界书、记忆、世界线与统一版本库
+服务层  server/ + web/              WebSocket/REST 调度、进程内控制总线、CLI 与 Web 界面
+基础库  packages/@liyuan/*          本地维护的底层会话存储、模型流与工具基础包（MIT）
 ```
 
 单元测试执行：

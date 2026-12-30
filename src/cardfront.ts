@@ -1,15 +1,9 @@
 /**
- * 卡前端(一档皮肤):从**卡与预设**的原始 JSON 提取 ST regex_scripts,筛出「显示向美化规则」。
+ * 卡前端（一档皮肤）：从角色卡原始 JSON 提取 ST `regex_scripts`，筛出「显示向美化规则」。
  *
- * 酒馆的正则有三个来源(public/scripts/extensions/regex/engine.js:108-133),按
- * GLOBAL → PRESET → SCOPED 顺序链式跑。梨园没有 GLOBAL(那是用户全局设置),
- * 故本模块产出 **预设规则在前、卡规则在后**——顺序要紧,后一条吃的是前一条的产物。
+ * V3 原生预设不再承载酒馆正则或脚本，本模块仅负责角色卡自身的 `regex_scripts` 与作者脚本。
  *
- * 8/15 修正:此前只读卡的 regex_scripts,预设自带的那份从未读过(导入期连 extensions
- * 一起丢了)。于是「预设的状态栏怎么渲染」没有负责人,只好由 PANEL_NAME_RE 这类
- * 名字名单去猜——猜的正是被扔掉的这份数据。翻译文件归作者,harness 只管死板执行。
- *
- * 筛选逻辑(spec §7 P1):!disabled && placement 含 2(AI 输出) && !(promptOnly && !markdownOnly)。
+ * 筛选逻辑（spec §7 P1）：!disabled && placement 含 2（AI 输出）&& !(promptOnly && !markdownOnly)。
  * 清理向(纯 promptOnly)规则不进显示层——它们归 promptRules,挂在送模侧历史上。
  * v1 不支持 substituteRegex:遇到整条跳过,宁缺毋错(显示错样式比没样式糟)。
  * trimStrings 已实现(随规则带下去,在 applyCardSkin 里对代入的捕获组生效,与 ST filterString 同义)。
@@ -38,6 +32,8 @@ export interface DisplayRule {
 	maxDepth?: number;
 	/** ST substituteRegex: 0=不替换, 1=RAW(原样代入宏), 2=ESCAPED(转义正则元字符代入宏) */
 	substituteRegex?: number;
+	/** 规则归属来源（供全景与预览管线追踪区分预设 vs 卡；勿与上方正则源码字段 source 冲突） */
+	origin?: "preset" | "card";
 }
 
 /** 一档皮肤快照:wire hello / REST 共用,前端据此注入显示管线 */
@@ -59,32 +55,24 @@ export interface CardFrontSnapshot {
 }
 
 /**
- * 从已读 raw 组装快照(纯函数,不读盘)。
- * raw=null 表示坏卡/读失败 → 无皮肤但仍返回结构,前端可清空。
- * presetRaw=预设原文(任务一之后落盘即原文,`extensions.regex_scripts` 保真);
- * 预设规则排在卡规则**之前**,与酒馆 PRESET → SCOPED 的链式顺序一致。
+ * 从已读角色卡 raw 组装快照（纯函数，不读盘）。
+ * raw=null 表示坏卡/读失败 → 无皮肤但仍返回空结构，前端可清空。
  */
 export function buildCardFrontSnapshot(
 	config: { card: string; cardSkinOff?: string[]; userName: string },
 	raw: Record<string, unknown> | null,
 	charName: string,
-	presetRaw?: Record<string, unknown> | null,
 ): CardFrontSnapshot {
-	const presetRules = presetRaw ? displayRules(extractRegexScripts(presetRaw)) : [];
-	const cardRules = raw ? displayRules(extractRegexScripts(raw)) : [];
-	const rules = [...presetRules, ...cardRules];
+	const rules = raw
+		? displayRules(extractRegexScripts(raw)).map((r) => ({ ...r, origin: "card" as const }))
+		: [];
 	return {
 		enabled: isSkinEnabled(config, config.card),
 		hasSkin: rules.length > 0,
 		rules,
 		charName,
 		userName: config.userName,
-		// **只跑卡自带的脚本，不跑预设自带的**（8/29 用户定案）。
-		// 预设侧那条通道实测两条声明都是负担而非功能：其一悬浮球占着屏幕但在梨园里
-		// 用不了，其二每次切预设就弹「您的正则未正确更新…」——都是为酒馆助手宿主写的，
-		// 换到梨园的宿主帧里既无处可依附又误报。预设的 regex_scripts（上面 presetRules）照旧生效，
-		// 那条是真在工作的；被切掉的只有运行时 JS 这一路。
-		scripts: buildAuthorScripts(raw, presetRaw),
+		scripts: buildAuthorScripts(raw),
 	};
 }
 
@@ -169,19 +157,41 @@ export function hasDepthLimits(rules: DisplayRule[]): boolean {
 const OPEN_TAG_STICKY = /<([a-zA-Z][\w-]*)(?:\s[^>]*)?>/y;
 const WS_STICKY = /\s*/y;
 
+/** HTML5 void 元素（无闭合标签，elementAt 须当成完整单节点步进，避免后续顶层 <style> 漏包） */
+const HTML_VOID_ELEMENTS = new Set([
+	"area",
+	"base",
+	"br",
+	"col",
+	"embed",
+	"hr",
+	"img",
+	"input",
+	"link",
+	"meta",
+	"param",
+	"source",
+	"track",
+	"wbr",
+]);
+
 /** 从 pos 起若正好是一个闭合完整的元素,返回结束位置与标签名(同名深度配平,容忍嵌套) */
 function elementAt(text: string, pos: number): { end: number; tag: string } | null {
 	OPEN_TAG_STICKY.lastIndex = pos;
 	const m = OPEN_TAG_STICKY.exec(text);
 	if (!m) return null;
 	const tag = m[1];
+	const tagLower = tag.toLowerCase();
+	if (HTML_VOID_ELEMENTS.has(tagLower) || /\/\s*>$/.test(m[0])) {
+		return { end: pos + m[0].length, tag: tagLower };
+	}
 	const re = new RegExp(`<(/?)${tag}(?:\\s[^>]*)?>`, "gi");
 	re.lastIndex = pos;
 	let depth = 0;
 	let t: RegExpExecArray | null;
 	while ((t = re.exec(text)) !== null) {
 		depth += t[1] ? -1 : 1;
-		if (depth === 0) return { end: t.index + t[0].length, tag: tag.toLowerCase() };
+		if (depth === 0) return { end: t.index + t[0].length, tag: tagLower };
 	}
 	return null; // 未闭合:不是完整元素
 }
@@ -194,9 +204,14 @@ function skipGap(text: string, from: number): number {
 		WS_STICKY.exec(text);
 		j = WS_STICKY.lastIndex;
 		if (!text.startsWith("<!--", j)) return j;
-		const close = text.indexOf("-->", j + 4);
-		if (close < 0) return j;
-		j = close + 3;
+		const closeStd = text.indexOf("-->", j + 4);
+		const closeBang = text.indexOf("--!>", j + 4);
+		if (closeStd < 0 && closeBang < 0) return j;
+		if (closeBang >= 0 && (closeStd < 0 || closeBang < closeStd)) {
+			j = closeBang + 4;
+		} else {
+			j = closeStd + 3;
+		}
 	}
 }
 
@@ -234,7 +249,7 @@ function hasTopLevelStyle(replace: string): boolean {
  * ⚠ **合成的帧必须是静态的**——这不是洁癖,是不越权:
  * `HtmlFrame` 在 seamless + 有脚本时给的 sandbox 含 `allow-same-origin`(同源脚本可读父页 DOM)。
  * 而本机制要解的是「CSS 渲染」,不是「让作者 JS 开始执行」。实测 6 条里 5 条压根没有脚本;
- * 唯一带 `<script>` 的(双人成行 `CoT-简约美化-YO`)脚本内容正是 `window.parent` + MutationObserver。
+ * 唯一带 `<script>` 的常见美化正则脚本内容正是 `window.parent` + MutationObserver。
  * 那些脚本在今天也不执行(被 unwrap 成裸文本),不该因为一次 CSS 修复就获得页面级权限。故:
  * - `<script>` 元素一律不进合成文档(顺带也不再当裸 JS 上屏)
  * - 残留内联 `on*=` 事件的整条不接,原样留给老路径(宁可维持现状,不悄悄发权限)

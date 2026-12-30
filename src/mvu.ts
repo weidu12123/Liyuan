@@ -558,6 +558,8 @@ interface MvuPatchResult {
  * 路径按 `.` 分段，逐层下钻；中途缺失的对象层自动补建（新出场角色/新地点即新键）。
  * 数组下标不支持（三张实卡无此需求；真遇到写整段替换即可）——段名即对象键。
  */
+const FORBIDDEN_MVU_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function applyMvuPatch(tree: MvuTree, patch: Record<string, unknown>): MvuPatchResult {
 	const next = structuredClone(tree);
 	const applied: string[] = [];
@@ -568,11 +570,15 @@ export function applyMvuPatch(tree: MvuTree, patch: Record<string, unknown>): Mv
 			warnings.push(`空路径已跳过`);
 			continue;
 		}
+		if (segs.some((s) => FORBIDDEN_MVU_KEYS.has(s))) {
+			warnings.push(`非法键路径已跳过：${path}`);
+			continue;
+		}
 		let cursor: Record<string, unknown> = next;
 		let ok = true;
 		for (let i = 0; i < segs.length - 1; i++) {
 			const seg = segs[i]!;
-			const cur = cursor[seg];
+			const cur = Object.prototype.hasOwnProperty.call(cursor, seg) ? cursor[seg] : undefined;
 			if (cur == null || typeof cur !== "object" || Array.isArray(cur)) {
 				// 缺失/非对象层：补建空对象（新键场景）。原为标量则视为路径冲突，记警告后覆盖成对象
 				if (cur != null && (typeof cur !== "object" || Array.isArray(cur))) {

@@ -27,14 +27,36 @@ const inlineFrames = (source: HTMLElement, clone: HTMLElement): void => {
 	});
 };
 
-export async function captureStoryPng(file?: string): Promise<{ png: string; width: number; height: number } | null> {
-	const pane = document.querySelector(".story-pane");
-	if (!pane) return null;
-	let target: HTMLElement | null = pane.querySelector(".story-body");
-	if (file) {
-		const chapters = [...pane.querySelectorAll<HTMLElement>(".story-chapter")];
-		target = chapters.find((c) => c.querySelector(".story-chapter-file")?.textContent === file) ?? null;
-		if (!target) return null;
+export async function captureStoryPng(
+	file?: string,
+	targetMode?: "story" | "chat",
+): Promise<{ png: string; width: number; height: number } | null> {
+	let target: HTMLElement | null = null;
+	if (targetMode === "chat") {
+		const msgs = [...document.querySelectorAll<HTMLElement>(".msg.msg-assistant, .msg-assistant, .msg")];
+		if (msgs.length > 0) {
+			target = msgs[msgs.length - 1]!;
+		} else {
+			// V3 扮演模式已切换为统一 StoryPane 阅读器：优先截最新一章，否则回落整页正文或聊天流
+			const chapters = [...document.querySelectorAll<HTMLElement>(".rp-reader-wrap .story-chapter, .story-pane .story-chapter")];
+			target =
+				(chapters.length > 0 ? chapters[chapters.length - 1]! : null) ??
+				document.querySelector<HTMLElement>(".rp-reader-wrap .story-body, .story-pane .story-body, .chat-stream");
+		}
+	} else {
+		const pane = document.querySelector<HTMLElement>(".story-pane, .rp-reader-wrap");
+		if (pane) {
+			target = pane.querySelector<HTMLElement>(".story-body");
+			if (file) {
+				const chapters = [...pane.querySelectorAll<HTMLElement>(".story-chapter")];
+				target =
+					chapters.find(
+						(c) =>
+							c.dataset.storyFile === file ||
+							c.querySelector(".story-chapter-file-chip, .story-chapter-file")?.textContent?.trim() === file,
+					) ?? null;
+			}
+		}
 	}
 	if (!target) return null;
 	const clone = target.cloneNode(true) as HTMLElement;

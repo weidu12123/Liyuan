@@ -41,12 +41,15 @@ export function ArtifactPanel({
 	panel,
 	data,
 	onSaved,
+	onEditSource,
 }: {
 	panel: RpPanel;
 	/** 该面板的数据树（WorldState.panelData[面板名]）；模板里的 {{路径}} 用它填 */
 	data?: Record<string, unknown>;
 	/** 保存成功后可选回调（父级可乐观更新；通常靠 WS panels 帧即可） */
 	onSaved?: (p: { name: string; kind: string; content: string; updatedAt: number }) => void;
+	/** 跳转到工作区文件浏览器编辑源码（仅 V3 panels/* 文件可用） */
+	onEditSource?: (fileRelPath: string) => void;
 }) {
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState(panel.content);
@@ -160,9 +163,21 @@ export function ArtifactPanel({
 							</button>
 						</>
 					) : (
-						<button type="button" className="drawer-btn" onClick={startEdit}>
-							{t("编辑")}
-						</button>
+						<>
+							{panel.file && onEditSource && (
+								<button
+									type="button"
+									className="drawer-btn"
+									title={t("在工作区编辑器中分屏查看和编辑 {file}", { file: panel.file })}
+									onClick={() => onEditSource(panel.file!)}
+								>
+									{t("编辑源码")}
+								</button>
+							)}
+							<button type="button" className="drawer-btn" onClick={startEdit}>
+								{t("编辑")}
+							</button>
+						</>
 					)}
 				</span>
 			</div>
@@ -210,9 +225,17 @@ function inline(text: string, onLinkClick?: (href: string) => void) {
 		if (p.startsWith("`") && p.endsWith("`")) return <code key={i}>{p.slice(1, -1)}</code>;
 		const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(p);
 		if (link) {
+			const href = link[2].trim();
+			if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+				return (
+					<a key={i} href={href} target="_blank" rel="noopener noreferrer" className="md-link-btn">
+						{link[1]}
+					</a>
+				);
+			}
 			if (onLinkClick) {
 				return (
-					<button key={i} type="button" className="md-link-btn" onClick={() => onLinkClick(link[2])}>
+					<button key={i} type="button" className="md-link-btn" onClick={() => onLinkClick(href)}>
 						{link[1]}
 					</button>
 				);

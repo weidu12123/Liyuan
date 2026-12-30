@@ -112,23 +112,22 @@ test("同来源同 id 只留第一条", () => {
 	assert.equal(out[0].content, "$(function(){})");
 });
 
-test("cardfront 快照同时携带预设与卡的 scripts（hello 与 REST 同源）", () => {
+test("cardfront 快照仅携带卡自身 scripts（酒馆预设已退役为纯素材）", () => {
 	const snap = buildCardFrontSnapshot(
 		{ card: "a.png", userName: "旅人" },
 		cardRaw([script()]) as Record<string, unknown>,
 		"某角色",
-		presetRaw([script({ id: "p" })]) as Record<string, unknown>,
 	);
 	assert.deepEqual(
 		snap.scripts.map((s) => `${s.source}:${s.id}`),
-		["preset:p", "card:s1"],
+		["card:s1"],
 	);
 	// 没有显示规则不影响脚本：两条通道各走各的
 	assert.equal(snap.hasSkin, false);
 });
 
 test("无脚本的卡：scripts 为空数组，其余字段行为不变（没见过的卡零变化）", () => {
-	const snap = buildCardFrontSnapshot({ card: "a.png", userName: "旅人" }, { data: {} }, "某角色", null);
+	const snap = buildCardFrontSnapshot({ card: "a.png", userName: "旅人" }, { data: {} }, "某角色");
 	assert.deepEqual(snap.scripts, []);
 });
 

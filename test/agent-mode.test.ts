@@ -6,8 +6,6 @@ import { test } from "node:test";
 
 import { chatModeOfSessionDir, createChat } from "../src/cardspace.ts";
 import { CONVERSATION_PROCESS_TYPE } from "../src/conversation-mode.ts";
-import { collectChatEvidence, loadManifest, memoryPaths, saveManifest } from "../src/card-memory.ts";
-import { listCardMemory } from "../src/card-memory-tools.ts";
 import { createSandboxGate, filterSandboxResultText, harnessManagedPath, sandboxScope, sandboxVerdict } from "../src/sandbox.ts";
 import { buildAgentStateBlock } from "../src/stage/agent.ts";
 import { SUMMARY_ENTRY_TYPE, type BranchEntryLike } from "../src/stage/assemble.ts";
@@ -162,24 +160,16 @@ test("沙箱：正文/ 对原生写开放；历史/ 与 会话/ 拒绝；状态�
 		const history = [{ role: "user", content: [{ type: "text", text: "继续" }] }];
 		prependToLastUser(history as never, block);
 		assert.match((history[0]!.content as Array<{ text: string }>)[0]!.text, /^【世界状态】[\s\S]*继续$/);
-
-		// 卡级记忆证据：agent 子项目按文件取，拍数＝文件数
-		writeFileSync(join(chat.sessionsDir, "a.jsonl"), `${JSON.stringify({ type: "session", id: "s", timestamp: "2026-01-01T00:00:00Z" })}\n`);
-		const ev = collectChatEvidence(chat, "u", "c");
-		assert.ok(ev);
-		assert.equal(ev.beats, 1);
-		assert.match(ev.transcript, /001-初雪\.md\n\n第一章正文/);
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("agent system 槽位：全局追加读 AGENT_APPEND_SYSTEM.md 而非扮演的 APPEND_SYSTEM.md；空缺退随包默认值；卡级两份照旧", async () => {
+test("agent system 槽位：全局追加读 AGENT_APPEND_SYSTEM.md 而非扮演的 APPEND_SYSTEM.md；空缺退随包默认值；工作区不再注入旧卡级 APPEND_SYSTEM/AGENTS", async () => {
 	const { agentSystemPrompt } = await import("../src/stage/agent.ts");
 	const base = { cwd: "/w", cardPath: "cards/x/card.png", storyDir: "/w/正文", macro: { charName: "冷鹰", userName: "怀瑾" } };
 	const sys = agentSystemPrompt({ ...base, userRules: { global: "扮演规矩：产出是剧情正文。", agent: "agent 规矩：正文落文件。", card: "这张卡的规矩。" }, cardAgents: "{{char}} 的档案" });
 	assert.ok(sys.includes("agent 规矩：正文落文件。"), "agent 槽在");
 	assert.ok(!sys.includes("扮演规矩"), "扮演的全局追加不进 agent 轮");
-	assert.ok(sys.includes("这张卡的规矩。") && sys.includes("冷鹰 的档案"), "卡级 APPEND_SYSTEM.md 与 AGENTS.md 照旧、宏求值");
-	assert.ok(sys.indexOf("agent 规矩") < sys.indexOf("这张卡的规矩。") && sys.indexOf("这张卡的规矩。") < sys.indexOf("冷鹰 的档案"), "顺序：全局追加 → 卡追加 → 卡档案");
+	assert.ok(!sys.includes("这张卡的规矩。") && !sys.includes("冷鹰 的档案"), "工作区根目录旧 APPEND_SYSTEM.md 与 AGENTS.md 已彻底停止注入");
 	const fallback = agentSystemPrompt({ ...base, userRules: { global: "扮演规矩", agent: "", card: "" } });
 	assert.ok(fallback.includes("## 正文是文件"), "agent 槽空缺退随包 AGENT_APPEND_SYSTEM.md");
 	assert.ok(!fallback.includes("扮演规矩"));
@@ -250,18 +240,19 @@ test("多项目物理隔离：第二个项目绝对禁止读取或修改第一�
 		assert.equal(stateDeny.kind, "deny");
 		assert.match(stateDeny.kind === "deny" ? stateDeny.reason : "", /world_state_update/);
 
-		// 项目外部文件（AGENTS.md / 卡本体 / 创作目录 / 外部目录）禁止原生写工具直接改，引导用 card_project
+		// 项目外部文件（AGENTS.md / 卡本体 / 创作目录 / 外部目录）禁止原生写工具直接改，引导用 card_edit / card_structure / card_apply
 		const agentsDeny = sandboxVerdict("edit", { path: join(cardDir, "AGENTS.md") }, scope2, grants);
 		assert.equal(agentsDeny.kind, "deny");
-		assert.match(agentsDeny.kind === "deny" ? agentsDeny.reason : "", /card_project/);
+		assert.match(agentsDeny.kind === "deny" ? agentsDeny.reason : "", /card_edit/);
 		const cardJsonWriteDeny = sandboxVerdict("write", { path: join(cardDir, "某卡.json") }, scope2, grants);
 		assert.equal(cardJsonWriteDeny.kind, "deny");
-		assert.match(cardJsonWriteDeny.kind === "deny" ? cardJsonWriteDeny.reason : "", /card_project/);
+		assert.match(cardJsonWriteDeny.kind === "deny" ? cardJsonWriteDeny.reason : "", /card_edit/);
 		const novelRawDeny = sandboxVerdict("write", { path: join(cardDir, "novel_raw", "001.txt") }, scope2, grants);
 		assert.equal(novelRawDeny.kind, "deny");
 
-		// 项目资产目录内调用 bash 免弹窗放行；越界 .. 或操作 AGENTS.md / 外部卡目录直接拦截
-		assert.equal(sandboxVerdict("bash", { command: "ls -la" }, scope2, grants).kind, "allow");
+		// 项目资产目录内调用 bash 走前缀授权门禁（未授权询问、已授权放行）；越界 .. 或操作 AGENTS.md / 外部卡目录直接拦截
+		assert.equal(sandboxVerdict("bash", { command: "ls -la" }, scope2, grants).kind, "ask-bash");
+		assert.equal(sandboxVerdict("bash", { command: "ls -la" }, scope2, { dirs: [], bashAllow: ["ls"] }).kind, "allow");
 		assert.equal(sandboxVerdict("bash", { command: "cat ../AGENTS.md" }, scope2, grants).kind, "deny");
 		assert.equal(sandboxVerdict("bash", { command: "echo x > cards/某卡/某卡.json" }, scope2, grants).kind, "deny");
 
@@ -314,43 +305,17 @@ test("多项目物理隔离：第二个项目绝对禁止读取或修改第一�
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("项目物理删除与记忆彻底清除：删项目时连根拔起正文、会话、快照及卡级复盘，清单自动登记遗忘", () => {
-	const root = tmp();
+test("write 工具回执：对中文正文同时准确汇报字符数与 UTF-8 字节数，不再把 chars 错标成 bytes", async () => {
+	const { createWriteTool } = await import("@liyuan/agent-runtime");
+	const root = mkdtempSync(join(tmpdir(), "liyuan-write-bytes-"));
 	try {
-		const cardsRoot = join(root, "cards");
-		const cardDir = join(cardsRoot, "某卡");
-		mkdirSync(cardDir, { recursive: true });
-		writeFileSync(join(cardDir, "某卡.json"), JSON.stringify({ data: { name: "某卡" } }));
-
-		const chat1 = createChat(cardDir, { mode: "agent", name: "待删项目" });
-		writeFileSync(join(chat1.dir, "正文", "001-初雪.md"), "将被删除的正文。");
-		writeFileSync(join(chat1.sessionsDir, "a.jsonl"), `${JSON.stringify({ type: "session", id: "s1", timestamp: "2026-01-01T00:00:00Z" })}\n`);
-
-		// 创建卡级复盘文件与清单记录
-		const p = memoryPaths(cardDir);
-		mkdirSync(p.recapsDir, { recursive: true });
-		const recapFile = p.recapOf(chat1.id);
-		writeFileSync(recapFile, "待删项目的卡级复盘事实。", "utf8");
-		const manifest = loadManifest(cardDir);
-		manifest.recaps[chat1.id] = { sourceMark: "mark1", recapAt: new Date().toISOString() };
-		saveManifest(cardDir, manifest);
-
-		// 删除前可查到复盘
-		assert.ok(existsSync(recapFile));
-		assert.ok(listCardMemory(cardDir).some((d) => d.ref === `card:recap:${chat1.id}`));
-
-		// 模拟执行彻底删除项目逻辑
-		rmSync(chat1.dir, { recursive: true, force: true });
-		if (existsSync(recapFile)) rmSync(recapFile, { force: true });
-		delete manifest.recaps[chat1.id];
-		manifest.manual ??= { protectedRefs: [], forgottenChats: [], supersededRecaps: {}, aggregatePinned: false, epoch: 0 };
-		manifest.manual.forgottenChats.push(chat1.id);
-		saveManifest(cardDir, manifest);
-
-		// 验证彻底物理清除
-		assert.equal(existsSync(chat1.dir), false, "子项目目录已彻底删除");
-		assert.equal(existsSync(recapFile), false, "卡级复盘已彻底删除");
-		assert.equal(listCardMemory(cardDir).some((d) => d.ref === `card:recap:${chat1.id}`), false, "卡级记忆列表0残留");
-	} finally { rmSync(root, { recursive: true, force: true }); }
+		const tool = createWriteTool(root);
+		const text = "青梧雨夜听雨声。"; // 8 chars, 24 UTF-8 bytes
+		const res = await tool.execute("tc-1", { path: "001.md", content: text });
+		const msg = res.content.map((c: { text?: string }) => c.text ?? "").join("");
+		assert.match(msg, /8 chars \(24 bytes\)/, `实际回执：${msg}`);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 

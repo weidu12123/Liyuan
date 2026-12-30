@@ -22,7 +22,48 @@ import { findFencedHtmlDocument, looksLikeHtmlDocument, splitHtmlParts } from ".
 
 export type RichPart =
 	| { kind: "text"; text: string }
-	| { kind: "html"; html: string; scripts: boolean };
+	| { kind: "html"; html: string; scripts: boolean }
+	| { kind: "details"; summary: string; body: string; open: boolean };
+
+/**
+ * 识别纯内容/无脚本/无样式的原生 `<details>...</details>` 折叠块（如无正则卡自带的状态栏折卡）：
+ * 交由前端原生 React `<details>` 渲染，避免塞进 HtmlFrame 产生 120px 最小高度留白且天然贴合昼夜主题；
+ * 带自定义 style/class/script/复杂布局 HTML 的作者皮肤 `<details>` 返回 null，继续走 HtmlFrame。
+ */
+export function tryParsePlainDetails(html: string): { summary: string; body: string; open: boolean } | null {
+	const trimmed = html.trim();
+	const openMatch = /^<details\b([^>]*)>/i.exec(trimmed);
+	const closeMatch = /<\/details\s*>$/i.exec(trimmed);
+	if (!openMatch || !closeMatch) return null;
+	// 排除包含嵌套 <details> 或脚本/样式/布局容器的复杂 HTML
+	if (/<(script|style|div|table|section|article|iframe|svg|canvas|button|form)\b/i.test(trimmed)) return null;
+	if (/\b(?:style|class|on[a-z]+)\s*=/i.test(trimmed)) return null;
+	const attrs = openMatch[1] ?? "";
+	const inner = trimmed.slice(openMatch[0].length, trimmed.length - closeMatch[0].length);
+	if (/<details\b/i.test(inner)) return null;
+	const open = /\bopen\b/i.test(attrs);
+	let summary = "";
+	let bodyRaw = inner;
+	const sumMatch = /<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/i.exec(inner);
+	if (sumMatch) {
+		summary = (sumMatch[1] ?? "")
+			.replace(/<!--[\s\S]*?--!?>/g, "")
+			.replace(/<[^>]+>/g, "")
+			.replace(/\s+/g, " ")
+			.trim();
+		bodyRaw = `${inner.slice(0, sumMatch.index)}\n${inner.slice(sumMatch.index + sumMatch[0].length)}`;
+	}
+	const body = bodyRaw
+		.replace(/<!--[\s\S]*?--!?>/g, "")
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<\/?(?:p|li|tr)\b[^>]*>/gi, "\n")
+		.replace(/<[^>]+>/g, "")
+		.replace(/\r\n/g, "\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+	if (!summary && !body) return null;
+	return { summary, body, open };
+}
 
 export type SkinMacros = { rules: DisplayRule[]; charName: string; userName: string };
 
@@ -57,16 +98,23 @@ export function splitRichContentParts(
 	const needSkin = Boolean(skin && skin.rules.length > 0 && !alreadyDisplayHtml(text));
 	const skinned = needSkin ? applySkinKeepingBody(text, skin!.rules, skin!) : text;
 
-	// 围栏整页 / 短 ```html / 顶层 div —— 全由 splitHtmlParts 认领（可递归多帧）
+	// 围栏整页 / 短 ```html / 顶层 div / 原生 details —— 全由 splitHtmlParts 认领（可递归多帧）
 	const htmlClaimed = splitHtmlParts(skinned);
 	const out: RichPart[] = [];
 	for (const p of htmlClaimed) {
 		if (p.kind === "html") {
+			if (!p.scripts) {
+				const plainDetails = tryParsePlainDetails(p.html);
+				if (plainDetails) {
+					out.push({ kind: "details", ...plainDetails });
+					continue;
+				}
+			}
 			out.push({ kind: "html", html: p.html, scripts: p.scripts });
 			continue;
 		}
-		// 对非 HTML 正文部分隐去内联 HTML 草稿注释（流式期同时隐去尾部尚未闭合的 `<!-- ...` 避免闪现源码）
-		let prose = p.text.replace(/<!--[\s\S]*?-->/g, "");
+		// 对非 HTML 正文部分隐去内联 HTML 草稿注释（兼容 HTML5 --!> 闭合；流式期同时隐去尾部尚未闭合的 `<!-- ...`）
+		let prose = p.text.replace(/<!--[\s\S]*?--!?>/g, "");
 		if (opts?.live) {
 			prose = prose.replace(/<!--[\s\S]*$/, "");
 		}

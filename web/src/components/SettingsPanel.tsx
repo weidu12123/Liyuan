@@ -5,8 +5,20 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { api, apiGet, apiPut, createBackup, downloadBackup, importBackup, type RpConfigView } from "../api.ts";
-import { ConfirmButton, PanelStatus, SliderField, Toggle, useAction, usePanelData } from "./kit.tsx";
+import {
+	api,
+	apiGet,
+	apiPut,
+	createBackup,
+	downloadBackup,
+	fetchWorkspaceSandboxGrants,
+	importBackup,
+	saveWorkspaceSandboxGrants,
+	type RelayPolicyView,
+	type RpConfigView,
+} from "../api.ts";
+import { bumpPanelTopic, ConfirmButton, PanelStatus, SliderField, Toggle, useAction, usePanelData, usePanelManualRefreshTick, usePanelTopicTick } from "./kit.tsx";
+import { AssetProtectSection } from "./AssetProtectSection.tsx";
 import { t } from "../i18n/index.ts";
 
 type MemoryStoreStats = {
@@ -63,12 +75,15 @@ function MemoryChunkManager({
 	const [open, setOpen] = useState(false);
 	const [chunks, setChunks] = useState<MemoryChunkRow[]>([]);
 	const [loading, setLoading] = useState(false);
+	const manualTick = usePanelManualRefreshTick();
+	const memoryTopicTick = usePanelTopicTick("memory");
 
-	const refresh = async () => {
+	const refresh = async (bypassCache = true) => {
 		setLoading(true);
 		try {
 			const r = await apiGet<{ chunks: MemoryChunkRow[] }>(
 				`/api/memory/chunks?storeId=${encodeURIComponent(storeId)}`,
+				{ bypassCache },
 			);
 			setChunks(r.chunks ?? []);
 		} catch (e) {
@@ -79,8 +94,8 @@ function MemoryChunkManager({
 	};
 
 	useEffect(() => {
-		if (open) void refresh();
-	}, [open, storeId]);
+		if (open) void refresh(true);
+	}, [open, storeId, manualTick, memoryTopicTick]);
 
 	const del = (id: string) =>
 		run(async () => {
@@ -104,8 +119,8 @@ function MemoryChunkManager({
 					{open ? t("收起条目") : t("管理「{label}」条目", { label })}
 				</button>
 				{open ? (
-					<button type="button" className="drawer-btn" disabled={busy || loading} onClick={() => void refresh()}>
-						{t("刷新列表")}
+					<button type="button" className="drawer-btn" disabled={busy || loading} onClick={() => void refresh(true)}>
+						{loading ? t("加载中…") : t("刷新列表")}
 					</button>
 				) : null}
 			</div>
@@ -161,6 +176,7 @@ function MemoryChunkManager({
 function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error", text: string) => void }) {
 	const { data, error, loading, reload } = usePanelData(() => apiGet<MemoryStatus>("/api/memory"), {
 		cacheKey: "/api/memory",
+		topics: ["memory"],
 	});
 	const { busy, run } = useAction(toast);
 	const [open, setOpen] = useState(false);
@@ -243,6 +259,7 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 		run(async () => {
 			await api("/api/memory/clear", { method: "POST", body: JSON.stringify({ storeId }) });
 			reload();
+			bumpPanelTopic("memory");
 		}, t("已清空「{label}」", { label }));
 
 	const reembedAll = () =>
@@ -286,7 +303,8 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 				body: JSON.stringify({ storeId: "external", text, fileName: file.name }),
 			});
 			reload();
-		});
+			bumpPanelTopic("memory");
+		}, t("已导入到额外库"));
 	};
 
 	const manualAdd = () =>
@@ -303,7 +321,8 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 			});
 			setManualText("");
 			reload();
-		});
+			bumpPanelTopic("memory");
+		}, t("已写入额外库"));
 
 	const probe = () =>
 		run(async () => {
@@ -323,14 +342,17 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 		<section className="sp-section">
 			<h4>{t("向量记忆")}</h4>
 			<div className="field-hint">
-				{t("按「当前角色卡 + 当前对话」隔离。")}
-				<strong>{t("剧情数据库")}</strong>{t("仅 agent 自动")}<strong>{t("合并")}</strong>{t("入库；")}
+				{t("按当前工作区隔离，扮演与写作模式共享检索。")}
+				<strong>{t("剧情数据库")}</strong>{t("随正文改动自动增量同步；")}
 				<strong>{t("额外数据库")}</strong>{t("用于导入与手动向量化（每段可成条目，可逐条删除）。")}
 			</div>
-			{data?.scope?.sessionId ? (
+			{data?.scope?.card ? (
+				<div className="field-hint">
+					{t("当前工作区库：{name}", { name: data.scope.card.split(/[/\\]/).pop() ?? data.scope.card })}
+				</div>
+			) : data?.scope?.sessionId ? (
 				<div className="field-hint">
 					{t("当前库作用域：会话 {id}…", { id: data.scope.sessionId.slice(0, 8) })}
-					{data.scope.card ? t(" · 卡 {card}", { card: data.scope.card.split(/[/\\]/).pop() }) : ""}
 				</div>
 			) : null}
 			{loading && !data ? <div className="field-hint">{t("加载中…")}</div> : null}
@@ -417,13 +439,12 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 						<Toggle checked={narrativeOn} onChange={setNarrativeOn} />
 					</div>
 					<div className="field-hint">
-						{t("条数 {count} / {max}。仅 agent 自动写入：到轮次后", { count: narCount, max: narMax })}<strong>{t("合并进最后一条")}</strong>
-						{t("（约满 1800 字才新开一条），不接受手动/导入。")}
+						{t("条数 {count} / {max}。V3 工作区随 story 正文改动自动增量同步，扮演与写作共享检索。", { count: narCount, max: narMax })}
 					</div>
 					{narrativeOn && (
 						<SliderField
-							label={t("每隔多少轮助手回复合并入库")}
-							hint={t("1=每轮尝试合并；3=每 3 轮。0=不自动写")}
+							label={t("旧存档轮次入库频率")}
+							hint={t("仅用于未迁移的旧存档（V3 工作区按正文自动增量同步）；0=不自动写")}
 							value={narrativeEvery}
 							min={0}
 							max={20}
@@ -431,14 +452,14 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 						/>
 					)}
 					<div className="access-actions">
-						<button
-							type="button"
+						<ConfirmButton
 							className="drawer-btn"
 							disabled={busy}
-							onClick={() => clearStore("narrative", t("剧情数据库"))}
+							confirmText={t("确认清空剧情库")}
+							onConfirm={() => clearStore("narrative", t("剧情数据库"))}
 						>
 							{t("清空剧情库")}
-						</button>
+						</ConfirmButton>
 					</div>
 					<MemoryChunkManager
 						storeId="narrative"
@@ -473,9 +494,14 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 								if (fileRef.current) fileRef.current.value = "";
 							}}
 						/>
-						<button type="button" className="drawer-btn" disabled={busy} onClick={() => clearStore("external", t("额外数据库"))}>
+						<ConfirmButton
+							className="drawer-btn"
+							disabled={busy}
+							confirmText={t("确认清空额外库")}
+							onConfirm={() => clearStore("external", t("额外数据库"))}
+						>
 							{t("清空额外库")}
-						</button>
+						</ConfirmButton>
 					</div>
 					<div className="field-label" style={{ marginTop: 10, marginBottom: 4 }}>
 						{t("手动向量化（写入额外库）")}
@@ -554,9 +580,9 @@ function MemorySection({ toast }: { toast: (level: "info" | "warning" | "error",
 						</ul>
 					)}
 
-					<div className="sticky-save" style={{ marginTop: 12 }}>
+					<div className="access-actions" style={{ marginTop: 12 }}>
 						<button type="button" className="drawer-btn save-btn" disabled={busy} onClick={() => void save()}>
-							{t("保存记忆设置")}
+							{t("保存向量记忆参数")}
 						</button>
 					</div>
 				</div>
@@ -716,6 +742,130 @@ function BackupSection({ toast }: { toast: (level: "info" | "warning" | "error",
 	);
 }
 
+function WorkspaceSandboxGrantsSection({
+	toast,
+}: {
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+}) {
+	const { data, loading, error, reload } = usePanelData(() => fetchWorkspaceSandboxGrants(), {
+		cacheKey: "/api/workspaces/sandbox-grants",
+		topics: ["workspaces"],
+		watchAgent: true,
+	});
+	const { busy, run } = useAction(toast);
+	const dirs = data?.sandboxAllow ?? [];
+	const bashAllow = data?.sandboxBashAllow ?? [];
+	const hasAny = dirs.length > 0 || bashAllow.length > 0;
+
+	const saveGrants = (nextDirs: string[], nextBash: string[], okMsg: string) => {
+		if (!data?.workspaceId) return;
+		void run(async () => {
+			await saveWorkspaceSandboxGrants({
+				workspaceId: data.workspaceId!,
+				sandboxAllow: nextDirs,
+				sandboxBashAllow: nextBash,
+			});
+			reload();
+		}, okMsg);
+	};
+
+	return (
+		<section className="sp-section">
+			<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+				<h4 style={{ margin: 0 }}>{t("当前工作区永久授权")}</h4>
+				{hasAny && (
+					<ConfirmButton
+						className="rc-btn"
+						disabled={busy}
+						confirmText={t("确认清空")}
+						onConfirm={() => saveGrants([], [], t("已清空工作区永久授权"))}
+					>
+						{t("全部清空")}
+					</ConfirmButton>
+				)}
+			</div>
+			<div className="field-hint">
+				{data?.workspaceId
+					? t("工作区「{name}」已永久放行的工作区外目录与终端命令前缀，可随时撤销。", {
+							name: data.workspaceName || data.workspaceId,
+						})
+					: t("当前尚未进入 V3 工作区，暂无工作区级沙箱授权记录。")}
+			</div>
+			{loading && !data ? <div className="field-hint">{t("加载中…")}</div> : null}
+			{error ? <div className="field-hint" style={{ color: "var(--danger, #c44)" }}>{error}</div> : null}
+			{data?.workspaceId && !hasAny && (
+				<div className="field-hint">{t("暂无额外永久放行项（默认仅开放当前工作区内读写）。")}</div>
+			)}
+			{dirs.length > 0 && (
+				<div style={{ marginTop: 8 }}>
+					<div className="field-label" style={{ marginBottom: 4 }}>{t("已放行目录")}</div>
+					<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+						{dirs.map((dir) => (
+							<div
+								key={dir}
+								style={{
+									display: "flex",
+									alignItems: "center",
+									justifyContent: "space-between",
+									gap: 8,
+									padding: "6px 10px",
+									borderRadius: 8,
+									border: "1px solid var(--hairline)",
+									background: "var(--surface)",
+								}}
+							>
+								<code style={{ fontSize: 12, wordBreak: "break-all" }}>{dir}</code>
+								<button
+									type="button"
+									className="rc-btn"
+									style={{ flex: "none" }}
+									disabled={busy}
+									onClick={() => saveGrants(dirs.filter((d) => d !== dir), bashAllow, t("已撤销目录授权"))}
+								>
+									{t("撤销")}
+								</button>
+							</div>
+						))}
+					</div>
+				</div>
+			)}
+			{bashAllow.length > 0 && (
+				<div style={{ marginTop: 10 }}>
+					<div className="field-label" style={{ marginBottom: 4 }}>{t("已免问终端命令前缀")}</div>
+					<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+						{bashAllow.map((cmd) => (
+							<div
+								key={cmd}
+								style={{
+									display: "flex",
+									alignItems: "center",
+									justifyContent: "space-between",
+									gap: 8,
+									padding: "6px 10px",
+									borderRadius: 8,
+									border: "1px solid var(--hairline)",
+									background: "var(--surface)",
+								}}
+							>
+								<code style={{ fontSize: 12, wordBreak: "break-all" }}>{cmd}</code>
+								<button
+									type="button"
+									className="rc-btn"
+									style={{ flex: "none" }}
+									disabled={busy}
+									onClick={() => saveGrants(dirs, bashAllow.filter((c) => c !== cmd), t("已撤销命令授权"))}
+								>
+									{t("撤销")}
+								</button>
+							</div>
+						))}
+					</div>
+				</div>
+			)}
+		</section>
+	);
+}
+
 export function SettingsPanel({
 	toast,
 	onOpenAbout,
@@ -727,97 +877,282 @@ export function SettingsPanel({
 	onOpenDenylist?: () => void;
 	currentVersion?: string;
 }) {
-	const { data, error, loading, reload } = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), { cacheKey: "/api/config" });
+	const { data, error, loading, reload } = usePanelData(() => apiGet<{ config: RpConfigView }>("/api/config"), {
+		cacheKey: "/api/config",
+		topics: ["config"],
+	});
 	const { busy, run } = useAction(toast);
 
 	const [scanDepth, setScanDepth] = useState(4);
 	const [maxLore, setMaxLore] = useState(3);
 	const [compactEvery, setCompactEvery] = useState(30);
+	const [rpDelayGuard, setRpDelayGuard] = useState(true);
+	const [novelDelayGuard, setNovelDelayGuard] = useState(true);
+	const [cardFrontSidecar, setCardFrontSidecar] = useState(true);
+	const [relayPolicy, setRelayPolicy] = useState<RelayPolicyView>({});
 	const [backendControl, setBackendControl] = useState(true);
 	const [turboMode, setTurboMode] = useState(false);
 	const [turboConfirmOpen, setTurboConfirmOpen] = useState(false);
-	const [askMode, setAskMode] = useState(false);
 	const [dirty, setDirty] = useState(false);
+	const [settingsTab, setSettingsTab] = useState<"engine" | "security" | "sandbox">("engine");
+
+	const dirtyRef = useRef(false);
+	dirtyRef.current = dirty;
 
 	useEffect(() => {
 		if (data) {
-			setScanDepth(data.config.scanDepth);
-			setMaxLore(data.config.maxLoreInjections);
-			setCompactEvery(data.config.compactEveryNTurns ?? 30);
-			setBackendControl(data.config.backendControl !== false);
-			setTurboMode(data.config.turboMode === true);
-			setAskMode(data.config.creationMode === "ask");
-			setDirty(false);
+			setRelayPolicy(data.config.relayPolicy ?? {});
+			if (!dirtyRef.current) {
+				setScanDepth(data.config.scanDepth);
+				setMaxLore(data.config.maxLoreInjections);
+				setCompactEvery(data.config.compactEveryNTurns ?? 30);
+				setRpDelayGuard(data.config.rpDelayGuard !== false);
+				setNovelDelayGuard(data.config.novelDelayGuard !== false);
+				setCardFrontSidecar(data.config.cardFrontSidecar !== false);
+				setBackendControl(data.config.backendControl !== false);
+				setTurboMode(data.config.turboMode === true);
+			}
 		}
 	}, [data]);
 
 	const touch = () => setDirty(true);
 
+	const saveRelay = (patch: Partial<RelayPolicyView>) => {
+		const prev = relayPolicy;
+		const next = { ...relayPolicy, ...patch };
+		setRelayPolicy(next);
+		void run(async () => {
+			try {
+				await apiPut("/api/config", { relayPolicy: next });
+			} catch (err) {
+				setRelayPolicy(prev);
+				throw err;
+			}
+		}, t("中转设置已保存，下一拍生效"));
+	};
 
 	const save = () =>
 		run(async () => {
-			// 只改本面板可见项；不碰 lorebook / importStripTags（由别处或默认处理）
+			// 只改本面板可见项；不碰 greeting / lorebook 等由别处处理的配置
 			await apiPut("/api/config", {
-				greeting: true,
 				scanDepth,
 				maxLoreInjections: maxLore,
 				compactEveryNTurns: compactEvery,
+				rpDelayGuard,
+				novelDelayGuard,
+				cardFrontSidecar,
 				backendControl: turboMode ? true : backendControl,
 				turboMode,
-				creationMode: askMode ? "ask" : "silent",
 			});
+			setDirty(false);
 			reload();
 		}, t("已保存并重载会话"));
 
 	return (
 		<div className="panel-body panel-body-sticky">
+			<div className="v3-settings-tabs" role="tablist" aria-label={t("设置分类")}>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={settingsTab === "engine"}
+					className={`v3-settings-tab ${settingsTab === "engine" ? "active" : ""}`}
+					onClick={() => setSettingsTab("engine")}
+				>
+					{t("引擎与记忆")}
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={settingsTab === "security"}
+					className={`v3-settings-tab ${settingsTab === "security" ? "active" : ""}`}
+					onClick={() => setSettingsTab("security")}
+				>
+					{t("安全与备份")}
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={settingsTab === "sandbox"}
+					className={`v3-settings-tab ${settingsTab === "sandbox" ? "active" : ""}`}
+					onClick={() => setSettingsTab("sandbox")}
+				>
+					{t("沙箱与行为")}
+				</button>
+			</div>
+
 			<PanelStatus loading={loading} error={error} hasData={!!data} />
-			<AccessSection toast={toast} />
-			<BackupSection toast={toast} />
-			<MemorySection toast={toast} />
-			{data && (
+
+			{settingsTab === "security" && (
 				<>
+					<AccessSection toast={toast} />
+					<BackupSection toast={toast} />
 					<section className="sp-section">
-						<h4>{t("世界书")}</h4>
-						<SliderField
-							label={t("关键词扫描深度")}
-							hint={t("被动触发回看最近几条消息")}
-							value={scanDepth}
-							min={1}
-							max={20}
-							onChange={(v) => {
-								setScanDepth(v);
-								touch();
-							}}
-						/>
-						<SliderField
-							label={t("每轮注入条目上限")}
-							hint={t("0 = 关闭被动注入（常驻条目不受影响）")}
-							value={maxLore}
-							min={0}
-							max={10}
-							onChange={(v) => {
-								setMaxLore(v);
-								touch();
-							}}
-						/>
+						<h4>{t("资料保护")}</h4>
+						<AssetProtectSection toast={toast} />
 					</section>
-
 					<section className="sp-section">
-						<h4>{t("上下文压缩")}</h4>
-						<SliderField
-							label={t("固定楼层压缩周期")}
-							hint={t("每 N 个剧情轮把早期正文压成接力摘要（原文归档进剧情库可召回）；0 = 仅在上下文吃紧时被动压缩")}
-							value={compactEvery}
-							min={0}
-							max={100}
-							onChange={(v) => {
-								setCompactEvery(v);
-								touch();
-							}}
-						/>
+						<h4>{t("关于")}</h4>
+						<div className="field-hint">
+							{t("梨园 Liyuan v{v} · 基于 pi 构建的 RP Agent", { v: currentVersion || "—" })}
+						</div>
+						{onOpenAbout && (
+							<div className="access-actions" style={{ marginTop: 6 }}>
+								<button type="button" className="drawer-btn" onClick={onOpenAbout}>
+									{t("查看完整关于")}
+								</button>
+							</div>
+						)}
 					</section>
+				</>
+			)}
 
+			{settingsTab === "engine" && (
+				<>
+					{data && (
+						<>
+							<section className="sp-section">
+								<h4>{t("推演守卫与角色卡前端")}</h4>
+								<div className="toggle-row">
+									<span>{t("扮演演前推演守卫")}</span>
+									<Toggle
+										checked={rpDelayGuard}
+										onChange={(v) => {
+											setRpDelayGuard(v);
+											touch();
+										}}
+									/>
+								</div>
+								<div className="field-hint">
+									{t("开启后，扮演模式未读推演技能或未落盘演前笔记就直接调 stage_perform 时，会先提醒一次（二次必定放行）。")}
+								</div>
+								<div className="toggle-row" style={{ marginTop: 8 }}>
+									<span>{t("写作新建章延时守卫")}</span>
+									<Toggle
+										checked={novelDelayGuard}
+										onChange={(v) => {
+											setNovelDelayGuard(v);
+											touch();
+										}}
+									/>
+								</div>
+								<div className="field-hint">
+									{t("开启后，写作模式新建章节前若尚未读推演技能或落盘本章笔记，会先提醒一次（局部改稿与二次必定放行）。")}
+								</div>
+								<div className="toggle-row" style={{ marginTop: 8 }}>
+									<span>{t("旁路补全角色卡前端")}</span>
+									<Toggle
+										checked={cardFrontSidecar}
+										onChange={(v) => {
+											setCardFrontSidecar(v);
+											touch();
+										}}
+									/>
+								</div>
+								<div className="field-hint">
+									{t("开启后，当角色卡含状态栏或自定义前端正则且纯正文未输出对应标签时，由后台旁路模型照开场白范本自动补全并仅在展示层渲染（不污染原稿与上下文）。")}
+								</div>
+							</section>
+
+							<section className="sp-section">
+								<h4>{t("发包与中转策略")}</h4>
+								<div className="field-hint">{t("点选即刻保存，下一拍生效（无需再点底部保存）。")}</div>
+								<div className="field-label" style={{ marginTop: 8, marginBottom: 4 }}>{t("工具参数交稿")}</div>
+								<div className="seg-row">
+									{(["auto", "on", "off"] as const).map((m) => (
+										<button
+											key={m}
+											type="button"
+											className={`seg ${(relayPolicy.toolOutputMode ?? "auto") === m ? "active" : ""}`}
+											disabled={busy}
+											onClick={() => saveRelay({ toolOutputMode: m })}
+										>
+											{m === "auto" ? t("自动") : m === "on" ? t("强制") : t("关闭")}
+										</button>
+									))}
+								</div>
+								<div className="field-hint">{t("把正文装进工具参数流式写出，减少审查拦截。直连无拦截选「自动/关闭」；易被拦截的中转选「强制」。")}</div>
+								<div className="field-label" style={{ marginTop: 10, marginBottom: 4 }}>{t("上下文打包")}</div>
+								<div className="seg-row">
+									{(["auto", "tool-desc", "off"] as const).map((m) => (
+										<button
+											key={m}
+											type="button"
+											className={`seg ${(relayPolicy.contextPackMode ?? "auto") === m ? "active" : ""}`}
+											disabled={busy}
+											onClick={() => saveRelay({ contextPackMode: m })}
+										>
+											{m === "auto" ? t("自动") : m === "tool-desc" ? t("始终打包") : t("关闭")}
+										</button>
+									))}
+								</div>
+								<div className="field-hint">{t("把历史消息与设定打包进虚拟工具描述，避开上游对对话体的输入审核。易撞 400 审核的渠道建议「始终打包」。")}</div>
+								<div className="field-label" style={{ marginTop: 10, marginBottom: 4 }}>{t("防路由混淆")}</div>
+								<div className="seg-row">
+									{(["off", "head", "deep", "scramble"] as const).map((m) => (
+										<button
+											key={m}
+											type="button"
+											className={`seg ${(relayPolicy.antiRouteShield ?? "off") === m ? "active" : ""}`}
+											disabled={busy}
+											onClick={() => saveRelay({ antiRouteShield: m })}
+										>
+											{m === "off"
+												? t("关闭")
+												: m === "head"
+													? t("轻度")
+													: m === "deep"
+														? t("深度")
+														: t("乱序")}
+										</button>
+									))}
+								</div>
+								<div className="field-hint">{t("给请求加入无害扰动以避开中转按特征降智/路由分流；常规直连选「关闭」，遇中转限流降智再选「轻度/深度」。")}</div>
+							</section>
+
+							<section className="sp-section">
+								<h4>{t("世界书与上下文压缩")}</h4>
+								<SliderField
+									label={t("关键词扫描深度")}
+									hint={t("被动触发回看最近几条消息")}
+									value={scanDepth}
+									min={1}
+									max={20}
+									onChange={(v) => {
+										setScanDepth(v);
+										touch();
+									}}
+								/>
+								<SliderField
+									label={t("每轮注入条目上限")}
+									hint={t("0 = 关闭被动注入（常驻条目不受影响）")}
+									value={maxLore}
+									min={0}
+									max={10}
+									onChange={(v) => {
+										setMaxLore(v);
+										touch();
+									}}
+								/>
+								<SliderField
+									label={t("固定楼层压缩周期")}
+									hint={t("每 N 个剧情轮把早期正文压成接力摘要（原文归档进剧情库可召回）；0 = 仅在上下文吃紧时被动压缩")}
+									value={compactEvery}
+									min={0}
+									max={100}
+									onChange={(v) => {
+										setCompactEvery(v);
+										touch();
+									}}
+								/>
+							</section>
+						</>
+					)}
+					<MemorySection toast={toast} />
+				</>
+			)}
+
+			{settingsTab === "sandbox" && data && (
+				<>
 					<section className="sp-section">
 						<h4>{t("agent 行为")}</h4>
 						<div className="toggle-row">
@@ -849,7 +1184,7 @@ export function SettingsPanel({
 							/>
 						</div>
 						<div className="field-hint">
-							{t("开启后完全放开沙箱目录隔离、命令执行询问与设定写入门禁，agent 可无需确认直接执行所有文件与终端操作。")}
+							{t("开启后完全放开沙箱目录隔离与命令执行询问，agent 可无需确认直接执行所有文件与终端操作。")}
 						</div>
 						{turboConfirmOpen && (
 							<div className="card-lore-modal" role="dialog" aria-modal="true" aria-label={t("开启 Turbo 模式")} onClick={() => setTurboConfirmOpen(false)}>
@@ -864,7 +1199,6 @@ export function SettingsPanel({
 										<ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
 											<li>{t("跨目录读写文件不再受项目沙箱限制，也不再弹出授权确认；")}</li>
 											<li>{t("执行任意 bash 终端命令不再询问、不受黑名单拦截；")}</li>
-											<li>{t("写入或修改世界书、记忆库无需口令确认直接放行。")}</li>
 										</ul>
 										<div style={{ marginTop: 10, color: "var(--danger, #c44)", fontWeight: 600 }}>
 											{t("请仅在完全信任当前角色卡/提示词且在个人设备上时开启。确认开启并立即保存吗？")}
@@ -888,14 +1222,16 @@ export function SettingsPanel({
 												setBackendControl(true);
 												void run(async () => {
 													await apiPut("/api/config", {
-														greeting: true,
 														scanDepth,
 														maxLoreInjections: maxLore,
 														compactEveryNTurns: compactEvery,
+														rpDelayGuard,
+														novelDelayGuard,
+														cardFrontSidecar,
 														backendControl: true,
 														turboMode: true,
-														creationMode: askMode ? "ask" : "silent",
 													});
+													setDirty(false);
 													reload();
 												}, t("已开启 Turbo 模式"));
 											}}
@@ -918,41 +1254,17 @@ export function SettingsPanel({
 								</div>
 							</>
 						)}
-						<div className="toggle-row">
-							<span>{t("决策门禁（戏内选择卡）")}</span>
-							<Toggle
-								checked={askMode}
-								onChange={(v) => {
-									setAskMode(v);
-									touch();
-								}}
-							/>
-						</div>
-						<div className="field-hint">
-							{t("开=询问档：剧情相关（含「我该怎么办」）一律戏内，用选择卡共创；关=静默档自行推进。戏外只办系统事，不处理剧情。")}
-						</div>
 					</section>
-
-					<section className="sp-section">
-						<h4>{t("关于")}</h4>
-						<div className="field-hint">
-							{t("梨园 Liyuan v{v} · 基于 pi 构建的 RP Agent", { v: currentVersion || "—" })}
-						</div>
-						{onOpenAbout && (
-							<div className="access-actions" style={{ marginTop: 6 }}>
-								<button type="button" className="drawer-btn" onClick={onOpenAbout}>
-									{t("查看完整关于")}
-								</button>
-							</div>
-						)}
-					</section>
-
-					<div className="sticky-save">
-						<button className="drawer-btn save-btn" disabled={busy || !dirty} onClick={save}>
-							{dirty ? t("保存并重载会话") : t("已保存")}
-						</button>
-					</div>
+					<WorkspaceSandboxGrantsSection toast={toast} />
 				</>
+			)}
+
+			{data && (settingsTab === "engine" || settingsTab === "sandbox") && (
+				<div className="sticky-save">
+					<button className="drawer-btn save-btn" disabled={busy || !dirty} onClick={save}>
+						{dirty ? t("保存并重载会话") : t("已保存")}
+					</button>
+				</div>
 			)}
 		</div>
 	);

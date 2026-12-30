@@ -42,6 +42,8 @@ export interface LorebookEntry {
 	role?: "system" | "user" | "assistant";
 	/** position=7 (outlet) 时的命名出口 */
 	outletName?: string;
+	/** V3 工作区相对路径（如 lore/card/001-xxx.md），供超预算蓝灯降级索引时精确指向 read 目标 */
+	sourceFile?: string;
 }
 
 /**
@@ -110,15 +112,15 @@ export interface CharacterState {
 	 *
 	 * 「在场」＝ `at === location`，「离场」＝ 二者不同。此前 characters 是纯累积表、
 	 * 无任何位置维度，「谁在这儿」在数据层根本无法表达——离场/回到旧地这类判定无从成立，
-	 * 而预设只能每拍在思考里从头推导感知边界（狐神抚那份 3342 字模板里最长的一段
-	 * 【部分零·角色感知边界｜防全知】就是干这个的，且推导结果不落盘、下拍重来）。
+	 * 而预设只能每拍在思考里从头推导感知边界（大型预设模板里专门维护的角色感知边界/防全知段落
+	 * 正是干这个的，且推导结果不落盘、下拍重来）。
 	 */
 	at?: string;
 }
 
 /** 项目配置（app/liyuan.config.json；旧名 rp.config.json 启动时迁移） */
 export interface RelayPolicyConfig {
-	/** 工具参数交稿破限（类似假工具，强制走真实 draft_write 工具参数写入正文）："auto"=遇拒答恢复切换重试（默认）；"on"=强制走工具调用交稿；"off"=禁用 */
+	/** 工具参数交稿策略（强制走真实 draft_write 工具参数写入正文）："auto"=遇拒答恢复切换重试（默认）；"on"=强制走工具调用交稿；"off"=禁用 */
 	toolOutputMode?: "auto" | "on" | "off";
 	/** 上下文打包进虚拟工具描述（绕开 messages 正文输入审查）："off"=关闭（仅保缓存不打包）；"auto"=正常先直连保留缓存，遇拒答或输入拦截自动打包重试（默认）；"tool-desc"=每次均打包进工具描述 */
 	contextPackMode?: "off" | "auto" | "tool-desc";
@@ -140,12 +142,16 @@ export interface RelayPolicyConfig {
 	customIncludeHeaders?: Record<string, string>;
 }
 
-/** 资产列表排序方式（角色卡、世界书、用户角色、助手、预设共用） */
+/** 资产列表排序方式（角色卡、世界书、用户角色、预设共用） */
 export type AssetSortMode = "recent-used" | "recent-modified" | "name";
 
 export interface RpConfig {
-	/** 角色卡路径（.png 或 .json），相对项目根 */
+	/** 角色卡路径（.png 或 .json），相对项目根（V3 工作区模式下作为兼容/回落引用） */
 	card: string;
+	/** V3 当前活跃工作区 ID（对应 `cards/<workspace>/`） */
+	workspace?: string;
+	/** 配置架构版本号（3 = V3 明文工作区） */
+	configVersion?: number;
 	/**
 	 * 已挂载的独立世界书路径列表（可 0..N 本同时启用；与角色卡无关，换卡不清除）。
 	 * 装配顺序即数组合序；条目按内容指纹去重。
@@ -177,18 +183,18 @@ export interface RpConfig {
 	greetingIndex?: number;
 	/** 被用户停用的世界书条目（内容指纹列表，见 lorebook.ts loreFingerprint；跨 uid 冲突稳定） */
 	disabledLore?: string[];
-	/** /import 清洗时额外剥离的标签（叠加在默认思维链/状态栏列表之上，按预设约定配置） */
-	importStripTags?: string[];
-	/** 转换后的预设文件路径（liyuan-preset.json，可选；由 scripts/convert-preset.mjs 生成） */
-	preset?: string;
 	/** 纯后端 pi 发包中转与按需末尾预填策略 */
 	relayPolicy?: RelayPolicyConfig;
 	/** 本机工具总开关：开则 bash/读写等回到工具底座；本机开发默认开，分发默认关 */
 	backendControl?: boolean;
-	/** Turbo 模式：完全开放 Agent 权限（免除沙箱越界询问、命令询问与写入门禁确认） */
+	/** Turbo 模式：完全开放 Agent 权限（免除沙箱越界询问与命令询问） */
 	turboMode?: boolean;
-	/** 决策门禁档位（PLAN-PHASE4 柱 1）：ask=关键剧情决策点停笔询问用户；silent=不问，等同旧行为。默认 silent */
-	creationMode?: "ask" | "silent";
+	/** 写作模式新建章节防偷懒守卫（Two-Try 兜底：提示未读守卫 skill 或零准备裸写，二次必放行；默认开） */
+	novelDelayGuard?: boolean;
+	/** 扮演模式演前推演防偷懒守卫（Two-Try 兜底：提示未读守卫 skill 或零准备裸演，二次必放行；默认开） */
+	rpDelayGuard?: boolean;
+	/** 旁路补全角色卡前端（默认开）：纯正文写完后由后台旁路模型照原卡范本补齐缺失的状态栏/前端标签，仅在展示层生效 */
+	cardFrontSidecar?: boolean;
 	/**
 	 * 固定楼层压缩：每 N 个叙事轮主动压缩一次早期正文（被裁正文先完整归档进剧情库供召回）。
 	 * 0 = 关闭主动压缩，仅保留上下文吃紧时的被动压缩。缺省 30。
@@ -201,44 +207,27 @@ export interface RpConfig {
 	 * 缺省 = 跟随剧情模型。思考档跟着条目走，这里不另存一份。
 	 */
 	sideModel?: { provider: string; entry: string };
+	/**
+	 * 执笔模型（写作模式 `story_compose` 脱壳执笔专用）：指向连接配置里的一条模型条目（provider + 条目名）。
+	 * 缺省 = 跟随当前剧情模型；配置后可让快模型负责编剧查档反推，最强写作模型单独负责落笔撰写整章正文。
+	 */
+	writerModel?: { provider: string; entry: string };
+	/**
+	 * 演员模型（扮演模式 `stage_perform` 脱壳纯文本演出专用）：指向连接配置里的一条模型条目（provider + 条目名）。
+	 * 缺省 = 跟随当前剧情模型；配置后可让快模型当后台导演查世界书与写 4 块推演单，最强文笔模型专职台前演出。
+	 */
+	actorModel?: { provider: string; entry: string };
 	/** 一档卡皮肤:显示向美化正则被用户关闭的卡路径列表(默认开;spec 2026-07-22 §7 P1) */
 	cardSkinOff?: string[];
-	/**
-	 * 采样参数（temperature/top_p 等）：预设转译时从 presetDoc.samplers 迁来
-	 * （docs/PLAN-AGENT-SLOTS.md D1——采样是数据不是文案，不进任何提示词槽位）。
-	 * 优先于遗留预设文件里的 samplers（转译后 config.preset 已清空）。
-	 */
+	/** 全局采样参数（temperature/top_p/top_k/frequency_penalty/presence_penalty 等） */
 	samplers?: Record<string, number>;
 	/**
-	 * 工作模式沙箱的永久授权（跟卡走，见 docs/PLAN-SANDBOX.md）：卡目录之外允许原生文件工具
-	 * 触碰的目录/文件（工程根内存相对路径，根外存绝对路径）。会话级授权不在这里，在会话树条目里。
+	 * 工作区沙箱的永久授权（跟工作区走，见 docs/PLAN-SANDBOX.md）：工作区目录之外允许原生文件工具
+	 * 触碰的目录/文件（工程根内存相对路径，根外存绝对路径）。会话级授权存在会话树条目里。
 	 */
 	sandboxAllow?: string[];
-	/** 工作模式沙箱：本卡永久免问的 bash 命令前缀（归一化形态；默认首词，可在 卡.json 里改窄成 `git status`） */
+	/** 工作区沙箱：永久免问的 bash 命令前缀（归一化形态；默认首词，可在工作区元数据中改窄成 `git status`） */
 	sandboxBashAllow?: string[];
-	/** 旁路助手显示名称（缺省为「助手」；用于 @名称 唤出与内联卡片展示） */
-	btwName?: string;
-	/** 旁路助手头像相对路径（如 assets/personas/btw.png） */
-	btwAvatar?: string;
-	/** 旁路助手性格设定（在「角色 → 助手」中编辑；留空回退内置默认性格） */
-	btwPersona?: string;
-	/**
-	 * 旁路助手性格模板列表（用户可自由新增或删除，包括删除默认内置模板）。
-	 * undefined = 尚未自定义，使用内置默认三套模板；空数组 [] = 已全部删空。
-	 */
-	btwPersonaTemplates?: BtwPersonaTemplate[];
-	/**
-	 * 旁路助手专用模型：指向连接配置里的一条模型条目（provider + 条目名）。
-	 * 缺省 = 跟随剧情主模型。思考档跟着条目走。
-	 */
-	btwModel?: { provider: string; entry: string };
-}
-
-/** 旁路助手性格设定模板条目 */
-export interface BtwPersonaTemplate {
-	id: string;
-	name: string;
-	content: string;
 }
 
 export const DEFAULT_CONFIG: RpConfig = {
@@ -252,6 +241,9 @@ export const DEFAULT_CONFIG: RpConfig = {
 	maxLoreInjections: 3,
 	greeting: true,
 	backendControl: true,
+	novelDelayGuard: true,
+	rpDelayGuard: true,
+	cardFrontSidecar: true,
 	compactEveryNTurns: 30,
 };
 

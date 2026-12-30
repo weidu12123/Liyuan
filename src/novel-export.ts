@@ -6,7 +6,10 @@
  * 2. 扮演模式对话导出（Issue #24）：html（带楼层目录与搜索的单文件离线对话阅读器）、txt（小说体剧本归档）、md（带目录锚点的 Markdown 归档）。
  */
 
+import type { DisplayRule } from "./cardfront.ts";
+import { findFencedHtmlBlock } from "./htmlMarkup.ts";
 import { getUiLocale } from "./i18n/index.ts";
+import { compileDisplayRuleRegex, isBlockFrontendRule } from "./stage/card-front-addon.ts";
 import { chapterTitle } from "./stage/story-history.ts";
 import { buildZipBuffer } from "./ziplite.ts";
 
@@ -80,12 +83,103 @@ function escapeHtml(raw: string): string {
 		.replace(/'/g, "&#39;");
 }
 
+/**
+ * 导出小说前剥离角色卡前端展示块与隐藏注释，保证导出稿为 100% 纯净小说正文（绝不改动磁盘 story/*.md）：
+ * 1) 若提供当前卡显示正则，先按数据驱动移除正文内命中块级前端正则的状态栏/选项框/卡片原文；
+ * 2) 移除 HTML 注释（兼容 HTML5 `--!>`）、`<style>`/`<script>`、围栏/裸整页 HTML 与 `<details>` 折叠状态块。
+ */
+export function stripCardFrontendForExport(
+	src: string,
+	opts?: {
+		displayRules?: ReadonlyArray<DisplayRule>;
+		macros?: { charName: string; userName: string };
+	},
+): string {
+	let text = src.replace(/\r\n/g, "\n");
+	if (opts?.displayRules?.length) {
+		const macros = opts.macros ?? { charName: "", userName: "" };
+		for (const rule of opts.displayRules) {
+			if (!isBlockFrontendRule(rule)) continue;
+			const baseRe = compileDisplayRuleRegex(rule, macros);
+			if (!baseRe) continue;
+			try {
+				const globalRe = new RegExp(baseRe.source, baseRe.flags.includes("g") ? baseRe.flags : `${baseRe.flags}g`);
+				text = text.replace(globalRe, "");
+			} catch {
+				/* 单条坏正则跳过 */
+			}
+		}
+	}
+	// 移除围栏 HTML 文档块（与展示层共用 findFencedHtmlBlock）
+	for (let pass = 0; pass < 128; pass++) {
+		const hit = findFencedHtmlBlock(text);
+		if (!hit) break;
+		text = `${text.slice(0, hit.start)}\n${text.slice(hit.end)}`;
+	}
+	// 移除裸整页 HTML 文档及省壳 <head>/<body>
+	text = text.replace(/<!doctype\s+html[\s\S]*?<\/html\s*>/gi, "");
+	text = text.replace(/<html[\s>][\s\S]*?<\/html\s*>/gi, "");
+	text = text.replace(/<head[\s>][\s\S]*?<\/head\s*>/gi, "");
+	text = text.replace(/<body[\s>][\s\S]*?<\/body\s*>/gi, "");
+	// 移除 HTML 注释（含 --!>）与 <style>/<script>
+	text = text.replace(/<!--[\s\S]*?--!?>/g, "");
+	text = text.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+	// 移除顶层成对 <details>...</details>（游标前进：遇到单个未闭合块跳过继续扫，不漏后续合法块）
+	text = stripPairedBlockTag(text, /<details\b[^>]*>/gi, /<details\b[^>]*>|<\/details\s*>/gi);
+	// 移除独立占行且带内联 style= 的块级状态栏 <div>...</div>（不误删正文行内普通 <div class=...> 批注）
+	text = stripPairedBlockTag(
+		text,
+		/(?:^|\n)[ \t]*<div\b[^>]*\bstyle\s*=/gi,
+		/<div\b[^>]*>|<\/div\s*>/gi,
+	);
+	return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function stripPairedBlockTag(src: string, startRe: RegExp, tokenRe: RegExp): string {
+	let out = "";
+	let cursor = 0;
+	for (let guard = 0; guard < 256; guard++) {
+		startRe.lastIndex = cursor;
+		const start = startRe.exec(src);
+		if (!start) {
+			out += src.slice(cursor);
+			break;
+		}
+		const openEnd = src.indexOf(">", start.index);
+		if (openEnd < 0) {
+			out += src.slice(cursor);
+			break;
+		}
+		tokenRe.lastIndex = openEnd + 1;
+		let depth = 1;
+		let end = -1;
+		let tk: RegExpExecArray | null;
+		while ((tk = tokenRe.exec(src))) {
+			if (tk[0].toLowerCase().startsWith("</")) {
+				depth--;
+				if (depth === 0) {
+					end = tokenRe.lastIndex;
+					break;
+				}
+			} else {
+				depth++;
+			}
+		}
+		if (end < 0) {
+			// 未闭合：保留该开标签并推进游标，继续清后续正常闭合块
+			out += src.slice(cursor, openEnd + 1);
+			cursor = openEnd + 1;
+			continue;
+		}
+		out += `${src.slice(cursor, start.index)}\n`;
+		cursor = end;
+	}
+	return out;
+}
+
 /** 将 Markdown / 富文本剥离为适合网文阅读器与 TXT 分享的干净纯文本 */
 export function markdownToPlainNovelText(src: string, stripDuplicateTitle?: string): string {
-	let text = src.replace(/\r\n/g, "\n");
-	// 移除 HTML 注释与 <style>/<script> 块
-	text = text.replace(/<!--[\s\S]*?-->/g, "");
-	text = text.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+	let text = stripCardFrontendForExport(src);
 	// 移除代码块围栏行但保留内部文字
 	text = text.replace(/^```[^\n]*\n([\s\S]*?)^```\s*$/gm, "$1");
 	// 移除剩余 HTML 标签（将 <br> / </p> 转为换行）

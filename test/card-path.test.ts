@@ -20,11 +20,11 @@ test("sameCardPath：相对 vs 绝对", () => {
 });
 
 test("sameCardPath：Windows 盘符路径（POSIX 宿主也认）", () => {
-	const winCwd = "E:/silly-agent/Liyuan";
-	const winAbs = "E:\\silly-agent\\Liyuan\\assets\\cards\\a.png";
+	const winCwd = "D:/projects/liyuan-demo";
+	const winAbs = "D:\\projects\\liyuan-demo\\assets\\cards\\a.png";
 	assert.ok(sameCardPath("assets/cards/a.png", winAbs, winCwd));
 	assert.ok(sameCardPath(winAbs, "assets/cards/a.png", winCwd));
-	assert.ok(sameCardPath("E:/silly-agent/Liyuan/assets/cards/a.png", winAbs, winCwd));
+	assert.ok(sameCardPath("D:/projects/liyuan-demo/assets/cards/a.png", winAbs, winCwd));
 });
 
 test("sameCardPath：不同卡", () => {

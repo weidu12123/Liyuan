@@ -29,10 +29,10 @@ export const RP_COMMANDS: CommandMeta[] = [
 	},
 	{
 		name: "restore",
-		usage: "/restore",
-		description: "【正文】回退到上一个检查点（正文文件与讨论一起回退到该轮之前）", // i18n-ignore：localizedCommands 用时翻译
-		takesArgs: false,
-		mode: "agent",
+		usage: "/restore [检查点ID] [--scope=story|card|all]", // i18n-ignore：localizedCommands 用时翻译
+		description: "回退到指定或最近检查点（配合 /history 查看检查点 ID）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
 	},
 	{
 		name: "reroll",
@@ -45,13 +45,6 @@ export const RP_COMMANDS: CommandMeta[] = [
 		name: "note",
 		usage: "/note [导演备注]", // i18n-ignore：localizedCommands 用时翻译
 		description: "导演备注：写一句戏外指示，影响下一拍的演出或重 roll；不进入剧情历史（无参清除）", // i18n-ignore：localizedCommands 用时翻译
-		takesArgs: true,
-		mode: "roleplay",
-	},
-	{
-		name: "btw",
-		usage: "/btw [问题或指令 | retry | rewind | delete | model | template | clear | stop]", // i18n-ignore：localizedCommands 用时翻译
-		description: "旁路助手：不污染剧情历史地讨论点评剧情、检索设定或修改角色卡与项目文档（支持重试/回退/删除/切模型/性格模板）", // i18n-ignore：localizedCommands 用时翻译
 		takesArgs: true,
 		mode: "roleplay",
 	},
@@ -99,7 +92,7 @@ export const RP_COMMANDS: CommandMeta[] = [
 	},
 	{
 		name: "compact",
-		usage: "/compact [额外说明]", // i18n-ignore：localizedCommands 用时翻译
+		usage: "/compact [auto|story|discussion]", // i18n-ignore：localizedCommands 用时翻译
 		description: "压缩较早对话为剧情向摘要，腾出上下文（可选附加摘要侧重点）", // i18n-ignore：localizedCommands 用时翻译
 		takesArgs: true,
 		mode: "all",
@@ -123,7 +116,7 @@ export const RP_COMMANDS: CommandMeta[] = [
 		usage: "/line",
 		description: "查看世界线与存档时间线", // i18n-ignore：localizedCommands 用时翻译
 		takesArgs: false,
-		mode: "roleplay",
+		mode: "all",
 	},
 	{
 		name: "state",
@@ -155,10 +148,10 @@ export const RP_COMMANDS: CommandMeta[] = [
 	},
 	{
 		name: "import",
-		usage: "/import <聊天.jsonl> [正文标签名]", // i18n-ignore：localizedCommands 用时翻译
-		description: "导入 ST 聊天记录续玩（解析→清洗→摘要→建账）", // i18n-ignore：localizedCommands 用时翻译
+		usage: "/import <聊天.jsonl路径> [目标文件名]", // i18n-ignore：localizedCommands 用时翻译
+		description: "将酒馆聊天记录原样放入当前工作区 memory/（默认 ST.jsonl，不覆盖已有文件）", // i18n-ignore：localizedCommands 用时翻译
 		takesArgs: true,
-		mode: "roleplay",
+		mode: "all",
 	},
 	{
 		name: "export",
@@ -168,11 +161,158 @@ export const RP_COMMANDS: CommandMeta[] = [
 		mode: "all",
 	},
 	{
-		name: "rp",
-		usage: "/rp",
-		description: "切换角色扮演模式（关闭后恢复 coding 工具）", // i18n-ignore：localizedCommands 用时翻译
+		name: "status",
+		usage: "/status",
+		description: "查看当前工作区、模式、主模型、正文与上下文状态总览", // i18n-ignore：localizedCommands 用时翻译
 		takesArgs: false,
-		mode: "roleplay",
+		mode: "all",
+	},
+	{
+		name: "help",
+		usage: "/help [关键词]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看当前模式可用命令清单与简要用法", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "mode",
+		usage: "/mode [roleplay|agent]",
+		description: "在同一 V3 工作区内切换扮演（roleplay）或写作（agent）模式", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "workspace",
+		usage: "/workspace [list|switch|create|from-card|clone|rename|delete|check|pack|meta|export|import]",
+		description: "管理 V3 工作区全生命周期（列举/切换/创建/解包/克隆/体检/导入导出）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "model",
+		usage: "/model [list | <provider/id|序号> | thinking <档位> | side|writer|actor <follow|provider/entry>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看或切换主模型、思考档位及旁路/执笔/扮演子模型", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "channel",
+		usage: "/channel [list|test|fetch|add|update|del]",
+		description: "管理模型 API 渠道并测试连通性或拉取远端模型列表", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "auth",
+		usage: "/auth [list | set <provider> <apiKey> | del <provider>]",
+		description: "查看、写入或移除各模型渠道的 API 凭据", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "config",
+		usage: "/config [get [键名] | set <键名> <值>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看或修改全局运行配置（中转策略、采样、压缩周期、极速模式等）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "history",
+		usage: "/history [story|card|all] [条数]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看当前 V3 工作区统一版本历史（配合 /restore <id> 恢复）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "story",
+		usage: "/story [list | read <序号|文件名> | del <序号|文件名> | diff <commitId>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "列出、阅读、删除当前工作区正文章节或查看检查点差异", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "card",
+		usage: "/card [list | info <序号|路径> | del <序号|路径>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看或管理全局角色卡原包库（assets/cards/）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "lorebook",
+		usage: "/lorebook [list | entries <序号|路径> | copy <序号|路径> | del <序号|路径>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看全局共享世界书库并将条目拷入当前工作区", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "persona",
+		usage: "/persona [list | use <序号|名称> [--lock] | add <名称> :: <设定> | del <序号|名称>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "管理用户身份 Persona 并绑定至当前工作区", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "memory",
+		usage: "/memory [status | search <词> | add <内容> | chunks | reembed | clear]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看、检索、入库、重建或清空向量记忆库", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "skill",
+		usage: "/skill [list | del <global|card> <目录名>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看全局/工作区二级技能库或删除技能", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "mcp",
+		usage: "/mcp [list | sync | on <id> [--default] | off <id> [--default] | probe <id> | del <id>]",
+		description: "查看、同步重连、启停或探测 MCP 外设服务器", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "sandbox",
+		usage: "/sandbox [list | add-dir <目录> | del-dir <目录> | add-bash <前缀> | del-bash <前缀> | clear]", // i18n-ignore：localizedCommands 用时翻译
+		description: "管理当前工作区永久沙箱目录与 Bash 命令白名单", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "rules",
+		usage: "/rules [list | read <slot> | write <slot> <内容> | reset <slot>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看、编辑或恢复全局提示词槽位（SYSTEM / APPEND_SYSTEM / AGENT_APPEND_SYSTEM / RP_WRITER / AGENT_WRITER）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "backup",
+		usage: "/backup [create | trash | restore-trash <file> | vault | restore-vault <id>]",
+		description: "创建项目完整备份、查看或还原回收站与资产快照仓", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "access",
+		usage: "/access [status | set <密码> | clear]", // i18n-ignore：localizedCommands 用时翻译
+		description: "查看、设置或清除 Web 访问密码", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "global",
+		usage: "/global [list | new [名称] | open <序号|id> | rename <序号|id> <名称> | del <序号|id>]", // i18n-ignore：localizedCommands 用时翻译
+		description: "进入或管理不绑定工作区的独立全局会话（继承全局技能与采样配置）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
+	},
+	{
+		name: "api",
+		usage: "/api [list [关键词] | <GET|POST|PUT|DELETE> <路径> [JSON体]]", // i18n-ignore：localizedCommands 用时翻译
+		description: "进程内直调任意 /api/* 控制端点（全项目 100% 控制直通口）", // i18n-ignore：localizedCommands 用时翻译
+		takesArgs: true,
+		mode: "all",
 	},
 ];
 

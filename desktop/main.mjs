@@ -11,7 +11,7 @@
  * 一致）。LIYUAN_DESKTOP_DATA_ROOT 可在 dev 或冒烟里显式指定数据根以测双根分离路径。
  */
 import { app, BrowserWindow, dialog, Menu, shell } from "electron";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -62,7 +62,7 @@ const DESKTOP_EN = {
 	"检查更新失败。": "Update check failed.",
 	"{err}\n\n也可以到发布页手动下载新版。": "{err}\n\nYou can also download the new version from the releases page.",
 	"加载中…": "Loading…",
-	"基于 pi 构建的 RP Agent": "RP Agent built on pi",
+	"面向角色扮演与小说创作的 Agent 工作台": "Role-Play & Creative Writing Agent Workspace",
 	"正在准备扮演…": "Preparing roleplay…",
 	"文件": "File",
 	"打开数据目录": "Open data folder",
@@ -191,25 +191,40 @@ function copyFileIfChanged(src, dst) {
 	fs.copyFileSync(src, dst);
 }
 
+function mirrorTree(src, dst) {
+	fs.mkdirSync(dst, { recursive: true });
+	const srcNames = new Set();
+	for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+		if (ent.name.startsWith(".")) continue;
+		srcNames.add(ent.name);
+		const s = path.join(src, ent.name);
+		const d = path.join(dst, ent.name);
+		if (ent.isDirectory()) mirrorTree(s, d);
+		else if (ent.isFile()) copyFileIfChanged(s, d);
+	}
+	for (const ent of fs.readdirSync(dst, { withFileTypes: true })) {
+		if (ent.name.startsWith(".") || srcNames.has(ent.name)) continue;
+		fs.rmSync(path.join(dst, ent.name), { recursive: true, force: true });
+	}
+}
+
 function seedDataRoot(dataRoot) {
 	if (path.resolve(dataRoot) === path.resolve(productRoot)) return; // 两根合一（dev）：仓库本身就是完整布局
 	const prod = (rel) => path.join(productRoot, rel);
 	const data = (rel) => path.join(dataRoot, rel);
 
 	// 覆盖同步（只是种子源；活件在 ~/.liyuan/agent 与 skills/，播过即用户持有）
-	for (const rel of [
-		"assets/SYSTEM.md",
-		"assets/SYSTEM.en.md",
-		"assets/APPEND_SYSTEM.md",
-		"assets/APPEND_SYSTEM.en.md",
-		"assets/AGENT_APPEND_SYSTEM.md",
-		"assets/AGENT_APPEND_SYSTEM.en.md",
-		"assets/BTW_APPEND_SYSTEM.md",
-		"assets/BTW_APPEND_SYSTEM.en.md",
-	]) {
-		if (fs.existsSync(prod(rel))) copyFileIfChanged(prod(rel), data(rel));
+	// 动态同步 assets/ 根下全部提示词与规则底座（*.md / *.txt，含节点 3 RP_WRITER/AGENT_WRITER 等）
+	if (fs.existsSync(prod("assets"))) {
+		fs.mkdirSync(data("assets"), { recursive: true });
+		for (const ent of fs.readdirSync(prod("assets"), { withFileTypes: true })) {
+			if (!ent.isFile()) continue;
+			if (!ent.name.endsWith(".md") && !ent.name.endsWith(".txt")) continue;
+			copyFileIfChanged(prod(path.join("assets", ent.name)), data(path.join("assets", ent.name)));
+		}
 	}
-	if (fs.existsSync(prod("assets/skills"))) copyTree(prod("assets/skills"), data("assets/skills"));
+	// 随仓内置技能模板精确镜像，升级时清理已下线的旧技能模板目录（不碰工作区/全局活件 skills/）
+	if (fs.existsSync(prod("assets/skills"))) mirrorTree(prod("assets/skills"), data("assets/skills"));
 
 	// 缺失才种（用户可删默认卡；配置与库播过即用户持有）
 	const defaults = fs.existsSync(prod("assets/cards"))
@@ -281,11 +296,16 @@ function openLog() {
 	return fs.openSync(logPath(), "a");
 }
 
-function killServer() {
+function killServer({ sync = false } = {}) {
 	const pid = serverProc?.pid;
 	if (!pid) return;
 	if (process.platform === "win32") {
-		spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" }); // 带上子孙（vision MCP、bash）
+		if (sync) {
+			// 自动更新安装前同步等待进程树退出，避免 NSIS 覆盖被占用的 Liyuan.exe 失败
+			spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 });
+		} else {
+			spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" }); // 带上子孙（vision MCP、bash）
+		}
 	} else {
 		try {
 			process.kill(-pid, "SIGTERM"); // detached 建了新进程组，组杀
@@ -457,7 +477,8 @@ async function setupAutoUpdate() {
 			cancelId: 1,
 		});
 		if (choice === 0) {
-			killServer(); // NSIS 要覆盖的文件正被 server 子进程占用（同一 exe 二进制）
+			quitting = true; // 防止 serverProc exit 事件在更新安装中途弹出“服务进程意外退出”阻塞对话框
+			killServer({ sync: true }); // NSIS 要覆盖的文件正被 server 子进程占用（同一 exe 二进制），须同步杀净
 			autoUpdater.quitAndInstall(true, true);
 		}
 	});
@@ -540,10 +561,10 @@ function buildSplash() {
 		`<body><main class="splash">` +
 		`<div class="splash-card"><img class="splash-logo" src="${logoSrc}" alt="${t("梨园")}" /></div>` +
 		`<div class="splash-title">${t("梨园")}</div>` +
-		`<div class="splash-sub">${t("基于 pi 构建的 RP Agent")}</div>` +
+		`<div class="splash-sub">${t("面向角色扮演与小说创作的 Agent 工作台")}</div>` +
 		`<div class="splash-bar"><div class="splash-shimmer"></div></div>` +
 		`<div class="splash-status"><span class="splash-dot"></span><span>${t("正在准备扮演…")}</span></div>` +
-		`<div class="splash-footer">v${app.getVersion?.() || "1.6.5"} · Liyuan Engine</div>` +
+		`<div class="splash-footer">v${app.getVersion?.() || "1.8.0"} · Liyuan Engine</div>` +
 		`</main></body></html>`;
 	return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }

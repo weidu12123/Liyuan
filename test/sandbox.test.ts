@@ -283,3 +283,45 @@ test("沙箱：项目模式下 .liyuan-uploads 与 .liyuan-media 按数据根解
 	}
 });
 
+test("沙箱：复合 bash 命令本卡永久允许一次性存全各段前缀；引号内管道不误切；兼容结构化 ask 返回值", async () => {
+	const { cwd, cardDir, config } = makeWorkspace();
+	try {
+		const asked: Array<{ question: string; options: string[] }> = [];
+		const replies: Array<unknown> = [];
+		const gate = createSandboxGate({
+			cwd,
+			config,
+			sessionGrants: () => NO_GRANTS,
+			rememberSession: () => {},
+			ask: async (question, options) => {
+				asked.push({ question, options });
+				return replies.shift() as string | undefined;
+			},
+			onStop: () => {},
+		});
+
+		// 复合命令：cd ... && ls -la story/ && wc -m story/*.md
+		const compound = "cd /tmp && ls -la story/ && wc -m story/*.md";
+		// 模拟 AskReplyOutcome 结构化对象（防调用方未解包）
+		replies.push({ value: "以后不再问「cd、ls、wc」（本卡）", answers: [] });
+		assert.equal(await gate("bash", { command: compound }), undefined);
+		assert.equal(asked.length, 1);
+		assert.ok(asked[0]!.options.includes("以后不再问「cd、ls、wc」（本卡）"));
+		assert.deepEqual(loadCardConfig(cardDir).sandboxBashAllow, ["cd", "ls", "wc"]);
+
+		// 同款复合命令再次执行必须直接免问放行
+		assert.equal(await gate("bash", { command: compound }), undefined);
+		assert.equal(asked.length, 1, "已授权全部段前缀，不得再重复弹窗");
+
+		// 新复合命令里已有 cd，只缺 grep：按钮只列缺失的 grep，点完后带引号管道的 grep -E "a|b" 也免问
+		replies.push("以后不再问「grep」（本卡）");
+		assert.equal(await gate("bash", { command: 'cd /tmp && grep -E "a|b" file.md' }), undefined);
+		assert.equal(asked.length, 2);
+		assert.ok(asked[1]!.options.includes("以后不再问「grep」（本卡）"), "已授权过的 cd 不再重复出现");
+		assert.equal(await gate("bash", { command: 'grep -E "foo|bar;baz" other.md' }), undefined);
+		assert.equal(asked.length, 2, "引号内管道与分号不被误切为未授权命令");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+

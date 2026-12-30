@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	apiGetCacheClear,
+	checkWorkspaceApi,
 	classifyFsCategoryClient,
 	formatFsBytes,
 	formatFsDiskPath,
@@ -23,9 +24,18 @@ import {
 	fsTree,
 	fsUpload,
 	fsWriteFile,
+	previewWorkspaceApi,
 	type FsScope,
 	type FsTreeNode,
+	type WorkspaceCheckResult,
 } from "../api.ts";
+import { buildCardAuthoringPreview, CARD_PREVIEW_SANDBOX, cardPreviewUrl } from "../cardAuthoringPreview.ts";
+import { fillPanelTemplate } from "../../../src/panelTemplate.ts";
+import type { RpPanel, WorldState } from "../wire.ts";
+import { PreviewEventList, type PreviewEvent } from "./PreviewRunner.tsx";
+import { LoreEntryEditor } from "./LoreEntryEditor.tsx";
+import { JsonExplorerView } from "./JsonExplorerView.tsx";
+import "./WorkspaceV3.css";
 import { renderMarkdown } from "./ArtifactPanel.tsx";
 import { ConfirmButton, useAction } from "./kit.tsx";
 import {
@@ -35,6 +45,7 @@ import {
 	IconDoc,
 	IconDownload,
 	IconEdit,
+	IconExternalLink,
 	IconFolder,
 	IconFolderOpen,
 	IconMusic,
@@ -45,6 +56,7 @@ import {
 	IconTrash,
 	IconUpload,
 } from "./icons.tsx";
+import { formatFsTooltip, getFsDisplayMeta } from "../fsDisplay.ts";
 import { t } from "../i18n/index.ts";
 
 export interface FsSelection {
@@ -58,8 +70,31 @@ export interface FsSelection {
 
 function scopeKeyOf(scope: FsScope): string {
 	if (scope.kind === "uploads") return "uploads";
-	if (scope.kind === "card") return `card:${scope.card}`;
-	return `chat:${scope.card}:${scope.chatId}`;
+	if (scope.kind === "workspace") return `workspace:${scope.workspace}`;
+	return `library:${scope.lib}`;
+}
+
+function isLoreMarkdownFile(scope: FsScope, relPath: string): boolean {
+	if (!/\.md$/i.test(relPath)) return false;
+	if (scope.kind === "workspace") return /^lore\/.+\.md$/i.test(relPath);
+	if (scope.kind === "library" && scope.lib === "lorebooks") return true;
+	return false;
+}
+
+function isHtmlOrSvgFile(relPath: string): boolean {
+	return /\.(html|htm|svg)$/i.test(relPath);
+}
+
+function isJsFile(relPath: string): boolean {
+	return /\.(js|mjs|cjs)$/i.test(relPath);
+}
+
+function isJsonOrJsonlFile(relPath: string): boolean {
+	return /\.(json|jsonl|ndjson)$/i.test(relPath);
+}
+
+function isWorkspacePanelFile(scope: FsScope, relPath: string): boolean {
+	return scope.kind === "workspace" && /^panels\/[^/]+$/i.test(relPath);
 }
 
 function findNodeByPath(nodes: FsTreeNode[], relPath: string): FsTreeNode | null {
@@ -85,35 +120,28 @@ function getParentDir(relPath: string): string {
 	return idx >= 0 ? relPath.slice(0, idx) : "";
 }
 
-function displaySegment(scope: FsScope, seg: string, isRootBucket: boolean): string {
-	if (scope.kind === "uploads" && isRootBucket) {
-		if (seg === "uploads") return t("我的上传");
-		if (seg === "media") return t("本地图片");
-	}
-	return seg;
-}
-
 export function FileViewerCenter({
 	selection,
 	revisionKey,
 	busy = false,
-	embedded = false,
+	worldState = null,
+	panels = [],
+	onOpenCustomPanel,
 	onSelect,
 	onClose,
 	onChanged,
-	onDeletedFile,
 	onQuoteRef,
 	toast,
 }: {
 	selection: FsSelection;
 	revisionKey: number;
 	busy?: boolean;
-	/** 嵌入式副栏模式：挂载在项目资产浏览器右侧，不再使用全幅绝对定位蒙层 */
-	embedded?: boolean;
+	worldState?: WorldState | null;
+	panels?: RpPanel[];
+	onOpenCustomPanel?: (panelName: string) => void;
 	onSelect: (next: FsSelection) => void;
 	onClose: () => void;
 	onChanged: () => void;
-	onDeletedFile?: () => void;
 	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
@@ -157,7 +185,6 @@ export function FileViewerCenter({
 
 	// 独立浮层模式下按 Escape 关闭查看器（编辑态由 DocEditorView 优先处理 Escape）
 	useEffect(() => {
-		if (embedded) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key !== "Escape" || e.defaultPrevented) return;
 			const tag = (e.target as HTMLElement | null)?.tagName;
@@ -166,7 +193,7 @@ export function FileViewerCenter({
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [embedded, onClose]);
+	}, [onClose]);
 
 	const selectedNode = useMemo(
 		() => (selection.relPath ? findNodeByPath(tree, selection.relPath) : null),
@@ -186,17 +213,27 @@ export function FileViewerCenter({
 		}
 	};
 
+	const isDir = selection.kind === "directory" || !selection.relPath || selectedNode?.kind === "directory";
 	const crumbs = useMemo(() => {
 		if (!selection.relPath) return [];
 		const parts = selection.relPath.split("/").filter(Boolean);
-		return parts.map((name, i) => ({
-			label: displaySegment(selection.scope, name, i === 0),
-			path: parts.slice(0, i + 1).join("/"),
-			isLast: i === parts.length - 1,
-		}));
-	}, [selection.relPath, selection.scope]);
-
-	const isDir = selection.kind === "directory" || !selection.relPath || selectedNode?.kind === "directory";
+		return parts.map((_, i) => {
+			const segPath = parts.slice(0, i + 1).join("/");
+			const isLast = i === parts.length - 1;
+			const segKind: "file" | "directory" = !isLast || isDir ? "directory" : "file";
+			const meta = getFsDisplayMeta(selection.scope, segPath, segKind);
+			return {
+				label: meta.label,
+				tooltip: formatFsTooltip(meta, segPath),
+				path: segPath,
+				isLast,
+			};
+		});
+	}, [selection.relPath, selection.scope, isDir]);
+	const currentMeta = useMemo(
+		() => (selection.relPath ? getFsDisplayMeta(selection.scope, selection.relPath, isDir ? "directory" : "file") : null),
+		[selection.scope, selection.relPath, isDir],
+	);
 	const category = selectedNode?.category ?? classifyFsCategoryClient(selection.relPath);
 	// 首帧尚未拉回 tree 时按扩展名构造占位节点，避免图片/音视频/二进制文件误落入 DocEditorView 触发 512KB 二进制 JSON 读取
 	const fallbackFileNode = useMemo<FsTreeNode>(
@@ -211,15 +248,22 @@ export function FileViewerCenter({
 		[selection.scope, selection.relPath, scopeRootRel, category],
 	);
 	const effectiveFileNode = selectedNode ?? fallbackFileNode;
+	const matchedPanel = useMemo(() => {
+		if (!isWorkspacePanelFile(selection.scope, selection.relPath)) return null;
+		const byFile = panels.find((p) => p.file === selection.relPath);
+		if (byFile) return byFile;
+		const stem = (selection.relPath.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+		return panels.find((p) => p.name === stem) ?? null;
+	}, [selection.scope, selection.relPath, panels]);
+	const matchedPanelData = matchedPanel ? worldState?.panelData?.[matchedPanel.name] : undefined;
 	const handleAfterDelete = () => {
 		triggerRefresh();
-		if (onDeletedFile) onDeletedFile();
-		else onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
+		onSelect({ ...selection, relPath: getParentDir(selection.relPath), kind: "directory" });
 	};
 
 	return (
 		<div
-			className={embedded ? "fs-viewer-center fs-viewer-embedded" : "lore-center-overlay fs-viewer-center"}
+			className="lore-center-overlay fs-viewer-center"
 			role="region"
 			aria-label={selection.relPath || selection.scopeLabel}
 		>
@@ -227,11 +271,6 @@ export function FileViewerCenter({
 				{/* 顶部统一面包屑栏 */}
 				<div className="fs-crumb-bar">
 					<div className="fs-crumbs">
-						{embedded && (
-							<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
-								<IconChevronLeft size={16} />
-							</button>
-						)}
 						<button
 							type="button"
 							className={`fs-crumb ${!selection.relPath ? "cur" : ""}`}
@@ -243,11 +282,12 @@ export function FileViewerCenter({
 							<span key={c.path} className="fs-crumb-seg">
 								<span className="fs-crumb-sep">/</span>
 								{c.isLast ? (
-									<span className="fs-crumb cur">{c.label}</span>
+									<span className="fs-crumb cur" title={c.tooltip}>{c.label}</span>
 								) : (
 									<button
 										type="button"
 										className="fs-crumb"
+										title={c.tooltip}
 										onClick={() => onSelect({ ...selection, relPath: c.path, kind: "directory" })}
 									>
 										{c.label}
@@ -257,6 +297,14 @@ export function FileViewerCenter({
 						))}
 					</div>
 					<div className="fs-crumb-acts">
+						{selection.scope.kind === "library" && (
+							<span
+								className="v3-master-badge"
+								title={t("位于工作区外全局共享库；保存或删除将直接修改公共母本（Agent 仅只读）")}
+							>
+								{t("共享母本")}
+							</span>
+						)}
 						<button
 							type="button"
 							className="icon-act"
@@ -273,7 +321,7 @@ export function FileViewerCenter({
 							aria-label={t("在系统文件管理器中打开")}
 							onClick={() => void openInOs(selection.relPath || undefined)}
 						>
-							<IconFolderOpen size={14} />
+							<IconExternalLink size={14} />
 						</button>
 						<button
 							type="button"
@@ -287,6 +335,13 @@ export function FileViewerCenter({
 					</div>
 				</div>
 
+				{currentMeta && (currentMeta.isMapped || currentMeta.hint) && (
+					<div className="fs-sys-hint">
+						<code className="fs-sys-path">{selection.relPath}</code>
+						{currentMeta.hint && <span className="fs-sys-desc">{currentMeta.hint}</span>}
+					</div>
+				)}
+
 				{isDir ? (
 					<FolderGalleryView
 						scope={selection.scope}
@@ -299,6 +354,22 @@ export function FileViewerCenter({
 						onSelect={(relPath, kind) => onSelect({ ...selection, relPath, kind })}
 						onRefresh={triggerRefresh}
 						onQuoteRef={quoteWithDiskPath}
+						toast={toast}
+					/>
+				) : isHtmlOrSvgFile(selection.relPath) ? (
+					<HtmlSplitEditorView
+						scope={selection.scope}
+						relPath={selection.relPath}
+						isProtected={selectedNode?.protected}
+						revisionKey={revisionKey + localRev}
+						busy={busy}
+						panelMode={isWorkspacePanelFile(selection.scope, selection.relPath)}
+						panelName={matchedPanel?.name}
+						panelData={matchedPanelData}
+						onOpenCustomPanel={onOpenCustomPanel}
+						onQuoteRef={quoteWithDiskPath}
+						onSaved={triggerRefresh}
+						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
 				) : category === "image" ? (
@@ -341,6 +412,58 @@ export function FileViewerCenter({
 						onDeleted={handleAfterDelete}
 						toast={toast}
 					/>
+				) : isLoreMarkdownFile(selection.scope, selection.relPath) ? (
+					<LoreEntryEditor
+						scope={selection.scope}
+						relPath={selection.relPath}
+						revisionKey={revisionKey + localRev}
+						busy={busy}
+						onQuoteRef={quoteWithDiskPath}
+						onSaved={triggerRefresh}
+						onDeleted={handleAfterDelete}
+						toast={toast}
+					/>
+				) : isJsFile(selection.relPath) ? (
+					<JsCodeEditorView
+						scope={selection.scope}
+						relPath={selection.relPath}
+						isProtected={selectedNode?.protected}
+						revisionKey={revisionKey + localRev}
+						busy={busy}
+						onQuoteRef={quoteWithDiskPath}
+						onSaved={triggerRefresh}
+						onDeleted={handleAfterDelete}
+						toast={toast}
+					/>
+				) : isJsonOrJsonlFile(selection.relPath) ? (
+					<JsonExplorerView
+						scope={selection.scope}
+						relPath={selection.relPath}
+						isProtected={selectedNode?.protected}
+						revisionKey={revisionKey + localRev}
+						busy={busy}
+						onQuoteRef={quoteWithDiskPath}
+						onDeleted={handleAfterDelete}
+						toast={toast}
+						renderRawEditor={() => (
+							<DocEditorView
+								scope={selection.scope}
+								relPath={selection.relPath}
+								hotInject={selectedNode?.hotInject}
+								isProtected={selectedNode?.protected}
+								revisionKey={revisionKey + localRev}
+								busy={busy}
+								panelName={matchedPanel?.name}
+								panelData={matchedPanelData}
+								onOpenCustomPanel={onOpenCustomPanel}
+								onNavigateRel={(targetRel) => onSelect({ ...selection, relPath: targetRel, kind: "file" })}
+								onQuoteRef={quoteWithDiskPath}
+								onSaved={triggerRefresh}
+								onDeleted={handleAfterDelete}
+								toast={toast}
+							/>
+						)}
+					/>
 				) : (
 					<DocEditorView
 						scope={selection.scope}
@@ -349,6 +472,9 @@ export function FileViewerCenter({
 						isProtected={selectedNode?.protected}
 						revisionKey={revisionKey + localRev}
 						busy={busy}
+						panelName={matchedPanel?.name}
+						panelData={matchedPanelData}
+						onOpenCustomPanel={onOpenCustomPanel}
 						onNavigateRel={(targetRel) => onSelect({ ...selection, relPath: targetRel, kind: "file" })}
 						onQuoteRef={quoteWithDiskPath}
 						onSaved={triggerRefresh}
@@ -387,15 +513,33 @@ function FolderGalleryView({
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
 	const missingDir = Boolean(dirRelPath && !dirNode && !loading);
+	const isUploadsRoot = scope.kind === "uploads" && !dirRelPath;
 	const children = dirRelPath ? (dirNode?.children ?? []) : rootNodes;
 	const uploadRef = useRef<HTMLInputElement>(null);
 	const [creating, setCreating] = useState<"file" | "dir" | null>(null);
 	const [createName, setCreateName] = useState("");
 	const [dragOver, setDragOver] = useState(false);
 
+	useEffect(() => {
+		setCreating(null);
+		setCreateName("");
+	}, [scope, dirRelPath]);
+
 	const dirs = children.filter((c) => c.kind === "directory");
-	const mediaFiles = children.filter((c) => c.kind === "file" && (c.category === "image" || c.category === "video"));
-	const otherFiles = children.filter((c) => c.kind === "file" && c.category !== "image" && c.category !== "video");
+	const visibleFiles = (() => {
+		if (!isUploadsRoot) return children.filter((c) => c.kind === "file");
+		const flat: FsTreeNode[] = [];
+		const walk = (nodes: FsTreeNode[]) => {
+			for (const n of nodes) {
+				if (n.kind === "file") flat.push(n);
+				else if (n.children?.length) walk(n.children);
+			}
+		};
+		walk(children);
+		return flat.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0));
+	})();
+	const mediaFiles = visibleFiles.filter((c) => c.category === "image" || c.category === "video");
+	const otherFiles = visibleFiles.filter((c) => c.category !== "image" && c.category !== "video");
 
 	const handleUploadFiles = async (files: FileList | File[]) => {
 		const list = Array.from(files);
@@ -419,8 +563,13 @@ function FolderGalleryView({
 	const handleCreate = async (e: React.FormEvent) => {
 		e.preventDefault();
 		if (!creating) return;
-		const clean = createName.trim().replace(/^\/+|\/+$/g, "");
-		if (!clean) return;
+		const rawClean = createName.trim().replace(/^\/+|\/+$/g, "");
+		if (!rawClean) return;
+		// 新建文件未填扩展名时自动补 .md，避免落成无法内嵌编辑的二进制占位文件
+		const clean =
+			creating === "file" && !/\.[a-z0-9]{1,8}$/i.test(rawClean.split("/").pop() ?? "")
+				? `${rawClean}.md`
+				: rawClean;
 		const baseDir = scope.kind === "uploads" && !dirRelPath ? "uploads" : dirRelPath;
 		const rel = baseDir ? `${baseDir}/${clean}` : clean;
 		try {
@@ -469,16 +618,24 @@ function FolderGalleryView({
 
 			<div className="fs-toolbar">
 				<div className="fs-toolbar-meta">
-					<strong>{dirRelPath ? displaySegment(scope, dirRelPath.split("/").pop() || dirRelPath, !dirRelPath.includes("/")) : scopeLabel}</strong>
-					<span>{t("{dirs} 个文件夹 · {files} 个文件", { dirs: dirs.length, files: children.length - dirs.length })}</span>
+					<strong>
+						{dirRelPath
+							? getFsDisplayMeta(scope, dirRelPath, "directory").label
+							: scopeLabel}
+					</strong>
+					<span>{t("{dirs} 个文件夹 · {files} 个文件", { dirs: dirs.length, files: visibleFiles.length })}</span>
 				</div>
 				<div className="fs-toolbar-acts">
-					<button type="button" className="drawer-btn" onClick={() => { setCreating("file"); setCreateName(""); }}>
-						<IconPlus size={13} /> {t("新建文件")}
-					</button>
-					<button type="button" className="drawer-btn" onClick={() => { setCreating("dir"); setCreateName(""); }}>
-						<IconFolder size={13} /> {t("新建文件夹")}
-					</button>
+					{!isUploadsRoot && (
+						<>
+							<button type="button" className="drawer-btn" onClick={() => { setCreating("file"); setCreateName(""); }}>
+								<IconPlus size={13} /> {t("新建文件")}
+							</button>
+							<button type="button" className="drawer-btn" onClick={() => { setCreating("dir"); setCreateName(""); }}>
+								<IconFolder size={13} /> {t("新建文件夹")}
+							</button>
+						</>
+					)}
 					<button type="button" className="drawer-btn" onClick={() => uploadRef.current?.click()}>
 						<IconUpload size={13} /> {t("导入文件")}
 					</button>
@@ -490,7 +647,7 @@ function FolderGalleryView({
 				</div>
 			</div>
 
-			{creating && (
+			{!isUploadsRoot && creating && (
 				<form className="fs-inline-create" onSubmit={(e) => void handleCreate(e)}>
 					<input
 						className="panel-search"
@@ -529,62 +686,76 @@ function FolderGalleryView({
 				<div className="fs-gallery-scroll">
 					{dirs.length > 0 && (
 						<div className="fs-folder-grid">
-							{dirs.map((d) => (
-								<button
-									key={d.relPath}
-									type="button"
-									className="fs-folder-card"
-									onClick={() => onSelect(d.relPath, "directory")}
-								>
-									<IconFolder size={16} />
-									<span className="fs-folder-card-name">
-										{displaySegment(scope, d.name, !d.relPath.includes("/"))}
-									</span>
-									<span className="fs-folder-card-count">{d.children?.length ?? 0}</span>
-								</button>
-							))}
+							{dirs.map((d) => {
+								const dMeta = getFsDisplayMeta(scope, d.relPath, "directory");
+								return (
+									<button
+										key={d.relPath}
+										type="button"
+										className="fs-folder-card"
+										title={formatFsTooltip(dMeta, d.relPath)}
+										onClick={() => onSelect(d.relPath, "directory")}
+									>
+										<IconFolder size={16} />
+										<span className="fs-folder-card-text">
+											<span className="fs-folder-card-name">{dMeta.label}</span>
+											{dMeta.isMapped && <span className="fs-folder-card-raw">{d.name}</span>}
+										</span>
+										<span className="fs-folder-card-count">{d.children?.length ?? 0}</span>
+									</button>
+								);
+							})}
 						</div>
 					)}
 
 					{mediaFiles.length > 0 && (
 						<div className="fs-media-grid">
-							{mediaFiles.map((f) => (
-								<button
-									key={f.relPath}
-									type="button"
-									className="fs-media-card"
-									onClick={() => onSelect(f.relPath, "file")}
-								>
-									<div className="fs-media-thumb">
-										{f.category === "image" ? (
-											<img src={fsRawUrl(scope, f.relPath, revisionKey)} alt={f.name} loading="lazy" />
-										) : (
-											<video src={`${fsRawUrl(scope, f.relPath, revisionKey)}#t=0.1`} preload="metadata" muted />
-										)}
-									</div>
-									<span className="fs-media-name" title={f.name}>
-										{f.name}
-									</span>
-								</button>
-							))}
+							{mediaFiles.map((f) => {
+								const fMeta = getFsDisplayMeta(scope, f.relPath, "file");
+								return (
+									<button
+										key={f.relPath}
+										type="button"
+										className="fs-media-card"
+										title={formatFsTooltip(fMeta, f.relPath)}
+										onClick={() => onSelect(f.relPath, "file")}
+									>
+										<div className="fs-media-thumb">
+											{f.category === "image" ? (
+												<img src={fsRawUrl(scope, f.relPath, revisionKey)} alt={fMeta.label} loading="lazy" />
+											) : (
+												<video src={`${fsRawUrl(scope, f.relPath, revisionKey)}#t=0.1`} preload="metadata" muted />
+											)}
+										</div>
+										<span className="fs-media-name" title={formatFsTooltip(fMeta, f.relPath)}>
+											{fMeta.label}
+										</span>
+									</button>
+								);
+							})}
 						</div>
 					)}
 
 					{otherFiles.length > 0 && (
 						<div className="fs-file-list">
-							{otherFiles.map((f) => (
-								<button
-									key={f.relPath}
-									type="button"
-									className="fs-file-row"
-									onClick={() => onSelect(f.relPath, "file")}
-								>
-									{f.category === "audio" ? <IconMusic size={14} /> : <IconDoc size={14} />}
-									<span className="fs-file-row-name">{f.name}</span>
-									{f.hotInject && <span className="fs-hot-pill">{t("常驻")}</span>}
-									<span className="fs-file-row-size">{formatFsBytes(f.sizeBytes)}</span>
-								</button>
-							))}
+							{otherFiles.map((f) => {
+								const fMeta = getFsDisplayMeta(scope, f.relPath, "file");
+								return (
+									<button
+										key={f.relPath}
+										type="button"
+										className="fs-file-row"
+										title={formatFsTooltip(fMeta, f.relPath)}
+										onClick={() => onSelect(f.relPath, "file")}
+									>
+										{f.category === "audio" ? <IconMusic size={14} /> : <IconDoc size={14} />}
+										<span className="fs-file-row-name">{fMeta.label}</span>
+										{fMeta.isMapped && <span className="fs-file-row-raw">{f.name}</span>}
+										{f.hotInject && <span className="fs-hot-pill">{t("常驻")}</span>}
+										<span className="fs-file-row-size">{formatFsBytes(f.sizeBytes)}</span>
+									</button>
+								);
+							})}
 						</div>
 					)}
 				</div>
@@ -600,6 +771,9 @@ function DocEditorView({
 	isProtected,
 	revisionKey,
 	busy,
+	panelName,
+	panelData,
+	onOpenCustomPanel,
 	onNavigateRel,
 	onQuoteRef,
 	onSaved,
@@ -612,6 +786,9 @@ function DocEditorView({
 	isProtected?: boolean;
 	revisionKey: number;
 	busy: boolean;
+	panelName?: string;
+	panelData?: Record<string, unknown>;
+	onOpenCustomPanel?: (panelName: string) => void;
 	onNavigateRel: (targetRel: string) => void;
 	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory", diskPath?: string) => void;
 	onSaved: () => void;
@@ -630,6 +807,15 @@ function DocEditorView({
 	const skipSelfRefreshRef = useRef(false);
 
 	const isMarkdown = /\.(md|markdown)$/i.test(relPath);
+	const isJsonText = /\.json$/i.test(relPath);
+	const prettyPreview = useMemo(() => {
+		if (!isJsonText || editing || truncated || !content.trim()) return content;
+		try {
+			return JSON.stringify(JSON.parse(content), null, 2);
+		} catch {
+			return content;
+		}
+	}, [isJsonText, editing, truncated, content]);
 	const dirty = content !== saved;
 	editingRef.current = editing;
 	dirtyRef.current = dirty;
@@ -687,6 +873,9 @@ function DocEditorView({
 				handleSave();
 			} else if (e.key === "Escape" && editing && !saving) {
 				e.preventDefault();
+				if (dirty && !window.confirm(t("当前文档有未保存的修改，确定放弃并退出编辑吗？"))) {
+					return;
+				}
 				setContent(saved);
 				setEditing(false);
 			}
@@ -733,14 +922,22 @@ function DocEditorView({
 		<div className="fs-viewer-body">
 			<div className="fs-toolbar">
 				<div className="fs-toolbar-meta">
-					<strong>{relPath.split("/").pop() || relPath}</strong>
 					{hotInject && <span className="fs-hot-pill">{t("常驻")}</span>}
-					<span>
+					<span style={{ fontVariantNumeric: "tabular-nums" }}>
 						{t("{n} 字", { n: content.length })}
 						{dirty ? t(" · 未保存") : ""}
 					</span>
 				</div>
 				<div className="fs-toolbar-acts">
+					{panelName && onOpenCustomPanel && (
+						<button
+							type="button"
+							className="drawer-btn"
+							onClick={() => onOpenCustomPanel(panelName)}
+						>
+							{t("浮窗实时查看")}
+						</button>
+					)}
 					<button
 						type="button"
 						className="drawer-btn"
@@ -822,10 +1019,10 @@ function DocEditorView({
 							}
 						}}
 					>
-						{renderMarkdown(content)}
+						{renderMarkdown(panelData ? fillPanelTemplate(content, panelData, { escapeMarkup: false }) : content, handleMdLink)}
 					</div>
 				) : (
-					<pre className="fs-doc-pre">{content}</pre>
+					<pre className={`fs-doc-pre ${isJsonText ? "fs-doc-pre-wrap" : ""}`}>{prettyPreview}</pre>
 				)
 			) : (
 				<div className="fs-empty-state">
@@ -880,11 +1077,13 @@ function ImageViewer({
 			onDeleted();
 		}, t("已删除"));
 
+	const display = getFsDisplayMeta(scope, node.relPath, "file");
+
 	return (
 		<div className="fs-viewer-body">
 			<div className="fs-toolbar">
 				<div className="fs-toolbar-meta">
-					<strong>{node.name}</strong>
+					<strong>{display.label}</strong>
 					<span>
 						{formatFsBytes(node.sizeBytes)}
 						{imgSiblings.length > 1 ? ` · ${curIdx + 1}/${imgSiblings.length}` : ""}
@@ -970,11 +1169,13 @@ function MediaViewer({
 			onDeleted();
 		}, t("已删除"));
 
+	const display = getFsDisplayMeta(scope, node.relPath, "file");
+
 	return (
 		<div className="fs-viewer-body">
 			<div className="fs-toolbar">
 				<div className="fs-toolbar-meta">
-					<strong>{node.name}</strong>
+					<strong>{display.label}</strong>
 					<span>{formatFsBytes(node.sizeBytes)}</span>
 				</div>
 				<div className="fs-toolbar-acts">
@@ -995,7 +1196,7 @@ function MediaViewer({
 				) : (
 					<div className="fs-audio-box">
 						<IconMusic size={32} />
-						<div className="fs-audio-name">{node.name}</div>
+						<div className="fs-audio-name">{display.label}</div>
 						<audio src={fsRawUrl(scope, node.relPath, revisionKey)} controls />
 					</div>
 				)}
@@ -1026,11 +1227,13 @@ function BinaryFileView({
 			onDeleted();
 		}, t("已删除"));
 
+	const display = getFsDisplayMeta(scope, node.relPath, "file");
+
 	return (
 		<div className="fs-viewer-body">
 			<div className="fs-toolbar">
 				<div className="fs-toolbar-meta">
-					<strong>{node.name}</strong>
+					<strong>{display.label}</strong>
 					<span>{formatFsBytes(node.sizeBytes)}</span>
 				</div>
 				<div className="fs-toolbar-acts">
@@ -1049,9 +1252,462 @@ function BinaryFileView({
 				</div>
 			</div>
 			<div className="fs-empty-state">
-				<p>{node.name}</p>
+				<p>{display.label}</p>
 				<p className="fs-empty-sub">{t("该文件类型暂不支持内嵌预览，可下载、引用到对话或在系统资源管理器中打开。")}</p>
 			</div>
+		</div>
+	);
+}
+
+function HtmlSplitEditorView({
+	scope,
+	relPath,
+	isProtected = false,
+	revisionKey,
+	busy = false,
+	panelMode = false,
+	panelName,
+	panelData,
+	onOpenCustomPanel,
+	onQuoteRef,
+	onSaved,
+	onDeleted,
+	toast,
+}: {
+	scope: FsScope;
+	relPath: string;
+	isProtected?: boolean;
+	revisionKey: number;
+	busy?: boolean;
+	panelMode?: boolean;
+	panelName?: string;
+	panelData?: Record<string, unknown>;
+	onOpenCustomPanel?: (panelName: string) => void;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onSaved: () => void;
+	onDeleted: () => void;
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+}) {
+	const { busy: saving, run } = useAction(toast);
+	const [loading, setLoading] = useState(true);
+	const [content, setContent] = useState("");
+	const [saved, setSaved] = useState("");
+	const [debouncedHtml, setDebouncedHtml] = useState("");
+	const [viewMode, setViewMode] = useState<"split" | "code" | "preview">("split");
+	const [previewScope, setPreviewScope] = useState<"card" | "raw">(
+		!panelMode && scope.kind === "workspace" && relPath.startsWith("ui/") ? "card" : "raw",
+	);
+	const [theme, setTheme] = useState<"light" | "dark">(() =>
+		typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
+			? "dark"
+			: "light",
+	);
+	const [wsPreview, setWsPreview] = useState<import("../../../src/card-authoring-types.ts").CardProjectPreview | null>(null);
+	const [events, setEvents] = useState<PreviewEvent[]>([]);
+	const token = useMemo(() => `html-${Math.random().toString(36).slice(2, 10)}`, [relPath]);
+
+	const dirty = content !== saved;
+	const dirtyRef = useRef(false);
+	dirtyRef.current = dirty;
+	const loadedFileKeyRef = useRef("");
+	const skipSelfRefreshRef = useRef(false);
+	const fileKey = `${scopeKeyOf(scope)}:${relPath}`;
+	const fileName = relPath.split("/").pop() ?? relPath;
+	const displayLabel = getFsDisplayMeta(scope, relPath, "file").label;
+
+	const load = useCallback(async (isSameFile: boolean) => {
+		if (!isSameFile) setLoading(true);
+		try {
+			apiGetCacheClear("/api/fs/file");
+			const res = await fsReadFile(scope, relPath);
+			setContent(res.content);
+			setSaved(res.content);
+			setDebouncedHtml(res.content);
+			if (!panelMode && scope.kind === "workspace") {
+				try {
+					const pv = await previewWorkspaceApi(scope.workspace);
+					setWsPreview(pv.preview);
+				} catch {
+					setWsPreview(null);
+				}
+			} else {
+				setWsPreview(null);
+			}
+		} catch (e) {
+			toast("error", e instanceof Error ? e.message : String(e));
+		} finally {
+			setLoading(false);
+		}
+	}, [scope, relPath, panelMode, toast]);
+
+	useEffect(() => {
+		const isSameFile = loadedFileKeyRef.current === fileKey;
+		if (isSameFile && dirtyRef.current) return;
+		if (isSameFile && skipSelfRefreshRef.current) {
+			skipSelfRefreshRef.current = false;
+			return;
+		}
+		loadedFileKeyRef.current = fileKey;
+		void load(isSameFile);
+	}, [fileKey, revisionKey, load]);
+
+	useEffect(() => {
+		const timer = setTimeout(() => setDebouncedHtml(content), 280);
+		return () => clearTimeout(timer);
+	}, [content]);
+
+	useEffect(() => {
+		setEvents([]);
+		const onMsg = (ev: MessageEvent) => {
+			const p = (ev.data as { liyuanCardPreview?: PreviewEvent } | null)?.liyuanCardPreview;
+			if (!p || p.token !== token || typeof p.message !== "string") return;
+			setEvents((prev) => [...prev.slice(-30), p]);
+		};
+		window.addEventListener("message", onMsg);
+		return () => window.removeEventListener("message", onMsg);
+	}, [token]);
+
+	const handleSave = useCallback(() => {
+		return run(async () => {
+			await fsWriteFile(scope, relPath, content);
+			setSaved(content);
+			skipSelfRefreshRef.current = true;
+			onSaved();
+			if (!panelMode && scope.kind === "workspace") {
+				try {
+					const pv = await previewWorkspaceApi(scope.workspace);
+					setWsPreview(pv.preview);
+				} catch {
+					/* ignore */
+				}
+			}
+		}, t("已保存"));
+	}, [scope, relPath, content, panelMode, run, onSaved]);
+
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+				e.preventDefault();
+				if (dirty && !saving && !busy) void handleSave();
+			}
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [dirty, saving, busy, handleSave]);
+
+	const handleDelete = () =>
+		run(async () => {
+			await fsDelete(scope, relPath);
+			onDeleted();
+		}, t("已删除"));
+
+	const previewDoc = useMemo(() => {
+		if (panelMode) {
+			const filled = fillPanelTemplate(debouncedHtml, panelData, { escapeMarkup: true });
+			const bg = theme === "dark" ? "#1c1917" : "#fff";
+			const fg = theme === "dark" ? "#e6dfd7" : "#3f3f3f";
+			const bd = theme === "dark" ? "#3a342e" : "#ddd";
+			return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><style>:root{color-scheme:${theme}}html,body{margin:0;padding:12px;background:${bg};color:${fg};font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif}svg{max-width:100%;height:auto;display:block}table{border-collapse:collapse;max-width:100%}td,th{border:1px solid ${bd};padding:4px 10px;text-align:left}</style></head><body>${filled}</body></html>`;
+		}
+		return null;
+	}, [panelMode, debouncedHtml, panelData, theme]);
+
+	const previewUrl = useMemo(() => {
+		if (panelMode) return "";
+		if (previewScope === "card" && wsPreview) {
+			// 未保存时也实时把当前 HTML 替换进对应正则规则，实现真正的所改即所见
+			const patchedRules = wsPreview.front.rules.map((r) =>
+				saved && r.replace === saved ? { ...r, replace: debouncedHtml } : r,
+			);
+			const patched = {
+				...wsPreview,
+				front: { ...wsPreview.front, rules: patchedRules },
+			};
+			const sampleMsg = wsPreview.greetings[0] ?? debouncedHtml;
+			const doc = buildCardAuthoringPreview(patched, sampleMsg, wsPreview.variables, token, {
+				theme,
+				viewportWidth: 680,
+			});
+			return cardPreviewUrl(doc);
+		}
+		const bg = theme === "dark" ? "#141110" : "#fffcfa";
+		const fg = theme === "dark" ? "#e8e2da" : "#2e2a26";
+		const wrapped = /<!doctype|<html/i.test(debouncedHtml)
+			? debouncedHtml
+			: `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:12px;background:${bg};color:${fg};font-family:sans-serif;}svg{max-width:100%;height:auto;display:block;}</style></head><body>${debouncedHtml}</body></html>`;
+		return cardPreviewUrl(wrapped);
+	}, [panelMode, previewScope, wsPreview, saved, debouncedHtml, token, theme]);
+
+	return (
+		<div className="fs-viewer-body">
+			<div className="fs-toolbar">
+				<div className="fs-toolbar-meta">
+					<strong>{displayLabel}</strong>
+					{dirty && <span className="v3-badge accent">{t("未保存")}</span>}
+				</div>
+				<div className="fs-toolbar-acts">
+					<div className="v3-seg-group">
+						<button type="button" className={`v3-seg-btn ${viewMode === "code" ? "active" : ""}`} onClick={() => setViewMode("code")}>
+							{t("源码")}
+						</button>
+						<button type="button" className={`v3-seg-btn ${viewMode === "split" ? "active" : ""}`} onClick={() => setViewMode("split")}>
+							{t("分屏")}
+						</button>
+						<button type="button" className={`v3-seg-btn ${viewMode === "preview" ? "active" : ""}`} onClick={() => setViewMode("preview")}>
+							{t("即时预览")}
+						</button>
+					</div>
+					{panelName && onOpenCustomPanel && (
+						<button type="button" className="drawer-btn" onClick={() => onOpenCustomPanel(panelName)}>
+							{t("浮窗实时查看")}
+						</button>
+					)}
+					<button type="button" className="drawer-btn" onClick={() => onQuoteRef(scope, relPath, "file")}>
+						<IconQuoteRef size={13} /> {t("引用")}
+					</button>
+					<button type="button" className="drawer-btn spv2-modal-ok" disabled={saving || busy || !dirty} onClick={() => void handleSave()}>
+						<IconSave size={13} /> {saving ? t("保存中…") : t("保存")}
+					</button>
+					{!isProtected && (
+						<ConfirmButton className="drawer-btn danger" disabled={saving || busy} confirmText={t("确认删除")} onConfirm={handleDelete}>
+							<IconTrash size={13} />
+						</ConfirmButton>
+					)}
+				</div>
+			</div>
+
+			{loading ? (
+				<div className="fs-empty-state">{t("读取中…")}</div>
+			) : (
+				<div className="v3-html-split">
+					{viewMode !== "preview" && (
+						<div className="v3-html-pane">
+							<textarea
+								className="v3-html-code"
+								value={content}
+								onChange={(e) => setContent(e.target.value)}
+								spellCheck={false}
+							/>
+						</div>
+					)}
+					{viewMode !== "code" && (
+						<div className="v3-html-pane">
+							<div className="v3-html-preview-head">
+								<span>{t("沙箱即时预览")}</span>
+								<div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+									{wsPreview && (
+										<div className="v3-seg-group">
+											<button
+												type="button"
+												className={`v3-seg-btn ${previewScope === "card" ? "active" : ""}`}
+												onClick={() => setPreviewScope("card")}
+											>
+												{t("整卡上下文")}
+											</button>
+											<button
+												type="button"
+												className={`v3-seg-btn ${previewScope === "raw" ? "active" : ""}`}
+												onClick={() => setPreviewScope("raw")}
+											>
+												{t("纯片段")}
+											</button>
+										</div>
+									)}
+									<div className="v3-seg-group">
+										<button type="button" className={`v3-seg-btn ${theme === "light" ? "active" : ""}`} onClick={() => setTheme("light")}>
+											{t("浅色")}
+										</button>
+										<button type="button" className={`v3-seg-btn ${theme === "dark" ? "active" : ""}`} onClick={() => setTheme("dark")}>
+											{t("深色")}
+										</button>
+									</div>
+								</div>
+							</div>
+							{panelMode && previewDoc !== null ? (
+								<iframe
+									className="v3-html-iframe"
+									srcDoc={previewDoc}
+									sandbox=""
+									title={fileName}
+								/>
+							) : (
+								<iframe
+									className="v3-html-iframe"
+									src={previewUrl}
+									sandbox={previewScope === "card" ? CARD_PREVIEW_SANDBOX : "allow-scripts"}
+									title={fileName}
+								/>
+							)}
+							<PreviewEventList events={events} />
+						</div>
+					)}
+				</div>
+			)}
+		</div>
+	);
+}
+
+function JsCodeEditorView({
+	scope,
+	relPath,
+	isProtected = false,
+	revisionKey,
+	busy = false,
+	onQuoteRef,
+	onSaved,
+	onDeleted,
+	toast,
+}: {
+	scope: FsScope;
+	relPath: string;
+	isProtected?: boolean;
+	revisionKey: number;
+	busy?: boolean;
+	onQuoteRef: (scope: FsScope, relPath: string, kind: "file" | "directory") => void;
+	onSaved: () => void;
+	onDeleted: () => void;
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+}) {
+	const { busy: acting, run } = useAction(toast);
+	const [loading, setLoading] = useState(true);
+	const [content, setContent] = useState("");
+	const [saved, setSaved] = useState("");
+	const [checkRes, setCheckRes] = useState<WorkspaceCheckResult | null>(null);
+	const dirty = content !== saved;
+	const dirtyRef = useRef(false);
+	dirtyRef.current = dirty;
+	const loadedFileKeyRef = useRef("");
+	const skipSelfRefreshRef = useRef(false);
+	const loadSeqRef = useRef(0);
+	const fileKey = `${scopeKeyOf(scope)}:${relPath}`;
+	const fileName = relPath.split("/").pop() ?? relPath;
+	const displayLabel = getFsDisplayMeta(scope, relPath, "file").label;
+
+	const load = useCallback(async (isSameFile: boolean) => {
+		const seq = ++loadSeqRef.current;
+		if (!isSameFile) setLoading(true);
+		try {
+			apiGetCacheClear("/api/fs/file");
+			const res = await fsReadFile(scope, relPath);
+			if (loadSeqRef.current !== seq) return;
+			setContent(res.content);
+			setSaved(res.content);
+			setCheckRes(null);
+		} catch (e) {
+			if (loadSeqRef.current !== seq) return;
+			toast("error", e instanceof Error ? e.message : String(e));
+		} finally {
+			if (loadSeqRef.current === seq) setLoading(false);
+		}
+	}, [scope, relPath, toast]);
+
+	useEffect(() => {
+		const isSameFile = loadedFileKeyRef.current === fileKey;
+		if (isSameFile && dirtyRef.current) return;
+		if (isSameFile && skipSelfRefreshRef.current) {
+			skipSelfRefreshRef.current = false;
+			return;
+		}
+		loadedFileKeyRef.current = fileKey;
+		void load(isSameFile);
+	}, [fileKey, revisionKey, load]);
+
+	const handleSave = useCallback(() => {
+		return run(async () => {
+			await fsWriteFile(scope, relPath, content);
+			setSaved(content);
+			skipSelfRefreshRef.current = true;
+			onSaved();
+		}, t("已保存"));
+	}, [scope, relPath, content, run, onSaved]);
+
+	const handleCheck = () =>
+		run(async () => {
+			if (dirty) {
+				await fsWriteFile(scope, relPath, content);
+				setSaved(content);
+				skipSelfRefreshRef.current = true;
+				onSaved();
+			}
+			if (scope.kind === "workspace") {
+				const res = await checkWorkspaceApi(scope.workspace);
+				setCheckRes(res);
+			}
+		});
+
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+				e.preventDefault();
+				if (dirty && !acting && !busy) void handleSave();
+			}
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [dirty, acting, busy, handleSave]);
+
+	const handleDelete = () =>
+		run(async () => {
+			await fsDelete(scope, relPath);
+			onDeleted();
+		}, t("已删除"));
+
+	const fileIssues = useMemo(() => {
+		if (!checkRes) return [];
+		return [...checkRes.errors, ...checkRes.warnings].filter((i) => i.file === relPath || i.file.endsWith(fileName));
+	}, [checkRes, relPath, fileName]);
+
+	return (
+		<div className="fs-viewer-body">
+			<div className="fs-toolbar">
+				<div className="fs-toolbar-meta">
+					<strong>{displayLabel}</strong>
+					{dirty && <span className="v3-badge accent">{t("未保存")}</span>}
+				</div>
+				<div className="fs-toolbar-acts">
+					{scope.kind === "workspace" && (
+						<button type="button" className="drawer-btn" disabled={acting || busy} onClick={() => void handleCheck()}>
+							{t("检查语法")}
+						</button>
+					)}
+					<button type="button" className="drawer-btn" onClick={() => onQuoteRef(scope, relPath, "file")}>
+						<IconQuoteRef size={13} /> {t("引用")}
+					</button>
+					<button type="button" className="drawer-btn spv2-modal-ok" disabled={acting || busy || !dirty} onClick={() => void handleSave()}>
+						<IconSave size={13} /> {acting ? t("保存中…") : t("保存")}
+					</button>
+					{!isProtected && (
+						<ConfirmButton className="drawer-btn danger" disabled={acting || busy} confirmText={t("确认删除")} onConfirm={handleDelete}>
+							<IconTrash size={13} />
+						</ConfirmButton>
+					)}
+				</div>
+			</div>
+
+			{checkRes && (
+				<div className={`v3-check-banner ${fileIssues.length === 0 ? "ok" : "error"}`}>
+					{fileIssues.length === 0 ? (
+						<span>{t("语法检查通过（当前工作区共检查 {n} 个脚本文件）", { n: checkRes.checked.scriptFiles })}</span>
+					) : (
+						fileIssues.map((iss, idx) => (
+							<div key={idx}>
+								[{iss.severity}] {iss.message}
+							</div>
+						))
+					)}
+				</div>
+			)}
+
+			{loading ? (
+				<div className="fs-empty-state">{t("读取中…")}</div>
+			) : (
+				<textarea
+					className="v3-html-code"
+					value={content}
+					onChange={(e) => setContent(e.target.value)}
+					spellCheck={false}
+				/>
+			)}
 		</div>
 	);
 }

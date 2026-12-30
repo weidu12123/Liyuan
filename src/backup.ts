@@ -7,9 +7,9 @@
  * 范围（用户数据闭包，不含程序代码）：
  * - 项目根数据目录：.liyuan-{state,artifacts,assistant,lore,memory,media,skills,uploads,audio,worldline}
  * - 素材：assets/{cards,lorebooks,presets,personas}、skills/（自建+预设生成）
- * - 配置：liyuan.config.json / liyuan.agent.json / liyuan.agent.meta.json / liyuan-preset.json /
+ * - 配置：liyuan.config.json / liyuan.agent.json / liyuan.agent.meta.json /
  *   liyuan-profiles/ / .liyuan-personas.json / .liyuan-mcp.json
- * - .liyuan/ 下的用户数据文件（access.json / output-contract* / preset-override.json / settings.json）
+ * - .liyuan/ 下的用户数据文件（access.json / output-contract* / settings.json）
  *   ——明确排除 .liyuan/extensions/（产品接线层源码，绝不随恢复覆盖）
  * - 本项目的剧情会话目录（~/.liyuan/agent/sessions/<encoded-cwd>/），不碰其它项目
  *
@@ -23,9 +23,11 @@ import {
 	closeSync,
 	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readlinkSync,
 	readdirSync,
 	rmSync,
 	statSync,
@@ -34,7 +36,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
-import { DIRS, MCP_CONFIG_FILE, PERSONAS_FILE } from "./paths.ts";
+import { CARDS_ROOT, DIRS, MCP_CONFIG_FILE, PERSONAS_FILE } from "./paths.ts";
 import { copyPathSafe } from "./fs-copy.ts";
 import { extractZipFile } from "./ziplite.ts";
 
@@ -55,6 +57,7 @@ const EXCLUDED_DIR_KEYS: ReadonlySet<keyof typeof DIRS> = new Set(["cache"]);
  */
 const PROJECT_DIR_SCOPES = [
 	...(Object.keys(DIRS) as Array<keyof typeof DIRS>).filter((k) => !EXCLUDED_DIR_KEYS.has(k)).map((k) => DIRS[k]),
+	CARDS_ROOT,
 	"assets/cards",
 	"assets/lorebooks",
 	"assets/presets",
@@ -68,7 +71,6 @@ const PROJECT_FILE_SCOPES = [
 	"liyuan.config.json",
 	"liyuan.agent.json",
 	"liyuan.agent.meta.json",
-	"liyuan-preset.json",
 	PERSONAS_FILE,
 	MCP_CONFIG_FILE,
 ];
@@ -76,7 +78,6 @@ const PROJECT_FILE_SCOPES = [
 /** .liyuan/ 下随用户走的数据文件（白名单；extensions 是源码，永不进备份） */
 const DOT_LIYUAN_DATA_FILES = [
 	"access.json",
-	"preset-override.json",
 	"settings.json",
 ];
 
@@ -104,12 +105,18 @@ function appVersion(cwd: string): string {
 	}
 }
 
-function walkDir(dir: string): string[] {
+const isTransientBackupFile = (name: string): boolean =>
+	name.endsWith(".tmp") || name.includes(".tmp-") || name.endsWith(".liyuan-ws.zip");
+
+/** V3 工作区内不纳入整站备份的瞬时/历史对象仓子目录（排除防体积暴涨，恢复时按需重建） */
+const WORKSPACE_SKIP_RE = new RegExp(`^${CARDS_ROOT}/[^/]+/\\.liyuan/(?:drafts|history|repo)$`);
+
+function walkDir(dir: string, shouldSkip?: (absPath: string, name: string, isDir: boolean) => boolean): string[] {
 	const out: string[] = [];
 	const stack = [dir];
 	while (stack.length) {
 		const cur = stack.pop()!;
-		let ents: ReturnType<typeof readdirSync>;
+		let ents: import("node:fs").Dirent[];
 		try {
 			ents = readdirSync(cur, { withFileTypes: true });
 		} catch {
@@ -117,8 +124,14 @@ function walkDir(dir: string): string[] {
 		}
 		for (const e of ents) {
 			const p = join(cur, e.name);
-			if (e.isDirectory()) stack.push(p);
-			else if (e.isFile()) out.push(p);
+			if (e.isDirectory()) {
+				if (shouldSkip?.(p, e.name, true)) continue;
+				stack.push(p);
+			} else if (e.isFile()) {
+				if (isTransientBackupFile(e.name)) continue;
+				if (shouldSkip?.(p, e.name, false)) continue;
+				out.push(p);
+			}
 		}
 	}
 	return out.sort();
@@ -132,7 +145,12 @@ function collectProjectFiles(cwd: string): Array<{ name: string; absPath: string
 	for (const rel of PROJECT_DIR_SCOPES) {
 		const abs = join(cwd, rel);
 		if (!existsSync(abs)) continue;
-		for (const f of walkDir(abs)) {
+		const skipFn =
+			rel === CARDS_ROOT
+				? (absPath: string, _name: string, isDir: boolean) =>
+						isDir && WORKSPACE_SKIP_RE.test(toPosix(relative(cwd, absPath)))
+				: undefined;
+		for (const f of walkDir(abs, skipFn)) {
 			out.push({ name: `project/${toPosix(relative(cwd, f))}`, absPath: f });
 		}
 	}
@@ -182,20 +200,31 @@ function dosDateTime(d: Date): { time: number; date: number } {
 	return { time, date };
 }
 
+const ZIP64_LIMIT_16 = 0xffff;
+const ZIP64_LIMIT_32 = 0xffffffff;
+
 function buildLocalHeader(nameBuf: Buffer, crc: number, size: number, dos: { time: number; date: number }): Buffer {
+	const needZip64 = size >= ZIP64_LIMIT_32;
+	const extra = needZip64 ? Buffer.alloc(20) : Buffer.alloc(0);
+	if (needZip64) {
+		extra.writeUInt16LE(0x0001, 0);
+		extra.writeUInt16LE(16, 2);
+		extra.writeBigUInt64LE(BigInt(size), 4);
+		extra.writeBigUInt64LE(BigInt(size), 12);
+	}
 	const b = Buffer.alloc(30);
 	b.writeUInt32LE(0x04034b50, 0);
-	b.writeUInt16LE(20, 4); // version needed
+	b.writeUInt16LE(needZip64 ? 45 : 20, 4); // version needed
 	b.writeUInt16LE(0x0800, 6); // UTF-8
 	b.writeUInt16LE(0, 8); // store
 	b.writeUInt16LE(dos.time, 10);
 	b.writeUInt16LE(dos.date, 12);
 	b.writeUInt32LE(crc, 14);
-	b.writeUInt32LE(size, 18);
-	b.writeUInt32LE(size, 22);
+	b.writeUInt32LE(needZip64 ? ZIP64_LIMIT_32 : size, 18);
+	b.writeUInt32LE(needZip64 ? ZIP64_LIMIT_32 : size, 22);
 	b.writeUInt16LE(nameBuf.length, 26);
-	b.writeUInt16LE(0, 28); // extra len
-	return Buffer.concat([b, nameBuf]);
+	b.writeUInt16LE(extra.length, 28); // extra len
+	return extra.length ? Buffer.concat([b, nameBuf, extra]) : Buffer.concat([b, nameBuf]);
 }
 
 function buildCentralHeader(
@@ -205,43 +234,122 @@ function buildCentralHeader(
 	dos: { time: number; date: number },
 	offset: number,
 ): Buffer {
+	const sizeOverflow = size >= ZIP64_LIMIT_32;
+	const offOverflow = offset >= ZIP64_LIMIT_32;
+	const needZip64 = sizeOverflow || offOverflow;
+	let extra: Buffer = Buffer.alloc(0);
+	if (needZip64) {
+		const vals: bigint[] = [];
+		if (sizeOverflow) {
+			vals.push(BigInt(size), BigInt(size));
+		}
+		if (offOverflow) {
+			vals.push(BigInt(offset));
+		}
+		extra = Buffer.alloc(4 + vals.length * 8);
+		extra.writeUInt16LE(0x0001, 0);
+		extra.writeUInt16LE(vals.length * 8, 2);
+		for (let i = 0; i < vals.length; i += 1) {
+			extra.writeBigUInt64LE(vals[i]!, 4 + i * 8);
+		}
+	}
 	const b = Buffer.alloc(46);
 	b.writeUInt32LE(0x02014b50, 0);
-	b.writeUInt16LE(20, 4); // version made by
-	b.writeUInt16LE(20, 6); // version needed
+	b.writeUInt16LE(needZip64 ? 45 : 20, 4); // version made by
+	b.writeUInt16LE(needZip64 ? 45 : 20, 6); // version needed
 	b.writeUInt16LE(0x0800, 8); // UTF-8
 	b.writeUInt16LE(0, 10); // store
 	b.writeUInt16LE(dos.time, 12);
 	b.writeUInt16LE(dos.date, 14);
 	b.writeUInt32LE(crc, 16);
-	b.writeUInt32LE(size, 20);
-	b.writeUInt32LE(size, 24);
+	b.writeUInt32LE(sizeOverflow ? ZIP64_LIMIT_32 : size, 20);
+	b.writeUInt32LE(sizeOverflow ? ZIP64_LIMIT_32 : size, 24);
 	b.writeUInt16LE(nameBuf.length, 28);
-	b.writeUInt16LE(0, 30); // extra len
+	b.writeUInt16LE(extra.length, 30); // extra len
 	b.writeUInt16LE(0, 32); // comment len
 	b.writeUInt16LE(0, 34); // disk start
 	b.writeUInt16LE(0, 36); // internal attrs
 	b.writeUInt32LE(0, 38); // external attrs
-	b.writeUInt32LE(offset, 42);
-	return Buffer.concat([b, nameBuf]);
+	b.writeUInt32LE(offOverflow ? ZIP64_LIMIT_32 : offset, 42);
+	return extra.length ? Buffer.concat([b, nameBuf, extra]) : Buffer.concat([b, nameBuf]);
 }
 
 function buildEocd(count: number, cdSize: number, cdOffset: number): Buffer {
+	const needZip64 = count >= ZIP64_LIMIT_16 || cdSize >= ZIP64_LIMIT_32 || cdOffset >= ZIP64_LIMIT_32;
 	const b = Buffer.alloc(22);
 	b.writeUInt32LE(0x06054b50, 0);
 	b.writeUInt16LE(0, 4);
 	b.writeUInt16LE(0, 6);
-	b.writeUInt16LE(count, 8);
-	b.writeUInt16LE(count, 10);
-	b.writeUInt32LE(cdSize, 12);
-	b.writeUInt32LE(cdOffset, 16);
+	b.writeUInt16LE(count >= ZIP64_LIMIT_16 ? ZIP64_LIMIT_16 : count, 8);
+	b.writeUInt16LE(count >= ZIP64_LIMIT_16 ? ZIP64_LIMIT_16 : count, 10);
+	b.writeUInt32LE(cdSize >= ZIP64_LIMIT_32 ? ZIP64_LIMIT_32 : cdSize, 12);
+	b.writeUInt32LE(cdOffset >= ZIP64_LIMIT_32 ? ZIP64_LIMIT_32 : cdOffset, 16);
 	b.writeUInt16LE(0, 20);
-	return b;
+	if (!needZip64) return b;
+	const zip64EocdOffset = cdOffset + cdSize;
+	const z64 = Buffer.alloc(56);
+	z64.writeUInt32LE(0x06064b50, 0);
+	z64.writeBigUInt64LE(44n, 4);
+	z64.writeUInt16LE(45, 12);
+	z64.writeUInt16LE(45, 14);
+	z64.writeUInt32LE(0, 16);
+	z64.writeUInt32LE(0, 20);
+	z64.writeBigUInt64LE(BigInt(count), 24);
+	z64.writeBigUInt64LE(BigInt(count), 32);
+	z64.writeBigUInt64LE(BigInt(cdSize), 40);
+	z64.writeBigUInt64LE(BigInt(cdOffset), 48);
+	const loc = Buffer.alloc(20);
+	loc.writeUInt32LE(0x07064b50, 0);
+	loc.writeUInt32LE(0, 4);
+	loc.writeBigUInt64LE(BigInt(zip64EocdOffset), 8);
+	loc.writeUInt32LE(1, 16);
+	return Buffer.concat([z64, loc, b]);
 }
 
 function writeAll(fd: number, buf: Buffer): void {
 	let off = 0;
 	while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+}
+
+export interface StoreZipEntry {
+	name: string;
+	absPath?: string;
+	data?: Buffer;
+	mtime?: Date;
+}
+
+/** 写入无压缩 ZIP64/Store 归档（逐文件流式写，峰值内存 = 单文件最大体积） */
+export function writeStoreZip(entries: StoreZipEntry[], outPath: string): { count: number; bytes: number } {
+	mkdirSync(dirname(outPath), { recursive: true });
+	const fd = openSync(outPath, "w");
+	let offset = 0;
+	let bytes = 0;
+	const central: Buffer[] = [];
+	try {
+		for (const item of entries) {
+			const data = item.data ?? readFileSync(item.absPath!);
+			const mtime = item.mtime ?? (item.absPath ? statSync(item.absPath).mtime : new Date());
+			const crc = crc32(data);
+			const nameBuf = Buffer.from(item.name, "utf8");
+			const dos = dosDateTime(mtime);
+			const local = buildLocalHeader(nameBuf, crc, data.length, dos);
+			writeAll(fd, local);
+			writeAll(fd, data);
+			central.push(buildCentralHeader(nameBuf, crc, data.length, dos, offset));
+			offset += local.length + data.length;
+			bytes += data.length;
+		}
+		const cdOffset = offset;
+		let cdSize = 0;
+		for (const c of central) {
+			writeAll(fd, c);
+			cdSize += c.length;
+		}
+		writeAll(fd, buildEocd(central.length, cdSize, cdOffset));
+		return { count: central.length, bytes };
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /**
@@ -258,36 +366,13 @@ export function buildBackupZip(cwd: string, agentHome: string, outPath: string):
 		projectDir: cwd.split(/[/\\]/).filter(Boolean).pop() || cwd,
 		fileCount: project.length + sessions.length + 1,
 	};
-
-	mkdirSync(dirname(outPath), { recursive: true });
-	const fd = openSync(outPath, "w");
-	let offset = 0;
-	let bytes = 0;
-	const central: Buffer[] = [];
-	const addEntry = (name: string, data: Buffer, mtime: Date) => {
-		const crc = crc32(data);
-		const nameBuf = Buffer.from(name, "utf8");
-		const dos = dosDateTime(mtime);
-		const local = buildLocalHeader(nameBuf, crc, data.length, dos);
-		writeAll(fd, local);
-		writeAll(fd, data);
-		central.push(buildCentralHeader(nameBuf, crc, data.length, dos, offset));
-		offset += local.length + data.length;
-		bytes += data.length;
-	};
-	addEntry("manifest.json", Buffer.from(`${JSON.stringify(manifest, null, "\t")}\n`, "utf8"), new Date());
-	for (const f of [...project, ...sessions]) {
-		addEntry(f.name, readFileSync(f.absPath), statSync(f.absPath).mtime);
-	}
-	const cdOffset = offset;
-	let cdSize = 0;
-	for (const c of central) {
-		writeAll(fd, c);
-		cdSize += c.length;
-	}
-	writeAll(fd, buildEocd(central.length, cdSize, cdOffset));
-	closeSync(fd);
-	return { count: central.length, bytes };
+	return writeStoreZip(
+		[
+			{ name: "manifest.json", data: Buffer.from(`${JSON.stringify(manifest, null, "\t")}\n`, "utf8"), mtime: new Date() },
+			...[...project, ...sessions].map((f) => ({ name: f.name, absPath: f.absPath })),
+		],
+		outPath,
+	);
 }
 
 // ---------- 恢复 ----------
@@ -340,14 +425,47 @@ function readRestorePending(cwd: string): RestorePending | null {
 }
 
 /**
- * 只清空目录的**子项**，保留目录本身。
- * 用于 Docker bind mount / named volume：对挂载点顶层 rmdir 会 EBUSY（且不该删挂载点），
- * 逐个删子项再重新填充才是安全、可回退的「精确覆盖」。
+ * 覆写单文件时保护软链本身：Docker 下配置/数据文件多为指向 `/app/config/...` 的符号链接
+ * （含尚未落盘的悬空软链），直接写向软链解析后的真身路径，绝不替换或删除软链本身。
+ */
+function copyFilePreservingSymlink(src: string, dst: string): void {
+	try {
+		const lst = lstatSync(dst);
+		if (lst.isSymbolicLink()) {
+			const target = resolve(dirname(dst), readlinkSync(dst));
+			mkdirSync(dirname(target), { recursive: true });
+			copyFileSync(src, target);
+			return;
+		}
+	} catch {
+		/* 目标尚不存在，按普通文件写入 */
+	}
+	mkdirSync(dirname(dst), { recursive: true });
+	copyFileSync(src, dst);
+}
+
+/**
+ * 只清空目录的**子项**，保留目录本身与软链本身。
+ * 用于 Docker bind mount / named volume 与软链挂载：绝不删挂载点或软链入口。
  */
 function clearDirContents(dir: string): void {
 	if (!existsSync(dir)) return;
 	for (const name of readdirSync(dir)) {
-		rmSync(join(dir, name), { recursive: true, force: true });
+		const child = join(dir, name);
+		try {
+			const lst = lstatSync(child);
+			if (lst.isSymbolicLink()) {
+				try {
+					if (statSync(child).isDirectory()) clearDirContents(child);
+				} catch {
+					/* 悬空软链保留，不拆毁 */
+				}
+				continue;
+			}
+		} catch {
+			/* ignore */
+		}
+		rmSync(child, { recursive: true, force: true });
 	}
 }
 
@@ -369,8 +487,7 @@ function restoreFromExtracted(cwd: string, agentHome: string, extractedDir: stri
 		const src = join(projectRoot, ".liyuan", rel);
 		const dst = join(cwd, ".liyuan", rel);
 		if (existsSync(src)) {
-			mkdirSync(dirname(dst), { recursive: true });
-			copyFileSync(src, dst);
+			copyFilePreservingSymlink(src, dst);
 		}
 		// 备份里没有的 .liyuan 数据文件一律不删：避免误伤源码旁的产物，也规避 Docker 软链被换
 	}
@@ -378,8 +495,7 @@ function restoreFromExtracted(cwd: string, agentHome: string, extractedDir: stri
 		const src = join(projectRoot, rel);
 		const dst = join(cwd, rel);
 		if (existsSync(src)) {
-			mkdirSync(dirname(dst), { recursive: true });
-			copyFileSync(src, dst);
+			copyFilePreservingSymlink(src, dst);
 		}
 		// 单文件配置只覆盖不删除——Docker 下 liyuan.config.json / liyuan.agent.json 是软链，
 		// 绝不能 rm 后再建（会把软链换成普通文件、与 /app/config 绑定断开）

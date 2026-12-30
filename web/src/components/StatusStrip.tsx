@@ -5,10 +5,8 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { apiPut, type StatePatchResult } from "../api.ts";
 import type { WireStats, WorldState } from "../wire.ts";
-import { IconChevronDown, IconPencil, IconTrash } from "./icons.tsx";
-import { ConfirmButton, useAction } from "./kit.tsx";
+import { IconChevronDown, IconPencil } from "./icons.tsx";
 import { t } from "../i18n/index.ts";
 
 /** 行内编辑：点击铅笔→输入框（回车保存 / Esc 取消） */
@@ -26,12 +24,14 @@ export function Editable({
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState(value);
 	const ref = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
+	// 仅在刚进入编辑态时初始化草稿并聚焦，避免后台 state 推送覆盖用户正在输入的内容
 	useEffect(() => {
 		if (editing) {
 			setDraft(value);
 			ref.current?.focus();
 		}
-	}, [editing, value]);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [editing]);
 	if (!editing) {
 		return (
 			<span className="editable">
@@ -81,7 +81,8 @@ export const isEmptyState = (s: WorldState) =>
 	Object.keys(s.characters).length === 0 &&
 	s.inventory.length === 0 &&
 	Object.keys(s.flags).length === 0 &&
-	s.plot_threads.length === 0;
+	s.plot_threads.length === 0 &&
+	(!s.mvu || Object.keys(s.mvu).length === 0);
 
 
 const fmtK = (n: number) => {
@@ -137,145 +138,29 @@ export function SessionStatsBar({ stats, compacting }: { stats: WireStats | null
 	);
 }
 
-/** 输入框上方：生效的世界状态（一行摘要，点击展开右侧状态栏） */
+/** 输入框上方：生效的世界状态（一行摘要，点击展开右侧局内状态栏） */
 export function StatusStrip({
 	state,
-	toast,
 	onOpenPanel,
 	active = false,
 }: {
 	state: WorldState | null;
-	toast: (level: "info" | "warning" | "error", text: string) => void;
+	toast?: (level: "info" | "warning" | "error", text: string) => void;
 	onOpenPanel?: () => void;
 	active?: boolean;
 }) {
-	const [open, setOpen] = useState(false);
-	const { run } = useAction(toast);
-
-	const patch = (p: Record<string, unknown>) =>
-		run(async () => {
-			const r = await apiPut<StatePatchResult>("/api/state", { patch: p });
-			for (const w of r.warnings) toast("warning", w);
-		});
-
-	const num = (v: string, fallback: number): number => {
-		const n = Number(v);
-		return Number.isFinite(n) ? n : fallback;
-	};
-
 	const empty = !state || isEmptyState(state);
-	const isOpen = onOpenPanel ? active : open;
-	if (empty && !isOpen) return null;
+	if (empty && !active) return null;
 	const summary = empty
-		? t("世界状态")
-		: [state.time, state.location].filter(Boolean).join(" · ") || t("世界状态");
-	const handleClick = () => {
-		if (onOpenPanel) {
-			onOpenPanel();
-		} else {
-			setOpen((v) => !v);
-		}
-	};
+		? t("局内状态")
+		: [state.time, state.location].filter(Boolean).join(" · ") || t("局内状态");
 
 	return (
-		<div className={`status-strip ${isOpen ? "open" : ""}`}>
-			<button type="button" className="status-strip-bar" onClick={handleClick} aria-expanded={isOpen}>
+		<div className={`status-strip ${active ? "open" : ""}`}>
+			<button type="button" className="status-strip-bar" onClick={onOpenPanel} aria-expanded={active}>
 				<span className={`status-strip-text ${empty ? "faint" : ""}`}>{summary}</span>
-				<IconChevronDown size={14} className={`strip-caret ${isOpen ? "up" : ""}`} />
+				<IconChevronDown size={14} className={`strip-caret ${active ? "up" : ""}`} />
 			</button>
-			{!onOpenPanel && open && (
-				<div className="status-card">
-					<div className="kv">
-						<span className="kv-k">{t("时间")}</span>
-						<span className="kv-v">
-							<Editable value={state?.time ?? ""} onSave={(v) => patch({ time: v })} />
-						</span>
-					</div>
-					<div className="kv">
-						<span className="kv-k">{t("地点")}</span>
-						<span className="kv-v">
-							<Editable value={state?.location ?? ""} onSave={(v) => patch({ location: v })} />
-						</span>
-					</div>
-					{Object.entries(state?.characters ?? {}).map(([name, c]) => (
-						<div key={name} className="sp-char">
-							<div className="sp-char-head">
-								<span className="sp-char-name">{name}</span>
-								<span className="sp-affinity">
-									{t("好感")}{" "}
-									<Editable
-										value={String(c.affinity)}
-										onSave={(v) => patch({ characters: { [name]: { affinity: num(v, c.affinity) } } })}
-									/>
-								</span>
-								<ConfirmButton
-									title={t("移除「{name}」的状态记录", { name })}
-									aria-label={t("移除角色记录")}
-									confirmText={t("确认移除")}
-									onConfirm={() => patch({ characters: { [name]: null } })}
-								>
-									<IconTrash size={12} />
-								</ConfirmButton>
-							</div>
-							<div className="affinity-bar" aria-hidden="true">
-								<div className="affinity-mid" />
-								<div
-									className={`affinity-fill ${c.affinity < 0 ? "neg" : ""}`}
-									style={
-										c.affinity >= 0
-											? { left: "50%", width: `${(c.affinity / 100) * 50}%` }
-											: { right: "50%", width: `${(-c.affinity / 100) * 50}%` }
-									}
-								/>
-							</div>
-							<div className="sp-char-line">
-								<Editable value={c.status} placeholder={t("（状态）")} onSave={(v) => patch({ characters: { [name]: { status: v } } })} />
-							</div>
-							<div className="sp-char-line">
-								<Editable
-									value={c.at ?? ""}
-									placeholder={t("（所在地）")}
-									onSave={(v) => patch({ characters: { [name]: { at: v } } })}
-								/>
-							</div>
-							<div className="sp-char-line sp-notes">
-								<Editable value={c.notes} placeholder={t("（备注）")} onSave={(v) => patch({ characters: { [name]: { notes: v } } })} />
-							</div>
-						</div>
-					))}
-					<div className="kv">
-						<span className="kv-k">{t("物品")}</span>
-						<span className="kv-v">
-							<Editable
-								value={(state?.inventory ?? []).join("、")}
-								placeholder={t("（空）")}
-								onSave={(v) => patch({ inventory: v.split(/[、,，]/).map((s) => s.trim()).filter(Boolean) })}
-							/>
-						</span>
-					</div>
-					{Object.entries(state?.flags ?? {}).map(([k, v]) => (
-						<div key={k} className="kv">
-							<span className="kv-k">{k}</span>
-							<span className="kv-v">
-								<Editable value={v} onSave={(nv) => patch({ flags: { [k]: nv } })} />
-								<ConfirmButton title={t("删除标记「{k}」", { k })} aria-label={t("删除标记")} confirmText={t("确认")} onConfirm={() => patch({ flags: { [k]: null } })}>
-									<IconTrash size={12} />
-								</ConfirmButton>
-							</span>
-						</div>
-					))}
-					<div className="sp-threads">
-						<div className="kv-k">{t("剧情线")}</div>
-						<Editable
-							multiline
-							value={(state?.plot_threads ?? []).join("\n")}
-							placeholder={t("（每行一条）")}
-							onSave={(v) => patch({ plot_threads: v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) })}
-						/>
-					</div>
-					<div className="field-hint">{t("点铅笔可直接改；你的账本你说了算，改动随剧情分支走（回退会跟着回退）。登场名录已独立成面板（输入框工具区「名录」）。")}</div>
-				</div>
-			)}
 		</div>
 	);
 }

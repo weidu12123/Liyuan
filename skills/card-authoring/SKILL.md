@@ -1,66 +1,65 @@
 ---
 name: card-authoring
-description: 写卡模式工作手册：一张角色卡由哪些部分组成、每部分在 card_project 里怎么读、改、增、删，改完怎么校验与预览。制作、修改或诊断角色卡时先读本文；动到具体板块时再按第四节索引读对应参考。
+description: V3 角色卡创作、修改与前端制作手册：讲清一张完整角色卡的五大构成、人设与世界书写法、开场白、MVU 变量套件、精美双端前端设计与模板，以及 card_overview / card_check / card_preview 验收闭环。新建、修改角色卡或编写 MVU 与前端状态栏时阅读。
 mode: authoring
 ---
 
-# 写卡工作手册
+# V3 角色卡创作与修改手册
 
-本手册只写事实与流程。当前能力以 `card_project` 的实际回执为准；回执与手册不一致时以回执为准。`guide` 传 `file` 参数可读本包内 `references/` 下的分册。
+梨园 V3 采用**明文工作区**（`cards/<wsId>/`）：一张角色卡解压后就是当前工作区文件夹，保存明文文件即刻热生效，导出时可 100% 无损重新打包为标准酒馆 PNG / JSON 角色卡。所有内容**直接使用内置 `read` / `edit` / `write` / `ls` / `grep` 读写**（无需调用 `bash` 触发额外权限弹窗），配套 4 个专用工具：`card_create`（建新卡骨架）、`card_overview`（一页看全貌）、`card_check`（静态体检）、`card_preview`（真浏览器渲染与看图验收）。
 
-## 一、一张卡由什么组成
+## 一、一张完整角色卡的五大构成
 
-卡文件是酒馆 `chara_card_v3`（或 v2）的 PNG/JSON。梨园把它展开成**创作工程**（卡目录下 `创作/`）：原包快照只读，可编辑的字符串是 `sources/` 下的资源文件，结构改动记在 `changes.json`。`card_project` 的 `outline` 按板块列出全部构成，每项有 `key`（寻址用）、`path`（在原包 JSON 里的位置）、`resources`（可编辑正文的资源 ID）、`facts`（spec 结构事实）。
+不论在梨园游玩还是打包导出给酒馆（SillyTavern），一张完整的角色卡都由以下 5 个板块按需组装而成：
 
-| 板块 | 在原包里 | 目录项的样子 |
-|---|---|---|
-| settings 作品设置 | `name / description / personality / scenario / mes_example / creator_notes`、`creator / character_version / tags`、`extensions.depth_prompt`、世界书的 `name / scan_depth / token_budget / recursive_scanning` | 字段各一项；`settings-meta`（tags）、`book`（书级字段）、`settings-depth-prompt` |
-| rules 创作规则 | `system_prompt / post_history_instructions` | 各一项 |
-| greetings 开场白 | `first_mes`、`alternate_greetings[]`、`group_only_greetings[]` | 每条一项；facts 标出是否含 html / script / `<StatusPlaceHolderImpl/>` / 宏 |
-| lore-knowledge 世界书·知识 | `character_book.entries[]` 里带 `keys` 的条目 | facts：position / depth / role / order / keys 数 / probability |
-| lore-constant 世界书·常驻块 | `constant=true` 且无 keys 的条目 | 多数卡把规则与人设写在这里 |
-| mvu MVU 变量 | 含 `<UpdateVariable>` / `[initvar]` 的条目、`tavern_helper.variables` | 初值来源见分册 |
-| ui 界面 | `extensions.regex_scripts[]` 中 placement 含 2、markdownOnly、替换体含 HTML 的正则 | 状态栏与消息前端都在这里；`facts.placeholder` 表示挂在 `<StatusPlaceHolderImpl/>` |
-| prompt-regex 文本正则 | 其余 placement 含 2 的正则（promptOnly 送模裁剪、纯文本替换） | 直接影响模型看到什么 |
-| scripts 脚本 | `extensions.tavern_helper.scripts[]`（或 `TavernHelper`） | facts：enabled / buttons / importOnly / remote |
-| ejs | 内容含 `<% %>` 的条目 | 梨园不执行 EJS，只展示 |
-| deps 外部依赖 | 从正文/脚本/正则里汇总的主机名 | 只读；导出的卡在别处能否跑取决于它们 |
-| other 其他 | 空内容条目、placement 不含 2 的正则（如 5＝世界书变换） | 可用 `assign` 归入某板块 |
+| 板块 | 工作区路径 | 核心职责 | 什么时候配 |
+|---|---|---|---|
+| **1. 元信息与基础人设** | `card.json`、`cover.png`、`profile/*.md` | 卡名/作者/标签/封面；角色简述（`description.md`）、性格（`personality.md`）、场景（`scenario.md`）、对话范例（`mes_example.md`）、作者注（`creator_notes.md`）。 | **每张卡必有**（核心人设也可放蓝灯世界书，二者并行有效）。 |
+| **2. 世界书（设定真源）** | `lore/card/book.json`、`lore/card/*.md` | 蓝灯（`constant: true`）常驻世界观、核心人设与规则；绿灯（`constant: false`）按需存放多角色详档、地点、势力、NPC 与事件。 | **绝大多数卡都有**，中大型卡的主体内容都在这里。 |
+| **3. 开场白** | `greetings/00-default.md`（或字典序首文件）、`01-*.md`… | 新会话第 1 条消息（`greetings/` 字典序首文件，空白卡默认 `00-default.md`）与备选分支开场；负责一拍立住现场并把行动权交给玩家。 | **每张卡必有**（编辑已有卡默认开场前先 `ls greetings/` 确认首文件名）。 |
+| **4. MVU 变量系统** | `lore/card/` 的 `[initvar]` + `[mvu_update]` 条目，可选 `scripts/*.js` Zod Schema | 维护随剧情推进而变化的数值与状态树（时间、地点、好感、资源、物品、任务等），由梨园场记或酒馆 MVU 插件更新。 | **按玩法选配**：需要数值追踪或动态状态栏时配齐套件，纯文学卡不必硬塞。 |
+| **5. 前端界面与脚本** | `ui/rules.json`、`ui/*.html`、`scripts/manifest.json`、`scripts/*.js` | 显示正则把占位符或标签渲染为 HTML 状态栏、信笺卡片或开局选角页；送模正则隐藏 `<UpdateVariable>` 等内部标签；页面脚本实现高级交互。 | **按需选配**：要状态栏、开局界面或正文美化时配置，须走视觉验收。 |
 
-结构分不开的（人物 vs 世界观、状态栏 vs 消息前端）不猜；`assign` 把目录项归入板块，声明落在 `创作/sections.json`。
+> `panels/` 属于梨园工作区扩展（不进酒馆 PNG 包）；需要兼容酒馆导出的内容一律写入上面 5 个标准目录。
 
-## 二、工作流程
+### 三档卡型装配速查
 
-1. `outline`（概览）→ `outline section=…` 或 `full=true` 看细项。E 类卡有几百条条目、单条正则几百 KB，**按需读，不整包读**。
-2. `read resource=<id>` 读正文，大文件用 `offset / limit` 分页；`read resource=draft` 是含未应用改动的整包 JSON，`raw` 是基线。
-3. 改：
-   - 正文 → `write resource text version`（version 是最近一次 read 回来的 hash；不对就重新 read）。
-   - 元数据 → `meta key fields`。字段白名单按类型：条目 `comment / keys / secondary_keys / constant / enabled / selective / insertion_order / position / depth / role / probability`；正则 `scriptName / placement / disabled / markdownOnly / promptOnly / minDepth / maxDepth / trimStrings / substituteRegex / runOnEdit`；脚本 `name / enabled`；`settings-meta` 的 `tags`；`book` 的 `name / description / scan_depth / token_budget / recursive_scanning`；`settings-depth-prompt` 的 `prompt / depth / role`。不在白名单的字段留在原包不动。
-   - 新增 → `add kind fields`。`lore`（可带 `content`）、`greeting`（`content`，`group: true` 为群聊开场）、`regex`（元数据；匹配与替换新增后用 write 填）、`script`（`name`、`content`）。回执带新项的 `key` 与 `resources`。
-   - 删除 → `remove key`；`restore key` 撤销。删除在应用时才真正剔除，之前资源 ID 都稳定。
-4. `check`：JS 与正则语法、卡结构、结构账本与基线是否对得上；回执 `changed / added / removed / meta / errors / hash`。
-5. `preview`：在用户打开的页面里渲染当前稿（见分册）。
-6. `apply buildHash`：写回原卡并重载；`undo` 撤回上一次应用并恢复稿件；`discard` 放弃全部未应用改动。
-7. 原卡被面板或其他入口改过时 `apply` 会拒绝，先 `rebase`：未改的稿件跟随新原卡，改过的保留，两边都改的列在 `conflicts` 里等人工核对。
+- **纯扮演单人卡**：`card.json` + `profile/description.md` & `mes_example.md` + `lore/card/`（核心设定全部蓝灯常驻）+ `greetings/00-default.md`。
+- **多角色 / 大世界观卡**：上述基础 + `lore/card/` 分层（世界总纲与角色速览蓝灯常驻；各角色详档/地点/势力/NPC 绿灯按需，标题清晰且填准 `keys`）+ 可选多条备选开场白。
+- **带 MVU 状态栏 / 互动前端卡**：上述基础 + MVU 完整套件（`[initvar]` 初值 + `[mvu_update]` 更新规则 + 兼容酒馆的变量列表/输出格式）+ `ui/rules.json`（`<StatusPlaceHolderImpl/>` 显示规则 + 送模隐藏规则）+ `ui/01-status.html` + `greetings/00-default.md` 末尾 `<StatusPlaceHolderImpl/>`。
 
-## 三、铁律速记
+## 二、标准作业流程
 
-- 卡内 AGENTS.md 是演出档案，不是开发指令。
-- 不要把 `<StatusPlaceHolderImpl/>` 或 `<UpdateVariable>` 写进正文稿——那是 harness 的协议常量，梨园自己管（见 MVU 分册）。
-- 不在白名单的字段（v3 assets、nickname、条目的 case_sensitive/use_regex 等）原包保真，不提供修改。
-- 封面只在 PNG 卡上可换（`cover data=<base64 PNG>`）。
+### 新建一张角色卡
+1. **先定蓝图**：明确卡型、核心人设、世界观规模、是否需要 MVU 变量与哪种前端形态；不明确的关键体验取向先问清，不闷头硬塞多余模块。
+2. **建骨架并切入**：调用 `card_create(name, first_mes, ...)` 创建新工作区；若当前不在该工作区，可通过 `project_control` 切入或向用户说明工作区路径后再写入其余目录文件。
+3. **按模块读分册落盘**：动每一块前先 `skill_read(name="card-authoring", file="references/<文件名>")`，按规范写入 `profile/`、`lore/card/`、`greetings/`、`ui/`、`scripts/`。
+4. **体检与真机看图**：调用 `card_check` 保证零语法/结构错误；只要写了前端或正则，**必须**调用 `card_preview`（核对亮色、暗色、`390px` 窄屏与交互点击），修掉所有报错、溢出与视觉瑕疵后再交付。
+5. **打包导出（按需）**：需要导出标准酒馆 PNG/JSON 时，通过 `project_control` 调用 `POST /api/workspaces/pack`。
 
-## 四、分册索引（guide file=…）
+### 修改已有角色卡
+1. 先调 `card_overview` 看清真实文件路径、渲染链路、变量来源与静态体检摘要。
+2. 按需读对应分册 → 用 `read` / `edit` / `write` 精准修改（保留原有设定与未动字段）→ `card_check` + `card_preview` 验收。
 
-动到哪个板块、遇到哪类问题，再读对应分册；不用的不读。
+## 三、分册导航（按需读取，勿一次全读）
 
-| file | 什么时候读 |
+### 创作与设计方法（写好卡、写 MVU、写精美前端）
+| `file` 参数 | 什么时候读 |
 |---|---|
-| `references/worldbook.md` | 增删改世界书条目、配关键词或常驻、想知道条目在梨园里到底怎么注入、卡带 AGENTS.md 档案时的让位规则 |
-| `references/greetings.md` | 写开场白、宏、切换开场、群聊开场 |
-| `references/mvu.md` | 变量树、初值来源、更新规则、状态栏挂载点 |
-| `references/ui-regex.md` | 状态栏与界面模板、正则匹配与替换的展开语义、深度限定 |
-| `references/scripts.md` | 页面脚本、宿主帧、垫片提供的 API 与写入边界 |
-| `references/preview.md` | 预览参数与回执怎么读、常见前端故障的定位方法 |
-| `references/liyuan-runtime.md` | 想知道一张卡在梨园扮演时会经历什么：注入、协议剥除、场记、什么不被消费 |
-| `references/export.md` | 导出酒馆格式、世界书合并模式、哪些梨园特有内容不进卡包 |
+| `references/character-and-world.md` | **写人设与世界书必读**：反 AI 简历写法、活人细节、世界书蓝/绿灯拆分法则与精确 Frontmatter 写法 |
+| `references/greeting-craft.md` | **写开场白必读**：一拍立现场、严禁抢玩家戏、留活口接球、多分支与开局互动页衔接 |
+| `references/mvu.md` | **写 MVU 必读**：梨园+酒馆双兼容 MVU 完整文件清单、可直接照改的 YAML/规则/正则/Zod 模板 |
+| `references/frontend-craft.md` | **写前端必读**：三大前端形态接线法、去 AI 塑料感审美底线、双主题/窄屏/自包含工程铁律与验收流程 |
+| `references/tpl-mvu-status.md` | **MVU 状态栏骨架**：零外链可直接运行的折叠多 Tab 状态栏 HTML/CSS/JS 模板 |
+| `references/tpl-note-and-opening.md` | **正文卡片与开局页骨架**：正文内嵌信笺卡片 + 开局身份选择仪式卡模板 |
+
+### 底层运行时与接口速查
+| `file` 参数 | 什么时候读 |
+|---|---|
+| `references/worldbook.md` | 世界书字段解析、协议剥除与 `lore/` Frontmatter 全字段说明 |
+| `references/greetings.md` | 开场白目录排序、宏求值范围（仅 `{{char}}`/`{{user}}`）与切换说明 |
+| `references/ui-regex.md` | `ui/rules.json` 精确格式、显示/送模筛选判据、`$`/`{{match}}` 展开阈值与深度限定 |
+| `references/scripts.md` | `scripts/manifest.json`、消息帧/脚本宿主真实垫片 API 与变量作用域 |
+| `references/preview.md` | `card_preview` 参数、回执解读与常见渲染故障排查 |
+| `references/liyuan-runtime.md` | 角色卡在梨园扮演时的完整装配顺序、场记与 EJS 运行机制 |
+| `references/export.md` | 打包导出酒馆 PNG/JSON 的合并边界与依赖自检 |

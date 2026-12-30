@@ -72,7 +72,8 @@ function splitTopLevelBlocks(text: string): TextPart[] {
 		if (end < 0) continue;
 		const before = text.slice(last, m.index);
 		if (before.trim()) parts.push({ kind: "text", text: before });
-		parts.push({ kind: "html", html: text.slice(m.index, end).trim(), scripts: false });
+		const blockHtml = text.slice(m.index, end).trim();
+		parts.push({ kind: "html", html: blockHtml, scripts: htmlLooksInteractive(blockHtml) });
 		last = end;
 		openRe.lastIndex = end;
 	}

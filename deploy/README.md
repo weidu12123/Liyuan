@@ -6,14 +6,14 @@
 
 ```bash
 # 公开仓库时可用：
-curl -fsSL https://raw.githubusercontent.com/weidu12123/Liyuan/v1.0.0/deploy/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/weidu12123/Liyuan/master/deploy/install.sh | bash
 
 # 私有仓库推荐：
-git clone --depth 1 --branch v1.0.0 https://github.com/weidu12123/Liyuan.git /opt/liyuan
-bash /opt/liyuan/deploy/install.sh --dir /opt/liyuan --port 7620 --ref v1.0.0
+git clone --depth 1 https://github.com/weidu12123/Liyuan.git /opt/liyuan
+bash /opt/liyuan/deploy/install.sh --dir /opt/liyuan --port 7620 --ref master
 
 # 自定义参数示例
-bash deploy/install.sh --dir /opt/liyuan --port 7620 --ref v1.0.0 --service liyuan
+bash deploy/install.sh --dir /opt/liyuan --port 7620 --ref master --service liyuan
 ```
 
 要求：Linux、root（写 systemd 时）、curl、git、可联网。脚本会尽量安装 Node 22。
@@ -32,7 +32,7 @@ systemctl restart liyuan
 ## 方式 B：Docker Compose
 
 ```bash
-git clone --depth 1 --branch v1.0.0 https://github.com/weidu12123/Liyuan.git
+git clone --depth 1 https://github.com/weidu12123/Liyuan.git
 cd Liyuan
 docker compose up -d --build
 # 打开 http://服务器IP:7620
@@ -41,12 +41,14 @@ docker compose up -d --build
 首启无需任何手工准备。容器会自己在宿主机建好 `./data/`：
 
 ```
-data/config/liyuan.config.json   角色卡 / 世界书 / 用户身份（从 example 播种）
+data/config/liyuan.config.json   全局设置与模式偏好（从 example 播种）
 data/config/liyuan.agent.json    模型与 API Key（从 example 播种，勿提交仓库）
-data/cards/                      导入暂存，含默认「青梧」种子
-data/card-spaces/                卡工作空间（会话、账本随卡存放）
-data/lorebooks/                  世界书
+data/cards/                      角色卡原包库（assets/cards）
+data/card-spaces/                V3 明文工作区（cards/<wsId>/，含剧情、会话、状态与版本库）
+data/lorebooks/                  全局共享世界书库（assets/lorebooks）
 ```
+
+> 第三方参考预设（`assets/presets`）、无工作区独立全局会话（`.liyuan-global`）与全局提示词/三板块预设快照（`/root/.liyuan`）由 `docker-compose.yml` 通过 Docker 命名卷（`liyuan-presets`、`liyuan-global`、`liyuan-agent`）持久化，重建容器不丢失。
 
 填 Key 有两条路，任选：
 
@@ -95,4 +97,4 @@ docker compose up -d
 docker compose pull && docker compose up -d
 ```
 
-也可直接 `docker pull ghcr.io/weidu12123/liyuan:1.6.1` 指定版本。
+也可直接 `docker pull ghcr.io/weidu12123/liyuan:1.8.0` 指定版本。

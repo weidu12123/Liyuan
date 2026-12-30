@@ -16,12 +16,12 @@
  * | 策略 | 显示 | 送模历史 | 判定 |
  * |------|------|----------|------|
  * | **fold** | 进思维链折叠，正文去掉 | 整块删除 | 名称像思考/草稿/分析，或预设自动发现 |
- * | **strip** | 标签+内容都隐去 | 整块删除 | 名称像 jailbreak/仪式回显 |
+ * | **strip** | 标签+内容都隐去 | 整块删除 | 名称像系统提示回显或协议标签 |
  * | **unwrap** | 去掉标签、**内容当正文渲染** | 去掉标签留内容 | **默认**——所有未识别标签 |
  *
  * 8/15：**panel 策略整体退场**。它原本把「名字像状态栏」的标签留给前端画梨园自制灰框——
  * 那是酒馆从来不做的事，而它存在的唯一原因是梨园没读预设自带的 regex_scripts（导入期
- * 连 extensions 一起丢了），只好拿名单猜自己扔掉的数据。实测：双人成行+TGbreak 共 53 条
+ * 连 extensions 一起丢了），只好拿名单猜自己扔掉的数据。实测两份主流复杂预设共 53 条
  * 作者正则里，提到 status/state1/catsay/options 的有 **0 条**——名单猜的名字作者没写过。
  *
  * **所有上屏通道**必须走 prepareDisplayText（先皮肤正则，再策略）：
@@ -65,6 +65,9 @@ const HTML_NON_PROSE_TAGS = new Set([
 	"noscript",
 ]);
 
+/** HTML5 void 非正文元素（无闭合标签，禁止按悬挂块吞到文末逃逸过滤） */
+const HTML_VOID_NON_PROSE_TAGS = new Set(["meta", "link", "base"]);
+
 /** 是不是「内容不是正文文字」的 HTML 元素（见 HTML_NON_PROSE_TAGS） */
 function isHtmlNonProseTag(tag: string): boolean {
 	return HTML_NON_PROSE_TAGS.has(tag.trim().toLowerCase());
@@ -80,20 +83,14 @@ const OPEN_TAG_RE = new RegExp(`<(${TAG_NAME})(\\s[^>]*)?>`, "g");
 /** 思考 / 草稿 / 分析 → 折叠 */
 const FOLD_NAME_RE =
 	/^(?:thinking|think|thoughts?|draft(?:_?notes)?|reasoning|reason(?:ing)?|analysis|analy[sz]e|descriptive_?analysis|cot|chain_?of_?thought|scaffold|memo|notes?|推演|思考|思维|草稿|分析|笔记|备忘|内心推演)$/i;
-/** 仪式/越狱回显 → 整块扔掉 */
+/** 系统提示 / 协议回显标签 → 整块扔掉 */
 const STRIP_NAME_RE = /^(?:haurki|haurki准则|jailbreak|system_?prompt|oai_?system|anti_?reject)$/i;
 
-/**
- * 运行时额外 fold 标签（小写）。由预设扫描写入——预设写了「必须先输出 <foo>」就把 foo 当思维链。
- */
-const extraFold = new Set<string>();
 /**
  * 「只在送模历史整块剥、显示层照常」的标签（小写）。
  *
  * 预设格式栈（w2g/catsay/UpdateVariable…）是**用户要看的产出**，
- * 但留在历史里会成为往拍模仿源。两个需求方向相反，故与 extraFold 分开：
- * extraFold 影响显示（折进思维链），本 Set 只影响 cleanAssistantText。
- * 曾经混用一个 Set，导致模型写出的咪咪点评被显示层连内容删掉（8/05 实锤）。
+ * 但留在历史里会成为往拍模仿源，故本 Set 只影响 cleanAssistantText，不影响显示层。
  *
  * 内置基线 + 运行时追加：内置项不随 resetDisplayTagExtras 清空——
  * 扩展与 server 各持一份模块实例（jiti 二象性），靠注册会漏在其中一侧。
@@ -102,20 +99,12 @@ const HISTORY_STRIP_BUILTIN = ["w2g", "catsay", "updatevariable", "jsonpatch", "
 const historyOnlyStrip = new Set<string>(HISTORY_STRIP_BUILTIN);
 
 export function resetDisplayTagExtras(): void {
-	extraFold.clear();
 	// 内置格式栈保底，只清运行时追加项
 	historyOnlyStrip.clear();
 	for (const t of HISTORY_STRIP_BUILTIN) historyOnlyStrip.add(t);
 }
 
-export function addFoldTags(tags: Iterable<string>): void {
-	for (const t of tags) {
-		const n = normalizeTagName(t);
-		if (n) extraFold.add(n);
-	}
-}
-
-/** 注册「历史剥、显示留」标签——不进 extraFold，不影响 classifyTag 的显示判定 */
+/** 注册「历史剥、显示留」标签——不影响 classifyTag 的显示判定 */
 export function addHistoryStripTags(tags: Iterable<string>): void {
 	for (const t of tags) {
 		const n = normalizeTagName(t);
@@ -171,14 +160,13 @@ function normalizeTagName(tag: string): string {
 	return tag.trim().toLowerCase().replace(/_/g, "");
 }
 
-/** 名称 → 策略（先 extra，再模式，默认 unwrap） */
+/** 名称 → 策略（先 HTML 非正文，再模式，默认 unwrap） */
 export function classifyTag(tag: string): TagPolicy {
 	const raw = tag.trim();
 	const norm = normalizeTagName(raw);
 	if (!norm) return "unwrap";
 	// HTML 规范里「内容不是正文」的元素：原样留着交给浏览器，绝不剥壳（见 HTML_NON_PROSE_TAGS）
 	if (isHtmlNonProseTag(raw)) return "keep";
-	if (extraFold.has(norm) || extraFold.has(raw.toLowerCase())) return "fold";
 	// 模式匹配用「去下划线」与原文各试一次
 	if (FOLD_NAME_RE.test(raw) || FOLD_NAME_RE.test(norm)) return "fold";
 	if (STRIP_NAME_RE.test(raw) || STRIP_NAME_RE.test(norm)) return "strip";
@@ -197,46 +185,6 @@ export interface TaggedBlock {
 	hanging: boolean;
 }
 
-/**
- * 从预设/指令正文里发现「应折叠」的标签：模型被要求先输出的成对标签。
- * 不追求完美 NLP——宁可少发现，漏网的仍可被名称模式兜住。
- */
-export function discoverFoldTagsFromTexts(texts: string[]): string[] {
-	const found = new Set<string>();
-	const cue =
-		/(?:思考过程|思维链|思考格式|draft_notes|thinking|先(?:必须)?输出|必须输出|输出以下|最先必须|按下列格式|格式必须)/i;
-	for (const text of texts) {
-		if (!text) continue;
-		// 线索附近出现的开标签 → 视为脚手架
-		let idx = 0;
-		while (idx < text.length) {
-			const slice = text.slice(idx);
-			const m = cue.exec(slice);
-			if (!m) break;
-			const from = idx + m.index;
-			const window = text.slice(from, from + 240);
-			const openRe = new RegExp(`<(${TAG_NAME})(?:\\s[^>]*)?>`, "g");
-			let om: RegExpExecArray | null;
-			while ((om = openRe.exec(window)) !== null) {
-				found.add(om[1]);
-			}
-			idx = from + Math.max(m[0].length, 1);
-		}
-		// 指令里直接示范的成对思考标签（即便没有「思考」二字的邻接）
-		const pairRe = new RegExp(`<(${TAG_NAME})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`, "gi");
-		let pm: RegExpExecArray | null;
-		while ((pm = pairRe.exec(text)) !== null) {
-			const tag = pm[1];
-			const body = pm[0];
-			// 短示范块 + 名称像 meta，或出现在「格式」语境
-			if (FOLD_NAME_RE.test(tag) || /思考|思维|draft|分析|推演/i.test(body.slice(0, 80))) {
-				found.add(tag);
-			}
-		}
-	}
-	return [...found];
-}
-
 /** 扫描全文顶层成对/悬挂标签（不解析嵌套树，按出现顺序） */
 export function scanTaggedBlocks(text: string): TaggedBlock[] {
 	const blocks: TaggedBlock[] = [];
@@ -252,6 +200,19 @@ export function scanTaggedBlocks(text: string): TaggedBlock[] {
 	let cursor = 0;
 	for (const o of opens) {
 		if (o.openStart < cursor) continue;
+		if (HTML_VOID_NON_PROSE_TAGS.has(o.tag.toLowerCase())) {
+			blocks.push({
+				tag: o.tag,
+				policy: classifyTag(o.tag),
+				body: "",
+				raw: text.slice(o.openStart, o.openEnd),
+				start: o.openStart,
+				end: o.openEnd,
+				hanging: false,
+			});
+			cursor = o.openEnd;
+			continue;
+		}
 		const closeRe = new RegExp(`</${escapeReg(o.tag)}\\s*>`, "i");
 		const rest = text.slice(o.openEnd);
 		const cm = closeRe.exec(rest);
@@ -359,8 +320,8 @@ function applyPolicies(
 /** 历史送模：fold/strip 整块扔；unwrap 拆包留内容；格式栈标签（catsay 等）另行整块剥 */
 export function cleanAssistantText(text: string): string {
 	let t = applyPolicies(text, { collectFold: false, stripHistoryOnly: true }).text;
-	// HTML 注释（导演旁注）
-	t = t.replace(/<!--[\s\S]*?-->/g, "");
+	// HTML 注释（导演旁注，兼容 HTML5 非标准 --!> 闭合）
+	t = t.replace(/<!--[\s\S]*?--!?>/g, "");
 	return tidyWhitespace(t);
 }
 
@@ -376,7 +337,7 @@ export function cleanAssistantText(text: string): string {
  */
 export function displayAssistantText(text: string): string {
 	let t = applyPolicies(text, { collectFold: false }).text;
-	t = t.replace(/<!--[\s\S]*?-->/g, "");
+	t = t.replace(/<!--[\s\S]*?--!?>/g, "");
 	t = t.replace(/^\s*#{1,6}\s*正文\s*$/gim, "");
 	t = t.replace(/^\s*#{1,6}\s*(thinking|draft|notes?|思维|草稿)\s*$/gim, "");
 	// 残留空标签行（作者正则更早一步已跑过；到这里还剩的就是没人认领的裸标签，剥掉）。
@@ -453,8 +414,7 @@ const skinDivToken = (i: number) => `${i}`;
  * 把皮肤产出的 styled div 块（含嵌套）换成占位符暂存，避免被标签策略撕碎；
  * 过滤完成后按占位符原样还原。不成对的残块原样留下不保护。
  */
-function protectSkinDivs(text: string): { text: string; stash: string[] } {
-	const stash: string[] = [];
+function protectSkinDivs(text: string, stash: string[]): string {
 	const startRe = /<div\b[^>]*\b(?:style|class)\s*=/gi;
 	let out = "";
 	let i = 0;
@@ -490,16 +450,89 @@ function protectSkinDivs(text: string): { text: string; stash: string[] } {
 		stash.push(text.slice(m.index, end));
 		i = end;
 	}
-	return { text: out, stash };
+	return out;
+}
+
+/**
+ * 保护标准 HTML 折叠块 `<details>...</details>`（如无正则卡的原生折叠状态栏）：
+ * - 带自定义 `style=`/`class=`/`<script>`/`<style>`/`<div>`/`<table>` 的皮肤折叠块原样暂存交给前端 HtmlFrame；
+ * - 纯内容折叠块保留外层 `<details>` 与 `<summary>`，内部未知自定义外壳（如 `<StatusBlock>`）顺手走
+ *   `displayAssistantText` 剥净标签只留清晰文本，前端即可渲染为原生精致折卡而不拆散摊平。
+ */
+function sanitizePlainDetailsBlock(raw: string): string {
+	const styledOrComplex =
+		raw.includes("\uE000") ||
+		/<(script|style|div|table|section|article|iframe|svg|canvas|button|form)\b/i.test(raw) ||
+		/\b(?:style|class|on[a-z]+)\s*=/i.test(raw);
+	if (styledOrComplex) return raw;
+	const openMatch = /^<details\b([^>]*)>/i.exec(raw);
+	const closeMatch = /<\/details\s*>$/i.exec(raw);
+	if (!openMatch || !closeMatch) return raw;
+	const attrs = openMatch[1] ?? "";
+	const inner = raw.slice(openMatch[0].length, raw.length - closeMatch[0].length);
+	const sumMatch = /<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/i.exec(inner);
+	let summaryHtml = "";
+	let bodyRaw = inner;
+	if (sumMatch) {
+		const cleanSum = displayAssistantText(sumMatch[1] ?? "").replace(/\s+/g, " ").trim();
+		summaryHtml = `<summary>${cleanSum}</summary>`;
+		bodyRaw = `${inner.slice(0, sumMatch.index)}\n${inner.slice(sumMatch.index + sumMatch[0].length)}`;
+	}
+	const cleanBody = displayAssistantText(bodyRaw).trim();
+	const parts = [summaryHtml, cleanBody].filter(Boolean).join("\n");
+	return `<details${attrs}>\n${parts}\n</details>`;
+}
+
+function protectDetailsBlocks(text: string, stash: string[]): string {
+	const startRe = /<details\b[^>]*>/gi;
+	let out = "";
+	let i = 0;
+	for (;;) {
+		startRe.lastIndex = i;
+		const m = startRe.exec(text);
+		if (!m) {
+			out += text.slice(i);
+			break;
+		}
+		out += text.slice(i, m.index);
+		const tokenRe = /<details\b[^>]*>|<\/details\s*>/gi;
+		tokenRe.lastIndex = m.index + m[0].length;
+		let depth = 1;
+		let end = -1;
+		let tk: RegExpExecArray | null;
+		while ((tk = tokenRe.exec(text))) {
+			if (tk[0].toLowerCase().startsWith("</")) {
+				depth--;
+				if (depth === 0) {
+					end = tokenRe.lastIndex;
+					break;
+				}
+			} else {
+				depth++;
+			}
+		}
+		if (end < 0) {
+			out += text.slice(m.index);
+			break;
+		}
+		const block = sanitizePlainDetailsBlock(text.slice(m.index, end));
+		// 确保还原时位于独立行，供前端 splitTopLevelBlocks 准确认领
+		const needLeadNl = out.length > 0 && !out.endsWith("\n");
+		const nextChar = text[end];
+		const needTrailNl = nextChar !== undefined && nextChar !== "\n" && nextChar !== "\r";
+		out += `${needLeadNl ? "\n" : ""}${skinDivToken(stash.length)}${needTrailNl ? "\n" : ""}`;
+		stash.push(block);
+		i = end;
+	}
+	return out;
 }
 
 /**
  * 上屏正文唯一入口（wire narrative/greeting/import）：
  * 1) **先** apply 卡显示正则（标记仍在）
  * 2) **纯**整页 HTML 载荷（前后无叙事）→ 原样交出（前端 HtmlFrame）
- * 3) 整页 HTML 与叙事混排 → HTML 段占位保护后照常过滤，再还原
- * 4) 皮肤 div 与叙事混排 → div 占位保护后照常过滤（thinking/注释不得因皮肤漏网），再还原
- * 5) 其余 displayAssistantText（fold/strip/unwrap）
+ * 3) 整页 HTML / 皮肤 div / 原生 `<details>` 顺序占位保护后照常过滤（thinking/注释不得漏网），再统一还原
+ * 4) 其余 displayAssistantText（fold/strip/unwrap）
  */
 export function prepareDisplayText(text: string, skin?: DisplaySkin | null): string {
 	if (!text) return "";
@@ -514,26 +547,23 @@ export function prepareDisplayText(text: string, skin?: DisplaySkin | null): str
 	if (isFullPageHtmlPayload(t) && isBareFullPagePayload(t)) {
 		return t;
 	}
-	// 整页 HTML 与叙事混排（卡状态栏占位替换成 ```html 整页 + 正文 + catsay 尾巴）：
-	// 旧逻辑在此整段 return，导致 <catsay> 等标签的 unwrap 从未执行——
-	// 「状态栏出现」反而成了「catsay 标签暴露」的原因（8/05 实锤）。故占位保护后照常过滤。
-	if (isFullPageHtmlPayload(t)) {
-		const { text: protectedText, stash } = protectFullPageBlocks(t);
-		let cleaned = displayAssistantText(protectedText);
-		for (let i = 0; i < stash.length; i++) {
-			cleaned = cleaned.split(skinDivToken(i)).join(stash[i]);
-		}
-		return cleaned;
+	const stash: string[] = [];
+	let protectedText = t;
+	if (isFullPageHtmlPayload(protectedText)) {
+		protectedText = protectFullPageBlocks(protectedText, stash);
 	}
-	if (/<div\b[^>]*\b(?:style|class)\s*=/i.test(t) && /<\/div>/i.test(t)) {
-		const { text: protectedText, stash } = protectSkinDivs(t);
-		let cleaned = displayAssistantText(protectedText);
-		for (let i = 0; i < stash.length; i++) {
-			cleaned = cleaned.split(skinDivToken(i)).join(stash[i]);
-		}
-		return cleaned;
+	// 先保护 <details> 再保护独立带样式 <div>，防止 protectSkinDivs 先把 <details> 内部 <div style=...> 换成占位符导致误判为纯内容折卡
+	if (/<details\b/i.test(protectedText) && /<\/details\s*>/i.test(protectedText)) {
+		protectedText = protectDetailsBlocks(protectedText, stash);
 	}
-	return displayAssistantText(t);
+	if (/<div\b[^>]*\b(?:style|class)\s*=/i.test(protectedText) && /<\/div>/i.test(protectedText)) {
+		protectedText = protectSkinDivs(protectedText, stash);
+	}
+	let cleaned = displayAssistantText(protectedText);
+	for (let i = stash.length - 1; i >= 0; i--) {
+		cleaned = cleaned.split(skinDivToken(i)).join(stash[i]!);
+	}
+	return cleaned;
 }
 
 /** 整段（trim 后）恰好就是整页 HTML / 围栏整页，前后无叙事——才允许跳过全部策略 */
@@ -554,8 +584,7 @@ function isBareFullPagePayload(text: string): boolean {
  * 把「围栏 HTML / 整页 HTML」块换成占位符暂存，避免被标签策略撕碎；过滤后按占位符还原。
  * 与前端 htmlEmbed 共用 findFencedHtmlBlock，杜绝嵌套围栏被非贪婪正则提前截断。
  */
-function protectFullPageBlocks(text: string): { text: string; stash: string[] } {
-	const stash: string[] = [];
+function protectFullPageBlocks(text: string, stash: string[]): string {
 	// 1. 围栏 HTML 块按 findFencedHtmlBlock 逐段占位（完整文档会跨越内部嵌套 ``` 直至 </html>）
 	let out = "";
 	let cursor = 0;
@@ -590,7 +619,7 @@ function protectFullPageBlocks(text: string): { text: string; stash: string[] } 
 		stash.push(body);
 		return `${lead}${token}`;
 	});
-	return { text: out, stash };
+	return out;
 }
 
 /**

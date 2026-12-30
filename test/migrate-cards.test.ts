@@ -144,7 +144,7 @@ test("迁移：config.card / personas / 收藏改指新引用；旧助手目录�
 		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "assets/cards/a.json", userName: "旅人" }), "utf8");
 		writeFileSync(
 			join(cwd, ".liyuan-personas.json"),
-			JSON.stringify({ personas: [{ id: "p1", name: "明月", persona: "" }], current: "p1", byCard: { "assets/cards/a.json": "p1" } }),
+			JSON.stringify({ personas: [{ id: "p1", name: "沈舟", persona: "" }], current: "p1", byCard: { "assets/cards/a.json": "p1" } }),
 			"utf8",
 		);
 		mkdirSync(join(cwd, ".liyuan-cache"), { recursive: true });
@@ -396,26 +396,26 @@ test("readSessionCardInfo：重绑定行漂到文件中部（远超 64KB）也�
 test("migrateLegacyCardMemoryToChatAssets：旧卡根 记忆/局/<chatId>.md 与会话 rp-summary 迁入对应子项目资产，卡根 记忆/ 彻底清除", () => {
 	const { cwd, sessionDir } = mkProject();
 	try {
-		const cardDir = join(cwd, "cards", "大夏");
+		const cardDir = join(cwd, "cards", "星洲");
 		mkdirSync(cardDir, { recursive: true });
-		writeCard(join(cardDir, "daxia.json"), "大夏");
+		writeCard(join(cardDir, "xingzhou.json"), "星洲");
 		const chat1 = createChat(cardDir, { id: "20261010-225230-8ffd", mode: "agent", name: "旧局" });
 		const chat2 = createChat(cardDir, { id: "20261031-165646-06a8", name: "新局" });
 
 		// 在旧卡根 记忆/ 下写入局复盘与跨局汇总
 		const legacyMem = join(cardDir, "记忆");
 		mkdirSync(join(legacyMem, "局"), { recursive: true });
-		writeFileSync(join(legacyMem, "局", `${chat1.id}.md`), "# 剑破伪佛正储君位\n\n## 既定事实\n- 萧无缺入主未央宫。\n", "utf8");
+		writeFileSync(join(legacyMem, "局", `${chat1.id}.md`), "# 剑破伪佛正储君位\n\n## 既定事实\n- 林远入主星辰殿。\n", "utf8");
 		writeFileSync(join(legacyMem, "常驻摘要.md"), "旧常驻摘要", "utf8");
 		writeFileSync(join(legacyMem, "记忆.md"), "旧手册", "utf8");
 
 		// 在旧局会话 .jsonl 中写入 rp-summary 与 lorebook_write 记录，并在 .liyuan-lore 下写入遗留设定集
 		mkdirSync(join(cwd, ".liyuan-lore"), { recursive: true });
 		writeFileSync(
-			join(cwd, ".liyuan-lore", "大夏.json"),
+			join(cwd, ".liyuan-lore", "星洲.json"),
 			JSON.stringify({
 				entries: [
-					{ uid: 9000, keys: ["大朝试"], comment: "剧情大纲：大朝试篇", content: "萧无缺大朝试夺魁。", constant: false, enabled: true },
+					{ uid: 9000, keys: ["大朝试"], comment: "剧情大纲：大朝试篇", content: "林远大朝试夺魁。", constant: false, enabled: true },
 				],
 			}),
 			"utf8",
@@ -445,6 +445,31 @@ test("migrateLegacyCardMemoryToChatAssets：旧卡根 记忆/局/<chatId>.md 与
 
 		// 新局 chat2 保持空白，不被旧局污染
 		assert.deepEqual(listChatMarkdownAssets(chat2.dir), []);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+		rmSync(sessionDir, { recursive: true, force: true });
+	}
+});
+
+test("migrateLegacyCardMemoryToChatAssets：尚无子项目时不得误删补充设定集与卡根手写记忆", () => {
+	const { cwd, sessionDir } = mkProject();
+	try {
+		const cardDir = join(cwd, "cards", "空子项目卡");
+		mkdirSync(cardDir, { recursive: true });
+		writeCard(join(cardDir, "k.json"), "空子项目卡");
+		const overlayFile = join(cardDir, "补充设定集.json");
+		writeFileSync(
+			overlayFile,
+			JSON.stringify({ entries: [{ uid: 1, keys: ["秘境"], comment: "秘境设定", content: "尚未建局时的珍贵设定。", enabled: true }] }),
+			"utf8",
+		);
+		const legacyMem = join(cardDir, "记忆");
+		mkdirSync(legacyMem, { recursive: true });
+		writeFileSync(join(legacyMem, "常驻摘要.md"), "手工常驻摘要", "utf8");
+
+		migrateLegacyCardMemoryToChatAssets(cwd);
+		assert.equal(existsSync(overlayFile), true, "无子项目时不得误删补充设定集.json");
+		assert.equal(existsSync(join(legacyMem, "常驻摘要.md")), true, "无子项目时不得误删卡根常驻摘要.md");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 		rmSync(sessionDir, { recursive: true, force: true });

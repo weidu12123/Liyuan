@@ -28,10 +28,32 @@ export function looksLikeDocument(html: string): boolean {
 	return DOC_ROOT_RE.test(html);
 }
 
+function stripAtMediaBlocks(css: string): string {
+	let out = "";
+	let i = 0;
+	while (i < css.length) {
+		if (css[i] === "@" && /^@media\b/i.test(css.slice(i))) {
+			const open = css.indexOf("{", i);
+			if (open < 0) break;
+			let depth = 1;
+			let j = open + 1;
+			while (j < css.length && depth > 0) {
+				if (css[j] === "{") depth++;
+				else if (css[j] === "}") depth--;
+				j++;
+			}
+			i = j;
+			continue;
+		}
+		out += css[i++];
+	}
+	return out;
+}
+
 /**
- * 检查 HTML 文档自身是否显式声明了纯暗色 color-scheme（含 dark 且不含 light）。
- * 浏览器规范要求 <iframe> 与内部文档的 color-scheme 同侧才允许透明画布；
- * 据此让外层 iframe 的 colorScheme 始终与内部文档对齐，避免宿主暗色时 Chrome 强铺不透明白底。
+ * 检查 HTML 文档自身是否无条件声明了纯暗色 color-scheme（含 dark 且不含 light）。
+ * 跳过 `@media (...)` 与 `[data-theme=...]` 这类条件作用域，避免把响应昼夜切换的卡误判为纯暗色，
+ * 导致亮色页或未命中媒体查询时 iframe 与内部文档 color-scheme 错配而被 Chrome 强铺不透明白底。
  */
 export function htmlDeclaresDarkColorScheme(html: string): boolean {
 	if (!html) return false;
@@ -41,9 +63,24 @@ export function htmlDeclaresDarkColorScheme(html: string): boolean {
 		const cm = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(m[0]);
 		if (cm && /\bdark\b/i.test(cm[1]) && !/\blight\b/i.test(cm[1])) return true;
 	}
-	const cssRe = /\bcolor-scheme\s*:\s*([^;}"']+)/gi;
-	while ((m = cssRe.exec(html)) !== null) {
-		if (/\bdark\b/i.test(m[1]) && !/\blight\b/i.test(m[1])) return true;
+	// 内联样式：<html style="color-scheme:dark"> / <body style="color-scheme:dark">
+	const inlineRe = /<(?:html|body)\b[^>]*\bstyle\s*=\s*(["'])([\s\S]*?)\1/gi;
+	while ((m = inlineRe.exec(html)) !== null) {
+		const cs = /\bcolor-scheme\s*:\s*([^;}"']+)/i.exec(m[2]!);
+		if (cs && /\bdark\b/i.test(cs[1]!) && !/\blight\b/i.test(cs[1]!)) return true;
+	}
+	// <style> 块：跳过 @media 条件块与含 [data-theme 的条件选择器
+	const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+	while ((m = styleRe.exec(html)) !== null) {
+		const cleaned = stripAtMediaBlocks(m[1]!.replace(/\/\*[\s\S]*?\*\//g, ""));
+		const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+		let rm: RegExpExecArray | null;
+		while ((rm = ruleRe.exec(cleaned)) !== null) {
+			const selector = rm[1]!;
+			if (/\[data-theme\b/i.test(selector)) continue;
+			const cs = /\bcolor-scheme\s*:\s*([^;}"']+)/i.exec(rm[2]!);
+			if (cs && /\bdark\b/i.test(cs[1]!) && !/\blight\b/i.test(cs[1]!)) return true;
+		}
 	}
 	return false;
 }

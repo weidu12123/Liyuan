@@ -25,8 +25,10 @@ export interface LsOperations {
     /** Get file or directory stats. Throws if not found. */
     stat: (absolutePath: string) => Promise<{
         isDirectory: () => boolean;
+        size?: number;
     }> | {
         isDirectory: () => boolean;
+        size?: number;
     };
     /** Read directory entries */
     readdir: (absolutePath: string) => Promise<string[]> | string[];

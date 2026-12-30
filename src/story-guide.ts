@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import { createChat, latestChat, listChats, resolveCardSpace, type CardSpace, type ChatInfo } from "./cardspace.ts";
 import { chatSessionsDirOf } from "./paths.ts";
+import { ensureWorkspaceRuntimeDirs, resolveWorkspace, workspaceSessionsDirForMode } from "./workspace.ts";
 
 /** 引导决定的输出：main.ts 拿它去 SessionManager */
 interface StorySessionTarget {
@@ -29,15 +30,28 @@ interface StorySessionTarget {
  * config.card 指着 cards/<文件夹>/… 里的卡本体时按两层布局走；否则一律 null/undefined。
  */
 export function storySessionTarget(cwd: string, configCard: string): StorySessionTarget {
-	const space = resolveCardSpace(cwd, configCard) ?? byCardName(cwd, configCard);
+	const ws = resolveWorkspace(cwd, configCard);
+	if (ws) {
+		const activeMode = ws.meta.lastMode ?? ws.meta.mode;
+		ensureWorkspaceRuntimeDirs(ws.dir, activeMode);
+		const sessionsDir = workspaceSessionsDirForMode(ws.dir, activeMode);
+		return {
+			space: { folder: ws.id, dir: ws.dir, cardFile: ws.paths.cardFile },
+			chat: {
+				id: ws.id,
+				dir: ws.dir,
+				sessionsDir,
+				meta: { name: ws.meta.name, createdAt: ws.meta.createdAt, ...(activeMode === "agent" ? { mode: "agent" as const } : {}) },
+				sessionCount: ws.sessionCount,
+				modified: ws.modified,
+			},
+			sessionDir: sessionsDir,
+		};
+	}
+	const space = resolveCardSpace(cwd, configCard);
 	if (!space) return { space: null, chat: null };
 	const chat = latestChat(space.dir);
 	return { space, chat, sessionDir: chat ? chat.sessionsDir : undefined };
-}
-
-/** config.card 里可能存的是「卡本体相对路径」（cards/<文件夹>/<文件>）——按路径认 */
-function byCardName(_cwd: string, _ref: string): CardSpace | null {
-	return null; // resolveCardSpace 已覆盖 cards/ 前缀；别的写法一律走老路径
 }
 
 /**
@@ -47,6 +61,12 @@ function byCardName(_cwd: string, _ref: string): CardSpace | null {
  * 再开一个会话——老布局下「新对话」与今天语义一致）。
  */
 export function newChatSessionDir(cwd: string, configCard: string, name?: string, mode?: "agent"): string | undefined {
+	const ws = resolveWorkspace(cwd, configCard);
+	if (ws) {
+		const targetMode = mode ?? (ws.meta.lastMode ?? ws.meta.mode);
+		ensureWorkspaceRuntimeDirs(ws.dir, targetMode);
+		return workspaceSessionsDirForMode(ws.dir, targetMode);
+	}
 	const space = resolveCardSpace(cwd, configCard);
 	if (!space) return undefined;
 	return createChat(space.dir, { ...(name ? { name } : {}), ...(mode ? { mode } : {}) }).sessionsDir;
@@ -58,6 +78,12 @@ export function newChatSessionDir(cwd: string, configCard: string, name?: string
  * pi 的扁平默认目录：既不属于这张卡、项目树里也永远不出现。老布局返回 null，调用方保持原行为。
  */
 export function ensureStorySessionDir(cwd: string, configCard: string): string | null {
+	const ws = resolveWorkspace(cwd, configCard);
+	if (ws) {
+		const activeMode = ws.meta.lastMode ?? ws.meta.mode;
+		ensureWorkspaceRuntimeDirs(ws.dir, activeMode);
+		return workspaceSessionsDirForMode(ws.dir, activeMode);
+	}
 	const space = resolveCardSpace(cwd, configCard);
 	if (!space) return null;
 	return (latestChat(space.dir) ?? createChat(space.dir)).sessionsDir;
@@ -75,6 +101,19 @@ interface ChatSessionEntry {
 }
 
 export function chatSessionsOf(cwd: string, configCard: string): ChatSessionEntry[] | null {
+	const ws = resolveWorkspace(cwd, configCard);
+	if (ws) {
+		const out: ChatSessionEntry[] = [];
+		for (const sdir of [ws.paths.sessionsDir, ws.paths.agentSessionsDir]) {
+			if (!existsSync(sdir)) continue;
+			for (const f of safeReadDir(sdir)) {
+				if (!f.endsWith(".jsonl")) continue;
+				out.push({ chatId: ws.id, path: join(sdir, f) });
+			}
+		}
+		out.sort((a, b) => b.path.localeCompare(a.path));
+		return out;
+	}
 	const space = resolveCardSpace(cwd, configCard);
 	if (!space) return null;
 	const out: ChatSessionEntry[] = [];
@@ -102,6 +141,25 @@ function listChatsSafe(cardDir: string): ChatInfo[] {
 
 /** 当前卡的全部子项目（含空子项目），按最近活动倒序；老布局（卡不在 cards/）返回 null */
 export function chatsOfCard(cwd: string, configCard: string): ChatInfo[] | null {
+	const ws = resolveWorkspace(cwd, configCard);
+	if (ws) {
+		const activeMode = ws.meta.lastMode ?? ws.meta.mode;
+		const sessionsDir = workspaceSessionsDirForMode(ws.dir, activeMode);
+		return [
+			{
+				id: ws.id,
+				dir: ws.dir,
+				sessionsDir,
+				meta: {
+					name: ws.meta.name,
+					createdAt: ws.meta.createdAt,
+					...(activeMode === "agent" ? { mode: "agent" as const } : {}),
+				},
+				sessionCount: ws.sessionCount,
+				modified: ws.modified,
+			},
+		];
+	}
 	const space = resolveCardSpace(cwd, configCard);
 	if (!space) return null;
 	return listChatsSafe(space.dir);

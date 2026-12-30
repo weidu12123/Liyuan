@@ -57,6 +57,19 @@ function persistChunks(
 	writeFileSync(chunksPath(cwd, scope, storeId), body, "utf8");
 }
 
+export function saveChunks(
+	cwd: string,
+	scope: MemoryScope,
+	storeId: string,
+	chunks: MemoryChunk[],
+): void {
+	if (chunks.length === 0) {
+		clearStore(cwd, scope, storeId);
+		return;
+	}
+	persistChunks(cwd, scope, storeId, chunks);
+}
+
 export function countChunks(cwd: string, scope: MemoryScope, storeId: string): number {
 	const p = chunksPath(cwd, scope, storeId);
 	if (!existsSync(p)) return 0;
@@ -66,10 +79,6 @@ export function countChunks(cwd: string, scope: MemoryScope, storeId: string): n
 export function clearStore(cwd: string, scope: MemoryScope, storeId: string): void {
 	const d = storeDir(cwd, scope, storeId);
 	if (existsSync(d)) rmSync(d, { recursive: true, force: true });
-}
-
-export function deleteStoreFiles(cwd: string, scope: MemoryScope, storeId: string): void {
-	clearStore(cwd, scope, storeId);
 }
 
 /** 切块：按段落/长度 */

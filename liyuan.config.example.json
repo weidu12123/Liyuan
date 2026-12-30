@@ -8,7 +8,6 @@
 	"maxLoreInjections": 3,
 	"greeting": true,
 	"backendControl": true,
-	"creationMode": "ask",
 	"importStripTags": [],
 	"greetingIndex": 0
 }

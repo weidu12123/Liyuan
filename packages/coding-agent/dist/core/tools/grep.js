@@ -1,15 +1,109 @@
-import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
+import { readdir as fsReaddir, readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Text } from "@liyuan/tui";
 import { spawn } from "child_process";
 import path from "path";
 import { Type } from "typebox";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
-import { ensureTool } from "../../utils/tools-manager.js";
+import { getToolPath } from "../../utils/tools-manager.js";
 import { resolveToCwd } from "./path-utils.js";
 import { getTextOutput, invalidArgText, shortenPath, str } from "./render-utils.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 import { DEFAULT_MAX_BYTES, formatSize, GREP_MAX_LINE_LENGTH, truncateHead, truncateLine, } from "./truncate.js";
+const NODE_GREP_IGNORED_DIRS = new Set([".git", "node_modules"]);
+const NODE_GREP_MAX_FILE_BYTES = 4 * 1024 * 1024;
+function compileGrepGlob(glob) {
+    const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "");
+    let re = "^";
+    let i = 0;
+    while (i < normalized.length) {
+        const ch = normalized[i];
+        if (ch === "*") {
+            if (normalized[i + 1] === "*") {
+                if (normalized[i + 2] === "/") {
+                    re += "(?:.*/)?";
+                    i += 3;
+                }
+                else {
+                    re += ".*";
+                    i += 2;
+                }
+            }
+            else {
+                re += "[^/]*";
+                i += 1;
+            }
+        }
+        else if (ch === "?") {
+            re += "[^/]";
+            i += 1;
+        }
+        else if (ch === "{") {
+            const close = normalized.indexOf("}", i + 1);
+            if (close > i + 1) {
+                const alts = normalized
+                    .slice(i + 1, close)
+                    .split(",")
+                    .map((s) => s.replace(/[.+^$|()[\]\\]/g, "\\$&"));
+                re += `(?:${alts.join("|")})`;
+                i = close + 1;
+            }
+            else {
+                re += "\\{";
+                i += 1;
+            }
+        }
+        else if (/[.+^$|()[\]\\]/.test(ch)) {
+            re += `\\${ch}`;
+            i += 1;
+        }
+        else {
+            re += ch;
+            i += 1;
+        }
+    }
+    re += "$";
+    return new RegExp(re, process.platform === "win32" ? "i" : "");
+}
+async function collectNodeGrepFiles(searchPath, isDirectory, glob, signal) {
+    if (!isDirectory)
+        return [searchPath];
+    const globFull = glob ? glob.includes("/") || glob.includes("\\") : false;
+    const globMatcher = glob
+        ? compileGrepGlob(globFull && !glob.startsWith("**/") && !glob.startsWith("/") ? `**/${glob}` : glob)
+        : null;
+    const files = [];
+    const walk = async (dir, relPrefix) => {
+        if (signal?.aborted)
+            return;
+        let entries;
+        try {
+            entries = await fsReaddir(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        entries.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        for (const ent of entries) {
+            if (signal?.aborted)
+                return;
+            if (ent.isDirectory()) {
+                if (NODE_GREP_IGNORED_DIRS.has(ent.name))
+                    continue;
+                await walk(path.join(dir, ent.name), relPrefix ? `${relPrefix}/${ent.name}` : ent.name);
+                continue;
+            }
+            if (!ent.isFile())
+                continue;
+            const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+            if (globMatcher && !globMatcher.test(globFull ? rel : ent.name))
+                continue;
+            files.push(path.join(dir, ent.name));
+        }
+    };
+    await walk(searchPath, "");
+    return files;
+}
 const grepSchema = Type.Object({
     pattern: Type.String({ description: "Search pattern (regex or literal string)" }),
     path: Type.Optional(Type.String({ description: "Directory or file to search (default: current directory)" })),
@@ -96,11 +190,6 @@ export function createGrepToolDefinition(cwd, options) {
                 };
                 (async () => {
                     try {
-                        const rgPath = await ensureTool("rg");
-                        if (!rgPath) {
-                            settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
-                            return;
-                        }
                         const searchPath = resolveToCwd(searchDir || ".", cwd);
                         const ops = customOps ?? defaultGrepOperations;
                         let isDirectory;
@@ -137,6 +226,96 @@ export function createGrepToolDefinition(cwd, options) {
                             }
                             return lines;
                         };
+                        const rgPath = getToolPath("rg");
+                        if (!rgPath) {
+                            let regex;
+                            try {
+                                const src = literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+                                regex = new RegExp(src, ignoreCase ? "i" : "");
+                            }
+                            catch (err) {
+                                settle(() => reject(new Error(`Invalid regex pattern: ${err.message}`)));
+                                return;
+                            }
+                            const files = await collectNodeGrepFiles(searchPath, isDirectory, glob, signal);
+                            const outputLines = [];
+                            let matchCount = 0;
+                            let matchLimitReached = false;
+                            let linesTruncated = false;
+                            for (const filePath of files) {
+                                if (signal?.aborted) {
+                                    settle(() => reject(new Error("Operation aborted")));
+                                    return;
+                                }
+                                if (matchCount >= effectiveLimit)
+                                    break;
+                                let rawText;
+                                try {
+                                    const st = await fsStat(filePath);
+                                    if (st.size > NODE_GREP_MAX_FILE_BYTES)
+                                        continue;
+                                    rawText = await ops.readFile(filePath);
+                                }
+                                catch {
+                                    continue;
+                                }
+                                // 跳过二进制文件（含 NUL 字节）
+                                if (rawText.slice(0, 4096).includes("\0"))
+                                    continue;
+                                const lines = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+                                const relPath = formatPath(filePath);
+                                for (let idx = 0; idx < lines.length; idx++) {
+                                    if (!regex.test(lines[idx]))
+                                        continue;
+                                    matchCount++;
+                                    const lineNumber = idx + 1;
+                                    const start = contextValue > 0 ? Math.max(1, lineNumber - contextValue) : lineNumber;
+                                    const end = contextValue > 0 ? Math.min(lines.length, lineNumber + contextValue) : lineNumber;
+                                    for (let cur = start; cur <= end; cur++) {
+                                        const sanitized = (lines[cur - 1] ?? "").replace(/\r/g, "");
+                                        const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
+                                        if (wasTruncated)
+                                            linesTruncated = true;
+                                        if (cur === lineNumber)
+                                            outputLines.push(`${relPath}:${cur}: ${truncatedText}`);
+                                        else
+                                            outputLines.push(`${relPath}-${cur}- ${truncatedText}`);
+                                    }
+                                    if (matchCount >= effectiveLimit) {
+                                        matchLimitReached = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (matchCount === 0) {
+                                settle(() => resolve({ content: [{ type: "text", text: "No matches found" }], details: undefined }));
+                                return;
+                            }
+                            const rawOutput = outputLines.join("\n");
+                            const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+                            let output = truncation.content;
+                            const details = {};
+                            const notices = [];
+                            if (matchLimitReached) {
+                                notices.push(`${effectiveLimit} matches limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
+                                details.matchLimitReached = effectiveLimit;
+                            }
+                            if (truncation.truncated) {
+                                notices.push(`${formatSize(DEFAULT_MAX_BYTES)} limit reached`);
+                                details.truncation = truncation;
+                            }
+                            if (linesTruncated) {
+                                notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
+                                details.linesTruncated = true;
+                            }
+                            if (notices.length > 0)
+                                output += `\n\n[${notices.join(". ")}]`;
+                            settle(() => resolve({
+                                content: [{ type: "text", text: output }],
+                                details: Object.keys(details).length > 0 ? details : undefined,
+                            }));
+                            return;
+                        }
                         const args = ["--json", "--line-number", "--color=never", "--hidden"];
                         if (ignoreCase)
                             args.push("--ignore-case");

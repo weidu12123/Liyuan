@@ -1,108 +1,115 @@
-import { useEffect, useRef, useState } from "react";
-import type {
-	CardOutline,
-	CardOutlineItem,
-	CardProjectBuild,
-	CardProjectPreview,
-	CardProjectStatus,
-	CardResource,
-	CardSectionId,
-} from "../../../src/card-authoring-types.ts";
-import { apiGet, apiGetCacheClear, apiPost, type CardResponse } from "../api.ts";
+/**
+ * V3 角色卡工作区结构化表单视图（PLAN-CARD-WORKSPACE-V3 §6.4）：
+ *
+ * 与左侧「文件树」共享同一套磁盘明文文件（card.json / profile/*.md / greetings/*.md /
+ * lore/**\/*.md / ui/* / scripts/*）。彻底删除旧版影子草稿（prepare/apply/rebase/conflict/undo），
+ * 每次保存直接落盘并即时生效，并集成：静态体检、沙箱实时预览、打包回角色卡库、导出 PNG/JSON 与检查点回滚。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	apiGetCacheClear,
+	checkWorkspaceApi,
+	downloadPackedWorkspace,
+	downloadWorkspaceArchive,
+	fetchWorkspaceHistory,
+	fetchWorkspaceOverview,
+	fetchWorkspaces,
+	fsDelete,
+	fsReadFile,
+	fsWriteFile,
+	packWorkspaceToLibraryApi,
+	previewWorkspaceApi,
+	restoreWorkspaceHistoryApi,
+	saveWorkspaceLoreToLibraryApi,
+	setWorkspaceCoverApi,
+	updateWorkspaceMetaApi,
+	type FsScope,
+	type WorkspaceCheckResult,
+	type WorkspaceCheckpointInfo,
+	type WorkspaceOverviewResponse,
+} from "../api.ts";
 import { buildCardAuthoringPreview, CARD_PREVIEW_SANDBOX, cardPreviewUrl } from "../cardAuthoringPreview.ts";
-import { IconBack, IconClose, IconEdit, IconList } from "./icons.tsx";
+import { LoreEntryEditor } from "./LoreEntryEditor.tsx";
 import { PreviewEventList, type PreviewEvent } from "./PreviewRunner.tsx";
-import "./CardStudio.css";
+import { ConfirmButton } from "./kit.tsx";
+import { IconBack, IconClose, IconDownload, IconList, IconPlus, IconSave, IconTrash } from "./icons.tsx";
 import { t } from "../i18n/index.ts";
+import "./WorkspaceV3.css";
 
-type SectionCode = "00" | "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09";
+type SectionId = "meta" | "profile" | "lore" | "rules" | "greetings" | "ui" | "scripts" | "export";
 
-interface SectionMeta {
-	code: SectionCode;
-	id: CardSectionId | "export";
+interface SectionDef {
+	id: SectionId;
 	num: string;
-	title: string;
-	desc: string;
+	title: () => string;
 }
 
-const SECTIONS: SectionMeta[] = [
-	// 标题/说明留中文作键，渲染时 t(sec.title) / t(sec.desc)（铁律 4：顶层不调 t）
-	{ code: "00", id: "settings", num: "00", title: "作品设置", desc: "这里只保留整张角色卡共用的信息。具体内容从创作目录进入对应部分完成。" }, // i18n-ignore
-	{ code: "01", id: "settings", num: "01", title: "世界与角色设定", desc: "这张卡是一个角色还是一个世界，都从这里写：世界观与规则系统、核心角色的性格处境与对话示范。" }, // i18n-ignore
-	{ code: "02", id: "lore-knowledge", num: "02", title: "世界书与设定集", desc: "管理角色卡自带的世界书设定条目，支持常驻规则与关键词触发设定。" }, // i18n-ignore
-	{ code: "03", id: "rules", num: "03", title: "创作与系统规则", desc: "直接约束模型输出的系统级提示词与末端指令。" }, // i18n-ignore
-	{ code: "04", id: "greetings", num: "04", title: "第一条消息与开场分支", desc: "第一条消息是故事的起点。可配置默认开场白与多个备选分支。" }, // i18n-ignore
-	{ code: "05", id: "mvu", num: "05", title: "MVU 变量系统", desc: "定义状态追踪、数值好感、背包与世界变量及更新规则。" }, // i18n-ignore
-	{ code: "06", id: "ui", num: "06", title: "状态栏与卡面组件", desc: "运行在消息楼层或页面上的状态栏 HTML / CSS 模板与挂载点。" }, // i18n-ignore
-	{ code: "07", id: "prompt-regex", num: "07", title: "消息前端与显示正则", desc: "控制消息美化、标签清洗与客户端渲染正则。" }, // i18n-ignore
-	{ code: "08", id: "ejs", num: "08", title: "EJS 动态模板", desc: "SillyTavern ST-Prompt-Template 动态条件分支与阶段人设。" }, // i18n-ignore
-	{ code: "09", id: "export", num: "09", title: "检查与导出", desc: "全面检查角色卡语法、资源完整性、外部依赖并保存或导出。" }, // i18n-ignore
+const SECTIONS: SectionDef[] = [
+	{ id: "meta", num: "00", title: () => t("作品设置与封面") },
+	{ id: "profile", num: "01", title: () => t("世界与角色设定") },
+	{ id: "lore", num: "02", title: () => t("世界书条目") },
+	{ id: "rules", num: "03", title: () => t("系统与协作规则") },
+	{ id: "greetings", num: "04", title: () => t("开场白与分支") },
+	{ id: "ui", num: "05", title: () => t("状态栏与显示正则") },
+	{ id: "scripts", num: "06", title: () => t("脚本与变量") },
+	{ id: "export", num: "07", title: () => t("体检、打包与回滚") },
 ];
 
-interface RawCardData {
-	name?: string;
-	description?: string;
-	personality?: string;
-	scenario?: string;
-	mes_example?: string;
-	creator_notes?: string;
-	system_prompt?: string;
-	post_history_instructions?: string;
+interface CardJsonData {
+	name: string;
+	nickname?: string;
 	creator?: string;
 	character_version?: string;
 	tags?: string[];
-	first_mes?: string;
-	alternate_greetings?: string[];
-	character_book?: {
-		name?: string;
-		description?: string;
-		entries?: Array<{
-			id?: number | string;
-			comment?: string;
-			content?: string;
-			constant?: boolean;
-			enabled?: boolean;
-			position?: string;
-			keys?: string[];
-			secondary_keys?: string[];
-			selective?: boolean;
-			insertion_order?: number;
-			extensions?: {
-				position?: number;
-				depth?: number;
-				role?: number;
-				probability?: number;
-			};
-		}>;
-	};
-	extensions?: {
-		regex_scripts?: Array<{
-			id?: string;
-			scriptName?: string;
-			findRegex?: string;
-			replaceString?: string;
-			placement?: number[];
-			disabled?: boolean;
-			markdownOnly?: boolean;
-			promptOnly?: boolean;
-		}>;
-		tavern_helper?: {
-			scripts?: Array<{
-				id?: string;
-				name?: string;
-				type?: string;
-				content?: string;
-				enabled?: boolean;
-			}>;
-			variables?: Record<string, unknown>;
-		};
-	};
+	[k: string]: unknown;
 }
 
-type LoreEntry = NonNullable<NonNullable<RawCardData["character_book"]>["entries"]>[number];
+interface UiRuleItem {
+	id?: string;
+	scriptName: string;
+	findRegex: string;
+	templateFile?: string;
+	replaceString?: string;
+	placement: number[];
+	disabled: boolean;
+	markdownOnly: boolean;
+	promptOnly: boolean;
+	[k: string]: unknown;
+}
+
+interface ScriptItem {
+	id: string;
+	name: string;
+	file: string;
+	enabled: boolean;
+	type?: string;
+	[k: string]: unknown;
+}
+
+const PROFILE_FILES = [
+	{ file: "profile/description.md", label: () => t("角色/世界观描述 (description)") },
+	{ file: "profile/personality.md", label: () => t("性格与特质 (personality)") },
+	{ file: "profile/scenario.md", label: () => t("场景与处境 (scenario)") },
+	{ file: "profile/mes_example.md", label: () => t("对话示范 (mes_example)") },
+	{ file: "profile/creator_notes.md", label: () => t("作者备注 (creator_notes)") },
+];
+
+const RULE_FILES = [
+	{ file: "profile/system_prompt.md", label: () => t("系统提示词 (system_prompt)") },
+	{ file: "profile/post_history.md", label: () => t("末端指令 (post_history_instructions)") },
+];
+
+async function safeReadText(scope: FsScope, relPath: string): Promise<string> {
+	try {
+		return (await fsReadFile(scope, relPath)).content;
+	} catch {
+		return "";
+	}
+}
 
 export function CardStudio({
-	cardPath: targetCardPath = null,
+	cardPath = null,
 	onClose,
 	onBack,
 	onApplied,
@@ -112,1839 +119,1110 @@ export function CardStudio({
 	onBack?: () => void;
 	onApplied: () => void;
 }) {
-	const [cardInfo, setCardInfo] = useState<CardResponse | null>(null);
-	const [status, setStatus] = useState<CardProjectStatus | null>(null);
-	const [outline, setOutline] = useState<CardOutline | null>(null);
-	const [rawCard, setRawCard] = useState<RawCardData | null>(null);
-	const [activeSec, setActiveSec] = useState<SectionCode>("00");
-
-	// 加载与通知
+	const [workspaceId, setWorkspaceId] = useState<string>("");
+	const [overview, setOverview] = useState<WorkspaceOverviewResponse | null>(null);
+	const [section, setSection] = useState<SectionId>("meta");
+	const [mobileNavOpen, setMobileNavOpen] = useState(false);
+	const [loading, setLoading] = useState(true);
 	const [busy, setBusy] = useState(false);
 	const [notice, setNotice] = useState("");
 	const [error, setError] = useState("");
-	const [build, setBuild] = useState<CardProjectBuild | null>(null);
+	const [coverBust, setCoverBust] = useState(0);
+	const [hasCover, setHasCover] = useState(false);
+	const [coverFailed, setCoverFailed] = useState(false);
+	const coverInputRef = useRef<HTMLInputElement>(null);
 
-	// 局部编辑缓冲（资源 ID -> 当前编辑文本）
-	const [drafts, setDrafts] = useState<Record<string, string>>({});
+	// 00: card.json + workspace meta
+	const [cardJson, setCardJson] = useState<CardJsonData>({ name: "" });
+	const [tagsInput, setTagsInput] = useState("");
+	const [wsSkinEnabled, setWsSkinEnabled] = useState(true);
 
-	// 世界书检索与选择
-	const [loreSearch, setLoreSearch] = useState("");
-	const [loreFilter, setLoreFilter] = useState<"all" | "constant" | "keyed" | "disabled">("all");
-	const [selectedLoreIdx, setSelectedLoreIdx] = useState<number>(0);
+	// 01 & 03: markdown slot texts
+	const [fileTexts, setFileTexts] = useState<Record<string, string>>({});
+	const [activeProfileFile, setActiveProfileFile] = useState(PROFILE_FILES[0]!.file);
+	const [activeRuleFile, setActiveRuleFile] = useState(RULE_FILES[0]!.file);
 
-	// 开场白选择 (0=first_mes, 1..=alternate)
-	const [selectedGreetingIdx, setSelectedGreetingIdx] = useState<number>(0);
+	// 02: lore
+	const [selectedBookFolder, setSelectedBookFolder] = useState<string>("");
+	const [selectedLoreFile, setSelectedLoreFile] = useState<string>("");
+	const [loreRev, setLoreRev] = useState(0);
 
-	// 状态栏与正则选择
-	const [selectedUiIdx, setSelectedUiIdx] = useState<number>(0);
-	const [selectedRegexIdx, setSelectedRegexIdx] = useState<number>(0);
-	const [mobileNavOpen, setMobileNavOpen] = useState(false);
+	// 04: greetings
+	const [selectedGreetingFile, setSelectedGreetingFile] = useState<string>("");
+	const [greetingContent, setGreetingContent] = useState<string>("");
 
-	// 本地封面文件预览 URL
-	const [customCoverUrl, setCustomCoverUrl] = useState<string | null>(null);
-	/** 卡图 URL 加载失败（JSON 卡还没侧挂封面）→ 显示占位而不是碎图 */
-	const [coverBroken, setCoverBroken] = useState(false);
-	const fileInputRef = useRef<HTMLInputElement>(null);
+	// 05: ui rules（保留原始外层无损字段如 namespace/containerShape）
+	const [uiRules, setUiRules] = useState<UiRuleItem[]>([]);
+	const [uiRulesEnvelope, setUiRulesEnvelope] = useState<Record<string, unknown>>({ version: 1 });
+	const [selectedUiIdx, setSelectedUiIdx] = useState(0);
+	const [uiTemplateText, setUiTemplateText] = useState("");
 
-	// 测试预览弹层与预览壳上报的事件
-	const [preview, setPreview] = useState<{ url: string; token: string } | null>(null);
+	// 06: scripts（保留原始外层无损字段如 folderTree/variables/containerShape）
+	const [scripts, setScripts] = useState<ScriptItem[]>([]);
+	const [scriptsEnvelope, setScriptsEnvelope] = useState<Record<string, unknown>>({ version: 1 });
+	const [selectedScriptIdx, setSelectedScriptIdx] = useState(0);
+	const [scriptCode, setScriptCode] = useState("");
+
+	const selectedBookFolderRef = useRef(selectedBookFolder);
+	selectedBookFolderRef.current = selectedBookFolder;
+	const selectedGreetingFileRef = useRef(selectedGreetingFile);
+	selectedGreetingFileRef.current = selectedGreetingFile;
+	const selectedUiIdxRef = useRef(selectedUiIdx);
+	selectedUiIdxRef.current = selectedUiIdx;
+	const selectedScriptIdxRef = useRef(selectedScriptIdx);
+	selectedScriptIdxRef.current = selectedScriptIdx;
+
+	// 07: check / pack / history
+	const [checkResult, setCheckResult] = useState<WorkspaceCheckResult | null>(null);
+	const [checkpoints, setCheckpoints] = useState<WorkspaceCheckpointInfo[]>([]);
+	const [packFormat, setPackFormat] = useState<"png" | "json">("png");
+	const [packLoreMode, setPackLoreMode] = useState<"card" | "all" | "none">("all");
+	const [packOverwrite, setPackOverwrite] = useState(false);
+	const [archiveIncludeHistory, setArchiveIncludeHistory] = useState(false);
+	const [packStem, setPackStem] = useState("");
+
+	// 实时沙箱预览弹窗
+	const [preview, setPreview] = useState<{ url: string; token: string; loading?: boolean; error?: string } | null>(null);
 	const [previewEvents, setPreviewEvents] = useState<PreviewEvent[]>([]);
+
+	const scope = useMemo<FsScope | null>(
+		() => (workspaceId ? { kind: "workspace", workspace: workspaceId } : null),
+		[workspaceId],
+	);
+
+	const showNotice = (msg: string) => {
+		setError("");
+		setNotice(msg);
+		setTimeout(() => setNotice((cur) => (cur === msg ? "" : cur)), 4000);
+	};
+
+	const loadWorkspace = useCallback(async (explicitWsId?: string) => {
+		setLoading(true);
+		setError("");
+		try {
+			const list = await fetchWorkspaces();
+			let wsId = explicitWsId || "";
+			if (!wsId && cardPath && cardPath.startsWith("cards/")) {
+				wsId = cardPath.replace(/^cards\//i, "").replace(/\/.*$/, "");
+			}
+			if (!wsId) {
+				wsId = list.currentWorkspaceId || list.workspaces[0]?.id || "";
+			}
+			if (!wsId) {
+				throw new Error(t("当前没有可用的角色卡工作区，请先从角色卡原包库导入或新建空白工作区。"));
+			}
+			setWorkspaceId(wsId);
+			const matchedWs = list.workspaces.find((w) => w.id === wsId);
+			setWsSkinEnabled(matchedWs?.skinEnabled !== false);
+			setHasCover(Boolean(matchedWs?.hasCover));
+			setCoverFailed(false);
+			const sc: FsScope = { kind: "workspace", workspace: wsId };
+
+			const [ov, cardRaw] = await Promise.all([
+				fetchWorkspaceOverview(wsId, "lore"),
+				safeReadText(sc, "card.json"),
+			]);
+			setOverview(ov);
+
+			let parsedCard: CardJsonData = { name: ov.cardName };
+			try {
+				if (cardRaw.trim()) parsedCard = JSON.parse(cardRaw) as CardJsonData;
+			} catch {
+				/* ignore */
+			}
+			setCardJson(parsedCard);
+			setTagsInput(Array.isArray(parsedCard.tags) ? parsedCard.tags.join(", ") : "");
+			setPackStem(parsedCard.name || ov.cardName);
+
+			// 并行预读 profile & rules 文件
+			const allSlotFiles = [...PROFILE_FILES, ...RULE_FILES].map((x) => x.file);
+			const slotEntries = await Promise.all(
+				allSlotFiles.map(async (f) => [f, await safeReadText(sc, f)] as const),
+			);
+			setFileTexts(Object.fromEntries(slotEntries));
+
+			// 世界书默认定位第一本第一条
+			const firstBook = ov.loreBooks[0];
+			if (firstBook) {
+				const curBookFolder = selectedBookFolderRef.current;
+				const nextBookFolder = ov.loreBooks.some((b) => b.folder === curBookFolder) ? curBookFolder : firstBook.folder;
+				setSelectedBookFolder(nextBookFolder);
+				const activeBook = ov.loreBooks.find((b) => b.folder === nextBookFolder) ?? firstBook;
+				if (activeBook.entries[0]) {
+					setSelectedLoreFile((cur) =>
+						activeBook.entries.some((e) => e.file === cur) ? cur : activeBook.entries[0]!.file,
+					);
+				}
+			}
+
+			// 开场白：保持选中项与正文同步，默认文件名 00-default.md
+			const firstGreet = ov.files.greetings[0]?.file ?? "greetings/00-default.md";
+			const curGreet = selectedGreetingFileRef.current;
+			const nextGreet = ov.files.greetings.some((g) => g.file === curGreet) ? curGreet : firstGreet;
+			setSelectedGreetingFile(nextGreet);
+			setGreetingContent(await safeReadText(sc, nextGreet));
+
+			// UI 正则：保留原始外层字段并保持选中索引与模板正文严格对齐
+			const uiRaw = await safeReadText(sc, "ui/rules.json");
+			if (uiRaw.trim()) {
+				try {
+					const parsed = JSON.parse(uiRaw) as Record<string, unknown> & { rules?: UiRuleItem[] };
+					const { rules: rawRules, ...envelope } = parsed;
+					const rules = Array.isArray(rawRules) ? rawRules : [];
+					setUiRulesEnvelope(Object.keys(envelope).length ? envelope : { version: 1 });
+					setUiRules(rules);
+					const nextUiIdx = selectedUiIdxRef.current < rules.length ? selectedUiIdxRef.current : 0;
+					setSelectedUiIdx(nextUiIdx);
+					const targetRule = rules[nextUiIdx];
+					setUiTemplateText(
+						targetRule
+							? targetRule.templateFile
+								? await safeReadText(sc, `ui/${targetRule.templateFile}`)
+								: String(targetRule.replaceString ?? "")
+							: "",
+					);
+				} catch {
+					setUiRulesEnvelope({ version: 1 });
+					setUiRules([]);
+					setSelectedUiIdx(0);
+					setUiTemplateText("");
+				}
+			} else {
+				setUiRulesEnvelope({ version: 1 });
+				setUiRules([]);
+				setSelectedUiIdx(0);
+				setUiTemplateText("");
+			}
+
+			// 脚本：保留原始外层字段并保持选中索引与脚本源码严格对齐
+			const scRaw = await safeReadText(sc, "scripts/manifest.json");
+			if (scRaw.trim()) {
+				try {
+					const parsed = JSON.parse(scRaw) as Record<string, unknown> & { scripts?: ScriptItem[] };
+					const { scripts: rawScripts, ...envelope } = parsed;
+					const list = Array.isArray(rawScripts) ? rawScripts : [];
+					setScriptsEnvelope(Object.keys(envelope).length ? envelope : { version: 1 });
+					setScripts(list);
+					const nextScriptIdx = selectedScriptIdxRef.current < list.length ? selectedScriptIdxRef.current : 0;
+					setSelectedScriptIdx(nextScriptIdx);
+					const targetScript = list[nextScriptIdx];
+					setScriptCode(targetScript ? await safeReadText(sc, `scripts/${targetScript.file}`) : "");
+				} catch {
+					setScriptsEnvelope({ version: 1 });
+					setScripts([]);
+					setSelectedScriptIdx(0);
+					setScriptCode("");
+				}
+			} else {
+				setScriptsEnvelope({ version: 1 });
+				setScripts([]);
+				setSelectedScriptIdx(0);
+				setScriptCode("");
+			}
+
+			// 检查点历史
+			try {
+				const hist = await fetchWorkspaceHistory(wsId);
+				setCheckpoints(hist.checkpoints ?? []);
+			} catch {
+				setCheckpoints([]);
+			}
+		} catch (e) {
+			setError(e instanceof Error ? e.message : String(e));
+		} finally {
+			setLoading(false);
+		}
+	}, [cardPath]);
+
+	useEffect(() => {
+		void loadWorkspace();
+	}, [loadWorkspace]);
+
+	useEffect(() => {
+		if (section !== "export" || !workspaceId) return;
+		let alive = true;
+		void fetchWorkspaceHistory(workspaceId)
+			.then((hist) => {
+				if (alive) setCheckpoints(hist.checkpoints ?? []);
+			})
+			.catch(() => {});
+		return () => {
+			alive = false;
+		};
+	}, [section, workspaceId]);
+
 	useEffect(() => {
 		if (!preview) return;
 		setPreviewEvents([]);
 		const onMessage = (e: MessageEvent) => {
 			const p = (e.data as { liyuanCardPreview?: PreviewEvent } | null)?.liyuanCardPreview;
 			if (!p || p.token !== preview.token || typeof p.message !== "string") return;
-			setPreviewEvents((old) => [...old.slice(-49), { ...p, message: p.message.slice(0, 4000) }]);
+			setPreviewEvents((prev) => [...prev.slice(-39), p]);
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
 	}, [preview]);
-	const frame = useRef<HTMLIFrameElement>(null);
-	const active = useRef(true);
 
-	useEffect(() => {
-		active.current = true;
-		return () => {
-			active.current = false;
-		};
-	}, []);
-
-	const cardPath = cardInfo?.path ?? targetCardPath ?? "";
-	const coverUrl =
-		customCoverUrl ||
-		(status?.changes.cover
-			? `/api/card/authoring/cover?card=${encodeURIComponent(cardPath)}&v=${status.version}`
-			: cardInfo?.hasCover && cardPath
-				? `/api/cards/image?path=${encodeURIComponent(cardPath)}`
-				: null);
-	useEffect(() => { setCoverBroken(false); }, [coverUrl]);
-
-	const operation = <T,>(args: Record<string, unknown>) =>
-		apiPost<T>("/api/card/authoring", { ...args, card: cardPath });
-
-	// 初始化与自动准备创作工程
-	const refreshAll = async () => {
-		if (!cardPath) return;
-		try {
-			let curStatus = await apiGet<CardProjectStatus>(
-				`/api/card/authoring?card=${encodeURIComponent(cardPath)}`,
-				{ bypassCache: true }
-			);
-			if (!curStatus.prepared) {
-				curStatus = await operation<CardProjectStatus>({ action: "prepare" });
-			}
-			const curOutline = await operation<CardOutline>({ action: "outline", full: true });
-			const rawRes = await operation<{ text: string }>({ action: "read", resource: "draft" });
-			let parsed: RawCardData = {};
-			try {
-				const full = JSON.parse(rawRes.text);
-				parsed = (full.data && typeof full.data === "object" ? full.data : full) as RawCardData;
-			} catch {}
-
-			if (active.current) {
-				setStatus(curStatus);
-				setOutline(curOutline);
-				setRawCard(parsed);
-			}
-		} catch (e) {
-			if (active.current) setError(e instanceof Error ? e.message : String(e));
-		}
-	};
-
-	useEffect(() => {
-		let cancelled = false;
-		setCardInfo(null);
-		setStatus(null);
-		setOutline(null);
-		setRawCard(null);
-		setDrafts({});
-		setBuild(null);
-		setError("");
-		setNotice("");
-		setCustomCoverUrl(null);
-		(async () => {
-			try {
-				const infoUrl = targetCardPath ? `/api/card?path=${encodeURIComponent(targetCardPath)}` : "/api/card";
-				const info = await apiGet<CardResponse>(infoUrl, { bypassCache: true });
-				if (!cancelled) setCardInfo(info);
-				let curStatus = await apiGet<CardProjectStatus>(
-					`/api/card/authoring?card=${encodeURIComponent(info.path)}`,
-					{ bypassCache: true }
-				);
-				if (!curStatus.prepared) {
-					curStatus = await apiPost<CardProjectStatus>("/api/card/authoring", {
-						card: info.path,
-						action: "prepare",
-					});
-				}
-				const curOutline = await apiPost<CardOutline>("/api/card/authoring", {
-					card: info.path,
-					action: "outline",
-					full: true,
-				});
-				const rawRes = await apiPost<{ text: string }>("/api/card/authoring", {
-					card: info.path,
-					action: "read",
-					resource: "draft",
-				});
-				let parsed: RawCardData = {};
-				try {
-					const full = JSON.parse(rawRes.text);
-					parsed = (full.data && typeof full.data === "object" ? full.data : full) as RawCardData;
-				} catch {}
-
-				if (!cancelled) {
-					setStatus(curStatus);
-					setOutline(curOutline);
-					setRawCard(parsed);
-				}
-			} catch (e) {
-				if (!cancelled) setError(e instanceof Error ? e.message : String(e));
-			}
-		})();
-		return () => {
-			cancelled = true;
-		};
-	}, [targetCardPath]);
-
-	// 查找某个字段路径对应的 resource
-	const findResource = (pathKey: string): CardResource | undefined => {
-		if (!status) return undefined;
-		return status.resources.find((r) => r.path.join(".") === pathKey || r.path.slice(-1)[0] === pathKey);
-	};
-
-	// 获取当前字段的值（优先本地草稿，其次原数据）
-	const getFieldValue = (resId: string, fallback: string = ""): string => {
-		if (drafts[resId] !== undefined) return drafts[resId];
-		return fallback;
-	};
-
-	// 一次工程操作：忙态、错误、完成后整体刷新
-	const runOp = async (fn: () => Promise<void>) => {
+	const runAct = async (fn: () => Promise<void>, okMsg?: string, opts?: { skipApplied?: boolean }) => {
 		setBusy(true);
 		setError("");
-		setNotice("");
 		try {
 			await fn();
-			setBuild(null);
-			await refreshAll();
+			if (okMsg) showNotice(okMsg);
+			if (!opts?.skipApplied) onApplied();
 		} catch (e) {
 			setError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setBusy(false);
 		}
 	};
-	const setMeta = (key: string, fields: Record<string, unknown>, note = t("已更新")) =>
-		runOp(async () => { await operation({ action: "meta", key, fields }); setNotice(note); });
-	const removeItem = (key: string, restore: boolean) =>
-		runOp(async () => { await operation({ action: restore ? "restore" : "remove", key }); setNotice(restore ? t("已撤销删除") : t("已标记删除，随「应用」生效")); });
-	const assignItem = (key: string, section: string) =>
-		runOp(async () => { await operation({ action: "assign", key, section: section || undefined }); setNotice(t("板块归属已更新")); });
-	const addItem = (kind: "lore" | "greeting" | "regex" | "script", fields: Record<string, unknown>, after?: (item: CardOutlineItem) => void) =>
-		runOp(async () => {
-			const result = await operation<{ item: CardOutlineItem }>({ action: "add", kind, fields });
-			setNotice(t("已新增：{label}", { label: result.item.label || t("未命名") }));
-			after?.(result.item);
-		});
-	// 异步读取某个资源原文并放入草稿
-	const ensureDraft = async (resource: CardResource) => {
-		if (drafts[resource.id] !== undefined) return;
-		try {
-			const res = await operation<{ text: string }>({ action: "read", resource: resource.id });
-			setDrafts((prev) => ({ ...prev, [resource.id]: res.text }));
-		} catch (e) {
-			console.error("读取资源失败", resource.id, e); // i18n-ignore：控制台
-		}
+
+	const saveCardJson = () => {
+		if (!scope) return;
+		const next: CardJsonData = {
+			...cardJson,
+			name: (cardJson.name || "").trim() || t("未命名角色"),
+			tags: tagsInput
+				.split(/[,，]/)
+				.map((s) => s.trim())
+				.filter(Boolean),
+		};
+		return runAct(async () => {
+			await fsWriteFile(scope, "card.json", `${JSON.stringify(next, null, "\t")}\n`);
+			setCardJson(next);
+			apiGetCacheClear("/api/workspaces");
+		}, t("已保存 card.json"));
 	};
 
-	// 保存某个资源
-	const saveResource = async (resource: CardResource, newText: string) => {
-		setBusy(true);
-		setError("");
-		setNotice("");
-		try {
-			const readRes = await operation<{ hash: string }>({ action: "read", resource: resource.id });
-			await operation({
-				action: "write",
-				resource: resource.id,
-				text: newText,
-				version: readRes.hash,
+	const saveSlotFile = (relPath: string) => {
+		if (!scope) return;
+		return runAct(async () => {
+			await fsWriteFile(scope, relPath, fileTexts[relPath] ?? "");
+		}, t("已保存 {file}", { file: relPath }));
+	};
+
+	const selectGreeting = async (file: string) => {
+		if (!scope) return;
+		setSelectedGreetingFile(file);
+		setGreetingContent(await safeReadText(scope, file));
+	};
+
+	const saveGreeting = () => {
+		if (!scope || !selectedGreetingFile) return;
+		return runAct(async () => {
+			await fsWriteFile(scope, selectedGreetingFile, greetingContent);
+		}, t("已保存开场白"));
+	};
+
+	const addGreeting = () => {
+		if (!scope || !overview) return;
+		const idx = overview.files.greetings.length;
+		const nextFile = `greetings/${String(idx).padStart(2, "0")}-alt.md`;
+		return runAct(async () => {
+			await fsWriteFile(scope, nextFile, "");
+			await loadWorkspace(workspaceId);
+			setSelectedGreetingFile(nextFile);
+			setGreetingContent("");
+		}, t("已新增备选开场白"));
+	};
+
+	const deleteGreeting = (file: string) => {
+		if (!scope) return;
+		return runAct(async () => {
+			await fsDelete(scope, file);
+			await loadWorkspace(workspaceId);
+		}, t("已删除备选开场白"));
+	};
+
+	const addLoreEntry = () => {
+		if (!scope) return;
+		const folder = selectedBookFolder || "card";
+		const book = overview?.loreBooks.find((b) => b.folder === folder);
+		const nextIdx = (book?.entries.length ?? 0) + 1;
+		const fileName = `${String(nextIdx).padStart(3, "0")}-new-entry.md`;
+		const relPath = folder === "." ? `lore/${fileName}` : `lore/${folder}/${fileName}`;
+		const stub = `---\nuid: ${nextIdx}\ntitle: ${t("新设定条目")}\nkeys: []\nenabled: true\nconstant: false\norder: 100\nposition: before_char\n---\n\n`;
+		return runAct(async () => {
+			await fsWriteFile(scope, relPath, stub);
+			await loadWorkspace(workspaceId);
+			setSelectedBookFolder(folder);
+			setSelectedLoreFile(relPath);
+			setLoreRev((n) => n + 1);
+		}, t("已新增世界书条目"));
+	};
+
+	const saveLoreBookToSharedLibrary = () => {
+		if (!workspaceId || !selectedBookFolder) return;
+		return runAct(async () => {
+			const res = await saveWorkspaceLoreToLibraryApi({
+				workspaceId,
+				folder: selectedBookFolder,
 			});
-			setNotice(t("已保存：{name}", { name: resource.name }));
-			await refreshAll();
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setBusy(false);
-		}
+			showNotice(t("已另存到共享世界书库 assets/lorebooks/{folder}/（{n} 条）", { folder: res.folder, n: res.entryCount }));
+		});
 	};
 
-	// 检查
-	const handleCheck = async () => {
-		setBusy(true);
-		setError("");
-		setNotice("");
-		try {
-			const result = await operation<CardProjectBuild>({ action: "check" });
-			setBuild(result);
-			if (result.errors.length) {
-				setError(t("检查发现 {n} 处错误", { n: result.errors.length }));
-			} else {
-				setNotice(t("检查通过！正文 {changed} 项，新增 {added}，删除 {removed}，元数据 {meta}{cover}", { changed: result.changed.length, added: result.added.length, removed: result.removed.length, meta: result.meta.length, cover: result.cover ? t("，封面") : "" }));
-			}
-			await refreshAll();
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setBusy(false);
+	const selectUiRule = async (idx: number) => {
+		setSelectedUiIdx(idx);
+		const rule = uiRules[idx];
+		if (!scope || !rule) {
+			setUiTemplateText("");
+			return;
 		}
-	};
-
-	// 应用到角色卡
-	const handleApply = async () => {
-		setBusy(true);
-		setError("");
-		setNotice("");
-		try {
-			let currentBuild = build;
-			if (!currentBuild || !currentBuild.hash) {
-				currentBuild = await operation<CardProjectBuild>({ action: "check" });
-				setBuild(currentBuild);
-			}
-			if (currentBuild.errors.length) {
-				throw new Error(t("请先修复检查错误再应用"));
-			}
-			await operation({ action: "apply", buildHash: currentBuild.hash });
-			apiGetCacheClear("/api/card");
-			// 应用后资源 ID 可能随下标重排：本地草稿缓冲整体作废，按需重新读取
-			setDrafts({});
-			setBuild(null);
-			setCustomCoverUrl(null);
-			setNotice(t("已成功应用到当前角色卡！"));
-			onApplied();
-			await refreshAll();
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	// 撤回应用
-	const handleUndo = async () => {
-		setBusy(true);
-		setError("");
-		setNotice("");
-		try {
-			await operation({ action: "undo" });
-			apiGetCacheClear("/api/card");
-			setDrafts({});
-			setBuild(null);
-			setNotice(t("已撤回上次应用，应用前的稿件已恢复为待修改稿。"));
-			onApplied();
-			await refreshAll();
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	// 触发测试预览
-	const handlePreview = async () => {
-		setBusy(true);
-		setError("");
-		try {
-			const data = await apiPost<CardProjectPreview>("/api/card/authoring/preview", { card: cardPath });
-			const sample = data.greetings[0] || "";
-			const values = data.variables || {};
-			const token = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
-			setPreview({ token, url: cardPreviewUrl(buildCardAuthoringPreview(data, sample, values, token)) });
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	// 自动加载未提交草稿及 05/06/07/08 当前选中项正文，避免重开显示旧底稿或切入板块文本框空白
-	useEffect(() => {
-		if (!status || !cardPath) return;
-		const toLoad: CardResource[] = [];
-		for (const r of status.resources) {
-			if (r.changed && !r.removed) toLoad.push(r);
-		}
-		if (outline) {
-			const allItems = outline.sections.flatMap((s) => s.items);
-			const pushByIds = (ids?: string[]) => {
-				if (!ids) return;
-				for (const id of ids) {
-					const r = status.resources.find((x) => x.id === id && !x.removed);
-					if (r) toLoad.push(r);
-				}
-			};
-			if (activeSec === "05") {
-				const items = outline.sections.find((s) => s.id === "mvu")?.items ?? [];
-				for (const it of items) pushByIds(it.resources);
-			} else if (activeSec === "06") {
-				const uiItems = outline.sections.find((s) => s.id === "ui")?.items ?? [];
-				pushByIds(uiItems[selectedUiIdx]?.resources);
-			} else if (activeSec === "07") {
-				const regexItems = allItems.filter((i) => i.path && i.path[i.path.length - 2] === "regex_scripts" && i.section !== "ui");
-				pushByIds(regexItems[selectedRegexIdx]?.resources);
-			} else if (activeSec === "08") {
-				const scriptItems = outline.sections.find((s) => s.id === "scripts")?.items ?? [];
-				for (const it of scriptItems) pushByIds(it.resources);
-			}
-		}
-		const unique = [...new Map(toLoad.map((r) => [r.id, r])).values()];
-		for (const r of unique) {
-			if (drafts[r.id] === undefined) void ensureDraft(r);
-		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在工程状态/板块/选中项变化时按需拉取缺失草稿
-	}, [status, outline, activeSec, selectedUiIdx, selectedRegexIdx, cardPath]);
-
-	const chSummary = status?.changes;
-	const changedCount =
-		(status?.resources.filter((r) => r.changed && !r.removed).length ?? 0) +
-		(chSummary ? chSummary.added + chSummary.removed + chSummary.meta + (chSummary.cover ? 1 : 0) : 0);
-	const curSectionMeta = SECTIONS.find((s) => s.code === activeSec)!;
-
-	// --------------------------------------------------------------------------
-	// 渲染不同板块的真实编辑表单
-	// --------------------------------------------------------------------------
-
-	// 00 作品设置
-	const renderSection00 = () => {
-		const nameRes = findResource("name");
-		const descRes = findResource("description");
-		const creatorRes = findResource("creator");
-		const verRes = findResource("character_version");
-
-		const curName = getFieldValue(nameRes?.id ?? "", rawCard?.name ?? cardInfo?.name ?? "");
-		const curDesc = getFieldValue(descRes?.id ?? "", rawCard?.description ?? cardInfo?.description ?? "");
-		const curCreator = getFieldValue(creatorRes?.id ?? "", rawCard?.creator ?? "");
-		const curVer = getFieldValue(verRes?.id ?? "", rawCard?.character_version ?? "1.0.0");
-
-		return (
-			<div className="cs-grid-2col">
-				<div className="cs-card">
-					<div className="cs-card-title">
-						{t("封面立绘")}
-					</div>
-					<div className="cs-cover-placeholder">
-						{coverUrl && !coverBroken ? (
-							<img src={coverUrl} alt={t("封面")} className="cs-cover-img" onError={() => setCoverBroken(true)} />
-						) : (
-							<>
-								<span style={{ fontSize: 24 }}>🖼️</span>
-								<span>{t("尚未设置封面")}</span>
-							</>
-						)}
-					</div>
-					<div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>{t("角色卡图片")}</div>
-					<div className="cs-cover-desc">
-						{status?.changes.cover ? t("已选新封面，随「应用」写入角色卡；只换图像，卡数据不动。") : t("选择 PNG 图像后进入创作稿，随「应用」写入（PNG 卡换内嵌图，JSON 卡落侧挂文件）。")}
-					</div>
-					<input
-						ref={fileInputRef}
-						type="file"
-						accept="image/png"
-						style={{ display: "none" }}
-						onChange={(e) => {
-							const file = e.target.files?.[0];
-							e.target.value = "";
-							if (!file) return;
-							const reader = new FileReader();
-							reader.onload = () => {
-								if (typeof reader.result !== "string") return;
-								const base64 = reader.result.split(",")[1] ?? "";
-								void runOp(async () => {
-									await operation({ action: "cover", data: base64 });
-									setCustomCoverUrl(reader.result as string);
-									setNotice(t("新封面已进入创作稿"));
-								});
-							};
-							reader.readAsDataURL(file);
-						}}
-					/>
-					<div style={{ display: "flex", gap: 8 }}>
-						<button
-							type="button"
-							className="cs-btn-ghost"
-							style={{ flex: 1, justifyContent: "center" }}
-							disabled={busy}
-							onClick={() => fileInputRef.current?.click()}
-						>
-							{t("更换封面图片")}
-						</button>
-						{status?.changes.cover && (
-							<button
-								type="button"
-								className="cs-btn-ghost"
-								disabled={busy}
-								onClick={() => void runOp(async () => { await operation({ action: "cover", data: null }); setCustomCoverUrl(null); setNotice(t("已放弃新封面")); })}
-							>
-								{t("撤销")}
-							</button>
-						)}
-					</div>
-				</div>
-
-				<div>
-					<div className="cs-card">
-						<div className="cs-field">
-							<label className="cs-label">{t("卡名")}</label>
-							<input
-								type="text"
-								className="cs-input"
-								value={curName}
-								onChange={(e) => {
-									if (nameRes) setDrafts((d) => ({ ...d, [nameRes.id]: e.target.value }));
-								}}
-								placeholder={t("给角色卡起一个名字")}
-							/>
-						</div>
-						<div className="cs-field">
-							<label className="cs-label">{t("简短介绍")}</label>
-							<textarea
-								className="cs-textarea"
-								value={curDesc}
-								onChange={(e) => {
-									if (descRes) setDrafts((d) => ({ ...d, [descRes.id]: e.target.value }));
-								}}
-								placeholder={t("用一两句话说明这张角色卡是什么。")}
-								rows={4}
-							/>
-						</div>
-						<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-							<div className="cs-field">
-								<label className="cs-label">{t("作者")}</label>
-								<input
-									type="text"
-									className="cs-input"
-									value={curCreator}
-									onChange={(e) => {
-										if (creatorRes) setDrafts((d) => ({ ...d, [creatorRes.id]: e.target.value }));
-									}}
-									placeholder={t("作者名")}
-								/>
-							</div>
-							<div className="cs-field">
-								<label className="cs-label">{t("版本")}</label>
-								<input
-									type="text"
-									className="cs-input"
-									value={curVer}
-									onChange={(e) => {
-										if (verRes) setDrafts((d) => ({ ...d, [verRes.id]: e.target.value }));
-									}}
-									placeholder="1.0.0"
-								/>
-							</div>
-						</div>
-						<div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
-							<button
-								type="button"
-								className="cs-btn-primary"
-								disabled={busy}
-								onClick={async () => {
-									if (nameRes && drafts[nameRes.id] !== undefined) await saveResource(nameRes, drafts[nameRes.id]);
-									if (descRes && drafts[descRes.id] !== undefined) await saveResource(descRes, drafts[descRes.id]);
-									if (creatorRes && drafts[creatorRes.id] !== undefined) await saveResource(creatorRes, drafts[creatorRes.id]);
-									if (verRes && drafts[verRes.id] !== undefined) await saveResource(verRes, drafts[verRes.id]);
-									setNotice(t("基本设置已保存到草稿！"));
-								}}
-							>
-								{t("保存基本设置")}
-							</button>
-						</div>
-					</div>
-
-					</div>
-				</div>
-			);
-		};
-
-		// 01 世界与角色设定 (Personality / Scenario / Mes Example / Creator Notes)
-	const renderSection01 = () => {
-		const persRes = findResource("personality");
-		const scenRes = findResource("scenario");
-		const mesRes = findResource("mes_example");
-		const noteRes = findResource("creator_notes");
-
-		const curPers = getFieldValue(persRes?.id ?? "", rawCard?.personality ?? "");
-		const curScen = getFieldValue(scenRes?.id ?? "", rawCard?.scenario ?? "");
-		const curMes = getFieldValue(mesRes?.id ?? "", rawCard?.mes_example ?? "");
-		const curNote = getFieldValue(noteRes?.id ?? "", rawCard?.creator_notes ?? "");
-
-		return (
-			<div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-				<div className="cs-card">
-					<div className="cs-field">
-						<label className="cs-label">{t("核心设定 (Personality)")}</label>
-						<textarea
-							className="cs-textarea"
-							rows={5}
-							value={curPers}
-							onChange={(e) => {
-								if (persRes) setDrafts((d) => ({ ...d, [persRes.id]: e.target.value }));
-							}}
-							placeholder={t("角色的性情作风，或这张卡的核心设定：世界观、规则系统、力量体系...")}
-						/>
-					</div>
-					<div className="cs-field">
-						<label className="cs-label">{t("世界与处境 (Scenario)")}</label>
-						<textarea
-							className="cs-textarea"
-							rows={4}
-							value={curScen}
-							onChange={(e) => {
-								if (scenRes) setDrafts((d) => ({ ...d, [scenRes.id]: e.target.value }));
-							}}
-							placeholder={t("故事发生的舞台：世界格局、初始处境、互动条件...")}
-						/>
-					</div>
-					<div className="cs-field">
-						<label className="cs-label">{t("对话示范 (Dialogue Examples)")}</label>
-						<textarea
-							className="cs-textarea cs-textarea-code"
-							rows={6}
-							value={curMes}
-							onChange={(e) => {
-								if (mesRes) setDrafts((d) => ({ ...d, [mesRes.id]: e.target.value }));
-							}}
-							placeholder={t("<START>\n{{user}}: 你好\n{{char}}: 很高兴见到你。")}
-						/>
-					</div>
-					<div className="cs-field">
-						<label className="cs-label">{t("作者附注 (Creator Notes)")}</label>
-						<textarea
-							className="cs-textarea"
-							rows={3}
-							value={curNote}
-							onChange={(e) => {
-								if (noteRes) setDrafts((d) => ({ ...d, [noteRes.id]: e.target.value }));
-							}}
-							placeholder={t("写给玩家或作者自己的创作备忘...")}
-						/>
-					</div>
-					<div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
-						<button
-							type="button"
-							className="cs-btn-primary"
-							disabled={busy}
-							onClick={async () => {
-								if (persRes && drafts[persRes.id] !== undefined) await saveResource(persRes, drafts[persRes.id]);
-								if (scenRes && drafts[scenRes.id] !== undefined) await saveResource(scenRes, drafts[scenRes.id]);
-								if (mesRes && drafts[mesRes.id] !== undefined) await saveResource(mesRes, drafts[mesRes.id]);
-								if (noteRes && drafts[noteRes.id] !== undefined) await saveResource(noteRes, drafts[noteRes.id]);
-								setNotice(t("设定已保存！"));
-							}}
-						>
-							{t("保存设定")}
-						</button>
-					</div>
-				</div>
-			</div>
+		setUiTemplateText(
+			rule.templateFile
+				? await safeReadText(scope, `ui/${rule.templateFile}`)
+				: String(rule.replaceString ?? ""),
 		);
 	};
 
-	// 02 世界书与设定集（带搜索检索、分类过滤、条目属性编辑与正文编辑）
-	const renderSection02 = () => {
-		// 条目按草稿视图列出；每条对应一个目录项（元数据、删除、归属都按它寻址）与一个正文资源
-		const rawEntries = rawCard?.character_book?.entries as LoreEntry[] | Record<string, LoreEntry> | undefined;
-		const entryPairs: Array<[string, LoreEntry]> = Array.isArray(rawEntries)
-			? rawEntries.map((e, i): [string, LoreEntry] => [String(i), e])
-			: rawEntries && typeof rawEntries === "object" ? Object.entries(rawEntries) : [];
-		const loreItems = new Map<string, CardOutlineItem>();
-		for (const item of outline?.sections.flatMap((s) => s.items) || []) {
-			const p = item.path;
-			if (p && p.length >= 3 && p[p.length - 3] === "character_book" && p[p.length - 2] === "entries") loreItems.set(p[p.length - 1], item);
+	const saveUiRule = () => {
+		if (!scope || !uiRules[selectedUiIdx]) return;
+		const rule = uiRules[selectedUiIdx]!;
+		return runAct(async () => {
+			const nextRules = uiRules.map((r, i) =>
+				i === selectedUiIdx ? (r.templateFile ? r : { ...r, replaceString: uiTemplateText }) : r,
+			);
+			await fsWriteFile(
+				scope,
+				"ui/rules.json",
+				`${JSON.stringify({ version: 1, ...uiRulesEnvelope, rules: nextRules }, null, "\t")}\n`,
+			);
+			if (rule.templateFile) {
+				await fsWriteFile(scope, `ui/${rule.templateFile}`, uiTemplateText);
+			}
+			setUiRules(nextRules);
+		}, t("已保存状态栏与显示正则"));
+	};
+
+	const selectScript = async (idx: number) => {
+		setSelectedScriptIdx(idx);
+		const sc = scripts[idx];
+		if (!scope || !sc) {
+			setScriptCode("");
+			return;
 		}
-		const rows = entryPairs.map(([key, e], idx) => {
-			const item = loreItems.get(key);
-			const res = item?.resources[0] ? status?.resources.find((r) => r.id === item.resources[0]) : undefined;
-			return { key, e, idx, item, res };
+		setScriptCode(await safeReadText(scope, `scripts/${sc.file}`));
+	};
+
+	const saveScript = () => {
+		if (!scope || !scripts[selectedScriptIdx]) return;
+		const item = scripts[selectedScriptIdx]!;
+		return runAct(async () => {
+			await fsWriteFile(scope, `scripts/${item.file}`, scriptCode);
+			await fsWriteFile(
+				scope,
+				"scripts/manifest.json",
+				`${JSON.stringify({ version: 1, ...scriptsEnvelope, scripts }, null, "\t")}\n`,
+			);
+		}, t("已保存脚本"));
+	};
+
+	const updateWorkspaceMetaField = (patch: { skinEnabled?: boolean }, okMsg: string) => {
+		if (!workspaceId) return;
+		return runAct(async () => {
+			await updateWorkspaceMetaApi(workspaceId, patch);
+			if (patch.skinEnabled !== undefined) setWsSkinEnabled(patch.skinEnabled);
+			apiGetCacheClear("/api/workspaces");
+		}, okMsg);
+	};
+
+	const openLivePreview = async () => {
+		if (!workspaceId) return;
+		const token = `studio-${Date.now().toString(36)}`;
+		setPreview({ url: "", token, loading: true });
+		try {
+			const res = await previewWorkspaceApi(workspaceId);
+			const theme =
+				typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
+					? "dark"
+					: "light";
+			const doc = buildCardAuthoringPreview(
+				res.preview,
+				res.preview.greetings[0] ?? "",
+				res.preview.variables,
+				token,
+				{ theme, viewportWidth: 720 },
+			);
+			setPreview({ url: cardPreviewUrl(doc), token });
+		} catch (e) {
+			setPreview({ url: "", token, error: e instanceof Error ? e.message : String(e) });
+		}
+	};
+
+	const runCheck = () =>
+		runAct(
+			async () => {
+				const res = await checkWorkspaceApi(workspaceId);
+				setCheckResult(res);
+			},
+			undefined,
+			{ skipApplied: true },
+		);
+
+	const runPackToLibrary = () =>
+		runAct(async () => {
+			const res = await packWorkspaceToLibraryApi({
+				workspaceId,
+				format: packFormat,
+				loreMode: packLoreMode,
+				overwriteSource: packOverwrite,
+				fileNameStem: packStem.trim() || undefined,
+			});
+			apiGetCacheClear("/api/library/cards");
+			showNotice(t("已打包写入角色卡库：{path}", { path: res.archiveRelPath }));
 		});
 
-		const filtered = rows.filter(({ e, item }) => {
-			if (loreFilter === "constant" && !e.constant) return false;
-			if (loreFilter === "keyed" && (!e.keys || e.keys.length === 0)) return false;
-			if (loreFilter === "disabled" && e.enabled !== false && !item?.removed) return false;
-			if (!loreSearch.trim()) return true;
-			const q = loreSearch.toLowerCase();
-			return (
-				(e.comment || "").toLowerCase().includes(q) ||
-				(e.content || "").toLowerCase().includes(q) ||
-				(e.keys || []).some((k) => k.toLowerCase().includes(q))
-			);
-		});
-
-		const activeIdx = filtered.some((r) => r.idx === selectedLoreIdx) ? selectedLoreIdx : (filtered[0]?.idx ?? -1);
-		const current = rows[activeIdx];
-		const curContent = current?.res ? getFieldValue(current.res.id, current.e.content || "") : "";
-		const positionOptions = ["before_char", "after_char", "an_top", "an_bottom", "at_depth", "em_top", "em_bottom"];
-		const curPosition = typeof current?.e.extensions?.position === "number" ? positionOptions[current.e.extensions.position] ?? "after_char" : current?.e.position || "after_char";
-		const sectionOptions: Array<[string, string]> = [["", t("默认（按结构判据）")], ["settings", t("作品设置")], ["lore-knowledge", t("世界书·知识")], ["lore-constant", t("世界书·常驻块")], ["rules", t("创作规则")], ["mvu", t("MVU 变量")], ["ejs", "EJS"], ["other", t("其他")]];
-
-		return (
-			<div className="cs-split-pane">
-				<div className="cs-split-list">
-					<div className="cs-split-list-header">
-						<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-							<span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
-								{t("设定条目 ({n})", { n: rows.length })}
-							</span>
-							<button
-								type="button"
-								className="cs-btn-ghost"
-								style={{ padding: "3px 10px" }}
-								disabled={busy}
-								onClick={() => void addItem("lore", { comment: t("新条目") }, () => { setLoreFilter("all"); setLoreSearch(""); setSelectedLoreIdx(rows.length); })}
-							>
-								{t("＋ 新增条目")}
-							</button>
-						</div>
-						<input
-							type="text"
-							className="cs-search-input"
-							placeholder={t("搜索条目名 / 关键词 / 正文...")}
-							value={loreSearch}
-							onChange={(e) => setLoreSearch(e.target.value)}
-						/>
-						<div className="cs-filter-row">
-							{([["all", t("全部 ({n})", { n: rows.length })], ["constant", t("常驻")], ["keyed", t("关键词")], ["disabled", t("停用/待删")]] as const).map(([id, label]) => (
-								<button key={id} type="button" className={`cs-pill-btn ${loreFilter === id ? "is-active" : ""}`} onClick={() => setLoreFilter(id)}>
-									{label}
-								</button>
-							))}
-						</div>
-					</div>
-
-					<div className="cs-split-list-items">
-						{filtered.map(({ e, idx, item, res }) => (
-							<div
-								key={idx}
-								className={`cs-split-item ${idx === activeIdx ? "is-active" : ""}`}
-								style={item?.removed ? { opacity: 0.5, textDecoration: "line-through" } : undefined}
-								onClick={() => {
-									setSelectedLoreIdx(idx);
-									if (res) ensureDraft(res);
-								}}
-							>
-								<div className="cs-split-item-row">
-									<span className="cs-split-item-title">{e.comment || t("条目 #{n}", { n: idx + 1 })}</span>
-									{item?.addition && <span className="cs-badge cs-badge-green">{t("新增")}</span>}
-									{item?.removed && <span className="cs-badge cs-badge-gray">{t("待删")}</span>}
-									{res?.changed && !item?.addition && <span className="cs-badge cs-badge-gold">{t("已改")}</span>}
-								</div>
-								<div className="cs-split-item-meta">
-									<span>{t("{n} 字", { n: (e.content || "").length })}</span>
-									{e.constant && <span className="cs-badge cs-badge-green">{t("常驻")}</span>}
-									{e.keys && e.keys.length > 0 && <span>{t("{n} 词", { n: e.keys.length })}</span>}
-									{e.enabled === false && <span style={{ color: "var(--text-faint)" }}>{t("停用")}</span>}
-									{item?.declared && <span style={{ color: "var(--text-faint)" }}>{t("已归位")}</span>}
-								</div>
-							</div>
-						))}
-					</div>
-				</div>
-
-				<div className="cs-split-detail">
-					{current && current.item ? (
-						<>
-							<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-								<div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-									{current.e.comment || t("条目 #{n}", { n: activeIdx + 1 })}
-								</div>
-								<div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-									<button
-										type="button"
-										className={`cs-toggle-btn ${current.e.constant ? "is-on" : ""}`}
-										disabled={busy}
-										onClick={() => void setMeta(current.item!.key, { constant: !current.e.constant }, current.e.constant ? t("已切换为关键词触发") : t("已切换为常驻注入（蓝灯）"))}
-									>
-										{current.e.constant ? t("常驻注入 (开)") : t("关键词触发")}
-									</button>
-									<button
-										type="button"
-										className={`cs-toggle-btn ${current.e.enabled !== false ? "is-on" : ""}`}
-										disabled={busy}
-										onClick={() => void setMeta(current.item!.key, { enabled: current.e.enabled === false }, current.e.enabled === false ? t("条目已启用") : t("条目已停用"))}
-									>
-										{current.e.enabled !== false ? t("已启用") : t("已停用")}
-									</button>
-									<button
-										type="button"
-										className="cs-btn-ghost"
-										disabled={busy}
-										onClick={() => void removeItem(current.item!.key, Boolean(current.item!.removed))}
-									>
-										{current.item.removed ? t("撤销删除") : t("删除条目")}
-									</button>
-								</div>
-							</div>
-
-							<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-								<div className="cs-field">
-									<label className="cs-label">{t("条目备注 / 名称")}</label>
-									<input
-										type="text"
-										className="cs-input"
-										defaultValue={current.e.comment || ""}
-										key={`comment-${current.key}-${current.e.comment}`}
-										onBlur={(e) => { if (e.target.value !== (current.e.comment || "")) void setMeta(current.item!.key, { comment: e.target.value }, t("条目名称已更新")); }}
-										placeholder={t("例如：世界观、境界划分、角色关系")}
-									/>
-								</div>
-								<div className="cs-field">
-									<label className="cs-label">{t("触发关键词 (逗号分隔)")}</label>
-									<input
-										type="text"
-										className="cs-input"
-										defaultValue={(current.e.keys || []).join(", ")}
-										key={`keys-${current.key}-${(current.e.keys || []).join(",")}`}
-										onBlur={(e) => {
-											const keys = e.target.value.split(/[,，]/).map((k) => k.trim()).filter(Boolean);
-											if (keys.join("") !== (current.e.keys || []).join("")) void setMeta(current.item!.key, { keys }, t("关键词已更新"));
-										}}
-										placeholder={t("常驻条目无需填写")}
-									/>
-								</div>
-							</div>
-							<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
-								<div className="cs-field">
-									<label className="cs-label">{t("插入位置")}</label>
-									<select
-										className="cs-input"
-										value={curPosition}
-										disabled={busy}
-										onChange={(e) => void setMeta(current.item!.key, { position: e.target.value }, t("插入位置已更新"))}
-									>
-										{positionOptions.map((p) => <option key={p} value={p}>{p}</option>)}
-									</select>
-								</div>
-								<div className="cs-field">
-									<label className="cs-label">{t("深度 / 顺序")}</label>
-									<div style={{ display: "flex", gap: 6 }}>
-										<input
-											type="number"
-											className="cs-input"
-											key={`depth-${current.key}-${current.e.extensions?.depth}`}
-											defaultValue={current.e.extensions?.depth ?? 4}
-											disabled={curPosition !== "at_depth"}
-											onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v) && v !== (current.e.extensions?.depth ?? 4)) void setMeta(current.item!.key, { depth: v }, t("深度已更新")); }}
-										/>
-										<input
-											type="number"
-											className="cs-input"
-											key={`order-${current.key}-${current.e.insertion_order}`}
-											defaultValue={current.e.insertion_order ?? 100}
-											onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v) && v !== (current.e.insertion_order ?? 100)) void setMeta(current.item!.key, { insertion_order: v }, t("顺序已更新")); }}
-										/>
-									</div>
-								</div>
-								<div className="cs-field">
-									<label className="cs-label">{t("板块归属")}{current.item.declared ? t("（已声明）") : ""}</label>
-									<select
-										className="cs-input"
-										value={current.item.declared ? current.item.section : ""}
-										disabled={busy}
-										onChange={(e) => void assignItem(current.item!.key, e.target.value)}
-									>
-										{sectionOptions.map(([id, label]) => <option key={id} value={id}>{label}{id === "" ? `：${current.item!.defaultSection}` : ""}</option>)}
-									</select>
-								</div>
-							</div>
-
-							<div className="cs-field" style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-								<div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
-									<label className="cs-label">{t("设定正文")}</label>
-									<span style={{ fontSize: 11, color: "var(--text-faint)" }}>
-										{t("{chars} 字 · {lines} 行", { chars: curContent.length, lines: curContent.split("\n").length })}
-									</span>
-								</div>
-								<textarea
-									className="cs-textarea cs-textarea-code"
-									style={{ flex: 1, minHeight: 340 }}
-									value={curContent}
-									onChange={(e) => {
-										if (current.res) setDrafts((d) => ({ ...d, [current.res!.id]: e.target.value }));
-									}}
-									placeholder={t("在此编写详细设定正文...")}
-								/>
-							</div>
-
-							<div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-								<button
-									type="button"
-									className="cs-btn-primary"
-									disabled={busy || !current.res || drafts[current.res.id] === undefined}
-									onClick={async () => {
-										if (current.res && drafts[current.res.id] !== undefined) await saveResource(current.res, drafts[current.res.id]);
-									}}
-								>
-									{t("保存正文")}
-								</button>
-							</div>
-						</>
-					) : (
-						<div style={{ color: "var(--text-faint)", padding: 40, textAlign: "center" }}>
-							{rows.length ? t("没有匹配的条目，请调整筛选条件。") : t("这张卡还没有世界书条目，点「新增条目」开始。")}
-						</div>
-					)}
-				</div>
-			</div>
+	const runDownloadExport = () =>
+		runAct(
+			async () => {
+				await downloadPackedWorkspace({
+					workspaceId,
+					format: packFormat,
+					loreMode: packLoreMode,
+					fallbackName: packStem.trim() || cardJson.name || "card",
+				});
+			},
+			t("已开始下载导出文件"),
+			{ skipApplied: true },
 		);
-	};
 
-	// 03 创作与系统规则
-	const renderSection03 = () => {
-		const sysRes = findResource("system_prompt");
-		const postRes = findResource("post_history_instructions");
-		const curSys = getFieldValue(sysRes?.id ?? "", rawCard?.system_prompt ?? "");
-		const curPost = getFieldValue(postRes?.id ?? "", rawCard?.post_history_instructions ?? "");
-
-		return (
-			<div className="cs-card" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-				<div className="cs-field">
-					<label className="cs-label">{t("卡内系统提示 (System Prompt)")}</label>
-					<div style={{ fontSize: 11, color: "var(--text-faint)", marginBottom: 4 }}>
-						{t("注入在模型上下文最顶层的系统角色提示词。")}
-					</div>
-					<textarea
-						className="cs-textarea cs-textarea-code"
-						rows={8}
-						value={curSys}
-						onChange={(e) => {
-							if (sysRes) setDrafts((d) => ({ ...d, [sysRes.id]: e.target.value }));
-						}}
-						placeholder={t("设定世界规则、演出准则与格式限制...")}
-					/>
-				</div>
-
-				<div className="cs-field">
-					<label className="cs-label">{t("卡内末端提示 (Post History Instructions)")}</label>
-					<div style={{ fontSize: 11, color: "var(--text-faint)", marginBottom: 4 }}>
-						{t("注入在历史聊天记录最末尾的强化指示（常用于输出格式约束）。")}
-					</div>
-					<textarea
-						className="cs-textarea cs-textarea-code"
-						rows={5}
-						value={curPost}
-						onChange={(e) => {
-							if (postRes) setDrafts((d) => ({ ...d, [postRes.id]: e.target.value }));
-						}}
-						placeholder={t("在生成前最后提醒模型的关键要点...")}
-					/>
-				</div>
-
-				<div style={{ display: "flex", justifyContent: "flex-end" }}>
-					<button
-						type="button"
-						className="cs-btn-primary"
-						disabled={busy}
-						onClick={async () => {
-							if (sysRes && drafts[sysRes.id] !== undefined) await saveResource(sysRes, drafts[sysRes.id]);
-							if (postRes && drafts[postRes.id] !== undefined) await saveResource(postRes, drafts[postRes.id]);
-							setNotice(t("创作规则已保存！"));
-						}}
-					>
-						{t("保存规则配置")}
-					</button>
-				</div>
-			</div>
+	const runDownloadArchive = () =>
+		runAct(
+			async () => {
+				await downloadWorkspaceArchive(workspaceId, {
+					includeHistory: archiveIncludeHistory,
+					fallbackName: cardJson.name || workspaceId,
+				});
+			},
+			t("已开始下载整工作区压缩包"),
+			{ skipApplied: true },
 		);
-	};
 
-	// 04 开场白与分支故事
-	const renderSection04 = () => {
-		// 默认开场 ＋ 备选 ＋ 群聊开场：全部来自资源清单，顺序与卡内一致；备选/群聊可增删
-		const greetingResources = status?.resources.filter((r) => r.kind === "greeting") || [];
-		const greetingItems = new Map<string, CardOutlineItem>();
-		for (const item of outline?.sections.find((s) => s.id === "greetings")?.items || []) if (item.resources[0]) greetingItems.set(item.resources[0], item);
-		const idx = Math.min(selectedGreetingIdx, Math.max(0, greetingResources.length - 1));
-		const curGreetingRes = greetingResources[idx];
-		const curItem = curGreetingRes ? greetingItems.get(curGreetingRes.id) : undefined;
-		const fallback = (r: CardResource | undefined) => {
-			if (!r) return "";
-			const last = r.path[r.path.length - 1];
-			if (last === "first_mes") return rawCard?.first_mes || "";
-			const list = r.path[r.path.length - 2] === "group_only_greetings" ? (rawCard as { group_only_greetings?: string[] }).group_only_greetings : rawCard?.alternate_greetings;
-			return list?.[Number(last)] || "";
-		};
-		const curGreetingText = curGreetingRes ? getFieldValue(curGreetingRes.id, fallback(curGreetingRes)) : "";
+	const runRestoreCheckpoint = (cpId: string, scope: "card" | "all") =>
+		runAct(async () => {
+			await restoreWorkspaceHistoryApi(workspaceId, cpId, { scope });
+			await loadWorkspace(workspaceId);
+		}, scope === "card" ? t("已仅恢复设定与界面（正文不受影响）") : t("已恢复全部工作区文件"));
 
-		return (
-			<div className="cs-card">
-				<div className="cs-tabs" style={{ flexWrap: "wrap", alignItems: "center" }}>
-					{greetingResources.map((r, i) => {
-						const item = greetingItems.get(r.id);
-						return (
-							<button
-								key={r.id}
-								type="button"
-								className={`cs-tab ${idx === i ? "is-active" : ""}`}
-								style={item?.removed ? { textDecoration: "line-through", opacity: 0.6 } : undefined}
-								onClick={() => {
-									setSelectedGreetingIdx(i);
-									ensureDraft(r);
-								}}
-							>
-								{r.name}{item?.addition ? t(" ·新") : ""}{r.changed && !item?.addition ? t(" ·改") : ""}
-							</button>
-						);
-					})}
-					<button type="button" className="cs-btn-ghost" style={{ padding: "3px 10px" }} disabled={busy}
-						onClick={() => void addItem("greeting", {}, () => setSelectedGreetingIdx(greetingResources.length))}>
-						{t("＋ 备选开场")}
-					</button>
-					<button type="button" className="cs-btn-ghost" style={{ padding: "3px 10px" }} disabled={busy}
-						onClick={() => void addItem("greeting", { group: true }, () => setSelectedGreetingIdx(greetingResources.length))}>
-						{t("＋ 群聊开场")}
-					</button>
-				</div>
-
-				<div className="cs-field">
-					<div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6, gap: 8 }}>
-						<label className="cs-label">{t("{name} 正文", { name: curGreetingRes?.name ?? t("开场白") })}</label>
-						<span style={{ fontSize: 11, color: "var(--text-faint)" }}>{t("{n} 字", { n: curGreetingText.length })}</span>
-					</div>
-					<textarea
-						className="cs-textarea cs-textarea-code"
-						rows={14}
-						value={curGreetingText}
-						disabled={!curGreetingRes || Boolean(curItem?.removed)}
-						onChange={(e) => {
-							if (curGreetingRes) setDrafts((d) => ({ ...d, [curGreetingRes.id]: e.target.value }));
-						}}
-						placeholder={t("输入故事开篇第一条发言...")}
-					/>
-				</div>
-
-				<div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 14 }}>
-					{curItem?.path && (
-						<button type="button" className="cs-btn-ghost" disabled={busy} onClick={() => void removeItem(curItem.key, Boolean(curItem.removed))}>
-							{curItem.removed ? t("撤销删除") : t("删除这条开场")}
-						</button>
-					)}
-					<button
-						type="button"
-						className="cs-btn-primary"
-						disabled={busy || !curGreetingRes || drafts[curGreetingRes.id] === undefined}
-						onClick={async () => {
-							if (curGreetingRes && drafts[curGreetingRes.id] !== undefined) {
-								await saveResource(curGreetingRes, drafts[curGreetingRes.id]);
-								setNotice(t("开场白已保存"));
-							}
-						}}
-					>
-						{t("保存当前开场白")}
-					</button>
-				</div>
-			</div>
-		);
-	};
-
-	// 05 MVU 变量系统
-	const renderSection05 = () => {
-		const mvuItems = outline?.sections.find((s) => s.id === "mvu")?.items || [];
-		return (
-			<div className="cs-card">
-				<div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)", marginBottom: 12 }}>
-					{t("MVU 变量资产清单 ({n})", { n: mvuItems.length })}
-				</div>
-				{mvuItems.length === 0 ? (
-					<div style={{ color: "var(--text-faint)", padding: 24, textAlign: "center" }}>
-						{t("当前角色卡未检测到独立的 MVU 变量声明。")}
-					</div>
-				) : (
-					<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-						{mvuItems.map((item) => {
-							const res = status?.resources.find((r) => item.resources.includes(r.id));
-							const text = res ? getFieldValue(res.id, "") : "";
-							return (
-								<div
-									key={item.key}
-									style={{
-										padding: 14,
-										background: "var(--surface-dim)",
-										border: "1px solid var(--hairline-strong)",
-										borderRadius: "var(--radius-s)",
-									}}
-								>
-									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-										<div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
-											{item.label}
-										</div>
-										<span className="cs-badge cs-badge-green">{t("已挂载")}</span>
-									</div>
-									{res ? (
-										<div>
-											<textarea
-												className="cs-textarea cs-textarea-code"
-												rows={6}
-												value={text}
-												onFocus={() => ensureDraft(res)}
-												onChange={(e) => setDrafts((d) => ({ ...d, [res.id]: e.target.value }))}
-											/>
-											<div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
-												<button
-													type="button"
-													className="cs-btn-primary"
-													disabled={busy}
-													onClick={() => saveResource(res, drafts[res.id] ?? "")}
-												>
-													{t("保存规则内容")}
-												</button>
-											</div>
-										</div>
-									) : (
-										<div style={{ fontSize: 11, color: "var(--text-faint)" }}>
-											{t("键数：{keys} · 命名空间：{ns}", { keys: String(item.facts.keys || 0), ns: String(item.facts.namespace || "tavern_helper") })}
-										</div>
-									)}
-								</div>
-							);
-						})}
-					</div>
-				)}
-			</div>
-		);
-	};
-
-	// 06 状态栏与卡面组件（带真实 HTML/CSS 模板编辑与预览）
-	const renderSection06 = () => {
-		// 界面 ＝ 显示正则里带 HTML 的模板；页面脚本 ＝ tavern_helper.scripts。两种都可增删、改元数据、编辑源码
-		const uiItems = outline?.sections.find((s) => s.id === "ui")?.items || [];
-		const scriptItems = outline?.sections.find((s) => s.id === "scripts")?.items || [];
-		const list: Array<{ item: CardOutlineItem; kind: "ui" | "script" }> = [
-			...uiItems.map((item) => ({ item, kind: "ui" as const })),
-			...scriptItems.map((item) => ({ item, kind: "script" as const })),
-		];
-		const cur = list[selectedUiIdx];
-		const codeResId = cur?.kind === "ui" ? cur.item.resources[1] || cur.item.resources[0] : cur?.item.resources[0];
-		const codeRes = status?.resources.find((r) => r.id === codeResId);
-		const curCode = codeRes ? getFieldValue(codeRes.id, "") : "";
-		const patternRes = cur?.kind === "ui" && cur.item.resources.length > 1 ? status?.resources.find((r) => r.id === cur.item.resources[0]) : undefined;
-		const curPattern = patternRes ? getFieldValue(patternRes.id, "") : "";
-
-		return (
-			<div className="cs-split-pane">
-				<div className="cs-split-list">
-					<div className="cs-split-list-header">
-						<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-							<span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
-								{t("界面组件 ({ui}) · 页面脚本 ({scripts})", { ui: uiItems.length, scripts: scriptItems.length })}
-							</span>
-							<div style={{ display: "flex", gap: 6 }}>
-								<button type="button" className="cs-btn-ghost" style={{ padding: "3px 8px" }} disabled={busy}
-									onClick={() => void addItem("regex", { scriptName: t("新界面"), placement: [2], markdownOnly: true }, () => setSelectedUiIdx(uiItems.length))}>
-									{t("＋ 界面")}
-								</button>
-								<button type="button" className="cs-btn-ghost" style={{ padding: "3px 8px" }} disabled={busy}
-									onClick={() => void addItem("script", { name: t("新脚本") }, () => setSelectedUiIdx(list.length))}>
-									{t("＋ 脚本")}
-								</button>
-							</div>
-						</div>
-					</div>
-					<div className="cs-split-list-items">
-						{list.map(({ item, kind }, idx) => (
-							<div
-								key={item.key}
-								className={`cs-split-item ${idx === selectedUiIdx ? "is-active" : ""}`}
-								style={item.removed ? { opacity: 0.5, textDecoration: "line-through" } : undefined}
-								onClick={() => {
-									setSelectedUiIdx(idx);
-									const id = kind === "ui" ? item.resources[1] || item.resources[0] : item.resources[0];
-									const res = status?.resources.find((r) => r.id === id);
-									if (res) ensureDraft(res);
-									const pat = kind === "ui" && item.resources.length > 1 ? status?.resources.find((r) => r.id === item.resources[0]) : undefined;
-									if (pat) ensureDraft(pat);
-								}}
-							>
-								<div className="cs-split-item-row">
-									<span className="cs-split-item-title">{item.label || (kind === "ui" ? t("未命名界面") : t("未命名脚本"))}</span>
-									{item.addition && <span className="cs-badge cs-badge-green">{t("新增")}</span>}
-									{item.removed && <span className="cs-badge cs-badge-gray">{t("待删")}</span>}
-								</div>
-								<div className="cs-split-item-meta">
-									<span>{kind === "ui" ? t("界面") : t("脚本")}</span>
-									<span>{t("{n} 字节", { n: item.size })}</span>
-									{item.facts.placeholder && <span className="cs-badge cs-badge-gold">{t("状态栏挂载点")}</span>}
-									{item.facts.importOnly && <span>{t("仅远程 import")}</span>}
-									{!item.enabled && <span style={{ color: "var(--text-faint)" }}>{t("停用")}</span>}
-								</div>
-							</div>
-						))}
-						{list.length === 0 && (
-							<div style={{ color: "var(--text-faint)", padding: 16, fontSize: 12 }}>
-								{t("这张卡没有界面组件或页面脚本。")}
-							</div>
-						)}
-					</div>
-				</div>
-
-				<div className="cs-split-detail">
-					{cur && codeRes ? (
-						<>
-							<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-								<div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>
-									{cur.item.label || t("未命名")}
-								</div>
-								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-									<button
-										type="button"
-										className={`cs-toggle-btn ${cur.item.enabled ? "is-on" : ""}`}
-										disabled={busy}
-										onClick={() => void setMeta(cur.item.key, cur.kind === "ui" ? { disabled: cur.item.enabled } : { enabled: !cur.item.enabled }, cur.item.enabled ? t("已停用") : t("已启用"))}
-									>
-										{cur.item.enabled ? t("已启用") : t("已停用")}
-									</button>
-									<button type="button" className="cs-btn-ghost" disabled={busy} onClick={() => void removeItem(cur.item.key, Boolean(cur.item.removed))}>
-										{cur.item.removed ? t("撤销删除") : t("删除")}
-									</button>
-									<button type="button" className="cs-btn-ghost" onClick={handlePreview} disabled={busy}>
-										{t("实时运行预览")}
-									</button>
-								</div>
-							</div>
-
-							<div style={{ display: "grid", gridTemplateColumns: cur.kind === "ui" ? "1fr 1fr" : "1fr", gap: 12 }}>
-								<div className="cs-field">
-									<label className="cs-label">{t("名称")}</label>
-									<input
-										type="text"
-										className="cs-input"
-										key={`name-${cur.item.key}-${cur.item.label}`}
-										defaultValue={cur.item.label}
-										onBlur={(e) => { if (e.target.value !== cur.item.label) void setMeta(cur.item.key, cur.kind === "ui" ? { scriptName: e.target.value } : { name: e.target.value }, t("名称已更新")); }}
-									/>
-								</div>
-								{cur.kind === "ui" && patternRes && (
-									<div className="cs-field">
-										<label className="cs-label">{t("挂载标签 / 匹配正则")}</label>
-										<input
-											type="text"
-											className="cs-input"
-											value={curPattern}
-											onFocus={() => ensureDraft(patternRes)}
-											onChange={(e) => setDrafts((d) => ({ ...d, [patternRes.id]: e.target.value }))}
-											placeholder="<StatusBar/>"
-										/>
-									</div>
-								)}
-							</div>
-
-							<div className="cs-field">
-								<div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
-									<label className="cs-label">{cur.kind === "ui" ? t("HTML / CSS 渲染模板源码") : t("页面脚本源码")}</label>
-									<span style={{ fontSize: 11, color: "var(--text-faint)" }}>
-										{t("{bytes} 字节 · {lines} 行", { bytes: curCode.length, lines: curCode.split("\n").length })}
-									</span>
-								</div>
-								<textarea
-									className="cs-textarea cs-textarea-code"
-									style={{ flex: 1, minHeight: 360 }}
-									value={curCode}
-									onFocus={() => ensureDraft(codeRes)}
-									onChange={(e) => setDrafts((d) => ({ ...d, [codeRes.id]: e.target.value }))}
-									placeholder={cur.kind === "ui" ? t("<div>状态栏 HTML 模板</div>") : t("// 页面脚本")}
-								/>
-							</div>
-
-							<div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-								<button
-									type="button"
-									className="cs-btn-primary"
-									disabled={busy || (drafts[codeRes.id] === undefined && (!patternRes || drafts[patternRes.id] === undefined))}
-									onClick={async () => {
-										if (patternRes && drafts[patternRes.id] !== undefined) await saveResource(patternRes, drafts[patternRes.id]);
-										if (drafts[codeRes.id] !== undefined) await saveResource(codeRes, drafts[codeRes.id]);
-									}}
-								>
-									{t("保存源码")}
-								</button>
-							</div>
-						</>
-					) : (
-						<div style={{ color: "var(--text-faint)", padding: 40, textAlign: "center" }}>
-							{t("请从左侧选择界面组件或页面脚本。")}
-						</div>
-					)}
-				</div>
-			</div>
-		);
-	};
-
-	// 07 消息前端与显示正则（可查看并修改 find 与 replace 模板）
-	const renderSection07 = () => {
-		// 文本正则 ＝ 送模侧/裁剪/纯文本替换（prompt-regex）＋ 梨园不消费的其他 placement（other）。界面正则在 06。
-		const all = outline?.sections.flatMap((s) => s.items) || [];
-		const regexItems = all.filter((i) => i.path && i.path[i.path.length - 2] === "regex_scripts" && i.section !== "ui");
-		const curItem = regexItems[selectedRegexIdx];
-		const patternRes = status?.resources.find((r) => curItem?.resources[0] === r.id);
-		const templateRes = status?.resources.find((r) => curItem?.resources[1] === r.id);
-		const curFind = patternRes ? getFieldValue(patternRes.id, "") : "";
-		const curReplace = templateRes ? getFieldValue(templateRes.id, "") : "";
-		const placement = String(curItem?.facts.placement ?? "");
-
-		return (
-			<div className="cs-split-pane">
-				<div className="cs-split-list">
-					<div className="cs-split-list-header">
-						<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-							<span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
-								{t("文本正则 ({n})", { n: regexItems.length })}
-							</span>
-							<button type="button" className="cs-btn-ghost" style={{ padding: "3px 10px" }} disabled={busy}
-								onClick={() => void addItem("regex", { scriptName: t("新正则"), placement: [2], markdownOnly: false, promptOnly: true }, () => setSelectedRegexIdx(regexItems.length))}>
-								{t("＋ 新增正则")}
-							</button>
-						</div>
-					</div>
-					<div className="cs-split-list-items">
-						{regexItems.map((item, idx) => (
-							<div
-								key={item.key}
-								className={`cs-split-item ${idx === selectedRegexIdx ? "is-active" : ""}`}
-								style={item.removed ? { opacity: 0.5, textDecoration: "line-through" } : undefined}
-								onClick={() => {
-									setSelectedRegexIdx(idx);
-									for (const id of item.resources) {
-										const res = status?.resources.find((r) => r.id === id);
-										if (res) ensureDraft(res);
-									}
-								}}
-							>
-								<div className="cs-split-item-row">
-									<span className="cs-split-item-title">{item.label || t("未命名正则")}</span>
-									{item.addition && <span className="cs-badge cs-badge-green">{t("新增")}</span>}
-									{item.removed && <span className="cs-badge cs-badge-gray">{t("待删")}</span>}
-								</div>
-								<div className="cs-split-item-meta">
-									<span>{item.enabled ? t("生效") : t("停用")}</span>
-									<span>{item.facts.promptOnly ? t("送模") : item.facts.markdownOnly ? t("仅显示") : t("两侧")}</span>
-									{item.section === "other" && <span style={{ color: "var(--text-faint)" }}>{t("placement {p} · 梨园未消费", { p: String(item.facts.placement) })}</span>}
-								</div>
-							</div>
-						))}
-						{regexItems.length === 0 && (
-							<div style={{ color: "var(--text-faint)", padding: 16, fontSize: 12 }}>{t("这张卡没有文本正则。")}</div>
-						)}
-					</div>
-				</div>
-
-				<div className="cs-split-detail">
-					{curItem ? (
-						<>
-							<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-								<div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>{curItem.label || t("未命名正则")}</div>
-								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-									<button type="button" className={`cs-toggle-btn ${curItem.enabled ? "is-on" : ""}`} disabled={busy}
-										onClick={() => void setMeta(curItem.key, { disabled: curItem.enabled }, curItem.enabled ? t("已停用") : t("已启用"))}>
-										{curItem.enabled ? t("已启用") : t("已停用")}
-									</button>
-									<button type="button" className={`cs-toggle-btn ${curItem.facts.promptOnly ? "is-on" : ""}`} disabled={busy}
-										onClick={() => void setMeta(curItem.key, { promptOnly: !curItem.facts.promptOnly }, t("送模侧开关已更新"))}>
-										{t("送模侧")}
-									</button>
-									<button type="button" className={`cs-toggle-btn ${curItem.facts.markdownOnly ? "is-on" : ""}`} disabled={busy}
-										onClick={() => void setMeta(curItem.key, { markdownOnly: !curItem.facts.markdownOnly }, t("显示侧开关已更新"))}>
-										{t("显示侧")}
-									</button>
-									<button type="button" className="cs-btn-ghost" disabled={busy} onClick={() => void removeItem(curItem.key, Boolean(curItem.removed))}>
-										{curItem.removed ? t("撤销删除") : t("删除")}
-									</button>
-								</div>
-							</div>
-							<div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-								<div className="cs-field">
-									<label className="cs-label">{t("名称")}</label>
-									<input type="text" className="cs-input" key={`rname-${curItem.key}-${curItem.label}`} defaultValue={curItem.label}
-										onBlur={(e) => { if (e.target.value !== curItem.label) void setMeta(curItem.key, { scriptName: e.target.value }, t("名称已更新")); }} />
-								</div>
-								<div className="cs-field">
-									<label className="cs-label">{t("placement（酒馆枚举，逗号分隔）")}</label>
-									<input type="text" className="cs-input" key={`pl-${curItem.key}-${placement}`} defaultValue={placement}
-										onBlur={(e) => {
-											const next = e.target.value.split(/[,，\s]+/).filter(Boolean).map(Number).filter((n) => Number.isInteger(n));
-											if (next.join(",") !== placement) void setMeta(curItem.key, { placement: next }, t("placement 已更新"));
-										}} />
-								</div>
-							</div>
-							<div className="cs-field">
-								<label className="cs-label">{t("匹配表达式 (Find Regex)")}</label>
-								<textarea className="cs-textarea cs-textarea-code" rows={3} value={curFind}
-									onChange={(e) => { if (patternRes) setDrafts((d) => ({ ...d, [patternRes.id]: e.target.value })); }} />
-							</div>
-							<div className="cs-field" style={{ flex: 1 }}>
-								<label className="cs-label">{t("替换内容 / 模板 (Replace String)")}</label>
-								<textarea className="cs-textarea cs-textarea-code" style={{ minHeight: 220 }} value={curReplace}
-									onChange={(e) => { if (templateRes) setDrafts((d) => ({ ...d, [templateRes.id]: e.target.value })); }} />
-							</div>
-							<div style={{ display: "flex", justifyContent: "flex-end" }}>
-								<button
-									type="button"
-									className="cs-btn-primary"
-									disabled={busy || ((!patternRes || drafts[patternRes.id] === undefined) && (!templateRes || drafts[templateRes.id] === undefined))}
-									onClick={async () => {
-										if (patternRes && drafts[patternRes.id] !== undefined) await saveResource(patternRes, drafts[patternRes.id]);
-										if (templateRes && drafts[templateRes.id] !== undefined) await saveResource(templateRes, drafts[templateRes.id]);
-										setNotice(t("正则规则已保存"));
-									}}
-								>
-									{t("保存此正则规则")}
-								</button>
-							</div>
-						</>
-					) : (
-						<div style={{ color: "var(--text-faint)", padding: 40, textAlign: "center" }}>{t("请选择要编辑的正则表达式。")}</div>
-					)}
-				</div>
-			</div>
-		);
-	};
-
-	// 08 EJS 动态模板
-	const renderSection08 = () => {
-		const ejsItems = outline?.sections.find((s) => s.id === "ejs")?.items || [];
-		return (
-			<div className="cs-card">
-				<div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)", marginBottom: 12 }}>
-					{t("EJS 动态分支条目 ({n})", { n: ejsItems.length })}
-				</div>
-				{ejsItems.length === 0 ? (
-					<div style={{ color: "var(--text-faint)", padding: 24, textAlign: "center" }}>
-						{t("当前角色卡未使用 EJS 条件分支模板。")}
-					</div>
-				) : (
-					<div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-						{ejsItems.map((item) => {
-							const res = status?.resources.find((r) => item.resources.includes(r.id));
-							const text = res ? getFieldValue(res.id, "") : "";
-							return (
-								<div
-									key={item.key}
-									style={{
-										padding: 14,
-										background: "var(--surface-dim)",
-										border: "1px solid var(--hairline-strong)",
-										borderRadius: "var(--radius-s)",
-									}}
-								>
-									<div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)", marginBottom: 6 }}>
-										{item.label}
-									</div>
-									{res && (
-										<div>
-											<textarea
-												className="cs-textarea cs-textarea-code"
-												rows={6}
-												value={text}
-												onFocus={() => ensureDraft(res)}
-												onChange={(e) => setDrafts((d) => ({ ...d, [res.id]: e.target.value }))}
-											/>
-											<div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
-												<button
-													type="button"
-													className="cs-btn-primary"
-													disabled={busy}
-													onClick={() => saveResource(res, drafts[res.id] ?? "")}
-												>
-													{t("保存 EJS 模板")}
-												</button>
-											</div>
-										</div>
-									)}
-								</div>
-							);
-						})}
-					</div>
-				)}
-			</div>
-		);
-	};
-
-	// 09 检查与导出
-	const renderSection09 = () => {
-		const changedList = status?.resources.filter((r) => r.changed && !r.removed) || [];
-		const ch = status?.changes;
-		const structural = ch ? [ch.added ? t("新增 {n}", { n: ch.added }) : "", ch.removed ? t("删除 {n}", { n: ch.removed }) : "", ch.meta ? t("元数据 {n}", { n: ch.meta }) : "", ch.cover ? t("封面") : ""].filter(Boolean) : [];
-		const pendingTotal = changedList.length + (ch ? ch.added + ch.removed + ch.meta + (ch.cover ? 1 : 0) : 0);
-		const depItems = outline?.sections.find((s) => s.id === "deps")?.items || [];
-
-		return (
-			<div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-				<div className="cs-card">
-					<div className="cs-card-title">
-						<span className="cs-arrow-gold">&gt;</span> {t("完整性与语法检查")}
-					</div>
-					<p style={{ fontSize: 12, color: "var(--text-soft)", margin: "0 0 14px" }}>
-						{t("检查全部待更新的资源语法、正则表达式以及 JavaScript 代码规范。")}
-					</p>
-					<div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-						<button type="button" className="cs-btn-ghost" disabled={busy} onClick={handleCheck}>
-							{t("立即开始检查")}
-						</button>
-						{build && (
-							<span
-								className={`cs-badge ${build.errors.length ? "cs-badge-gold" : "cs-badge-green"}`}
-								style={{ padding: "4px 10px", fontSize: 12 }}
-							>
-								{build.errors.length ? t("发现 {n} 处错误", { n: build.errors.length }) : t("语法检查全部通过")}
-							</span>
-						)}
-					</div>
-					{build?.errors && build.errors.length > 0 && (
-						<div style={{ marginTop: 14 }}>
-							{build.errors.map((e, idx) => (
-								<pre key={idx} style={{ color: "var(--accent-strong)", fontSize: 12, margin: "4px 0" }}>
-									{e.resource}{t("：")}{e.message}
-								</pre>
-							))}
-						</div>
-					)}
-				</div>
-
-				<div className="cs-card">
-					<div className="cs-card-title">
-						<span className="cs-arrow-gold">&gt;</span> {t("待应用变更 ({n})", { n: pendingTotal })}
-					</div>
-					{status?.conflict && (
-						<div className="cs-badge cs-badge-gold" style={{ display: "flex", gap: 8, alignItems: "center", padding: "8px 12px", marginBottom: 8 }}>
-							<span>{t("原卡已被其他入口改动，创作稿基于旧版本。")}</span>
-							<button type="button" className="cs-btn-ghost" disabled={busy} onClick={() => void runOp(async () => {
-								const r = await operation<{ conflicts?: string[]; dropped: string[] }>({ action: "rebase" });
-								setNotice(r.conflicts?.length ? t("已重新同步，{n} 项需人工核对", { n: r.conflicts.length }) : t("已重新同步到当前原卡"));
-							})}>{t("重新同步")}</button>
-						</div>
-					)}
-					{status?.conflicts?.length ? (
-						<div style={{ fontSize: 12, color: "var(--accent-strong)", marginBottom: 8 }}>
-							{t("需人工核对（两边都改过）：{names}", { names: status.conflicts.map((id) => status.resources.find((r) => r.id === id)?.name ?? id).join(t("、")) })}
-						</div>
-					) : null}
-					{structural.length > 0 && (
-						<div style={{ fontSize: 12, color: "var(--text-soft)", marginBottom: 8 }}>{t("结构改动：{list}", { list: structural.join(" · ") })}</div>
-					)}
-					{ch?.stale ? <div style={{ fontSize: 12, color: "var(--accent-strong)", marginBottom: 8 }}>{t("{n} 项结构改动与当前基线对不上，请重新同步或放弃。", { n: ch.stale })}</div> : null}
-					{changedList.length === 0 ? (
-						<div style={{ fontSize: 12, color: "var(--text-faint)" }}>
-							{pendingTotal ? t("没有正文改动。") : t("当前无待应用的草稿改动。")}
-						</div>
-					) : (
-						<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-							{changedList.map((r) => (
-								<div
-									key={r.id}
-									style={{
-										display: "flex",
-										justifyContent: "space-between",
-										padding: "8px 12px",
-										background: "var(--surface-dim)",
-										border: "1px solid var(--hairline)",
-										borderRadius: "var(--radius-s)",
-										fontSize: 12.5,
-									}}
-								>
-									<span style={{ fontWeight: 500 }}>{r.name}</span>
-									<span className="cs-badge cs-badge-gold">{t("{n} 字节", { n: r.length })}</span>
-								</div>
-							))}
-						</div>
-					)}
-				</div>
-
-				<div className="cs-card">
-					<div className="cs-card-title">
-						<span className="cs-arrow-gold">&gt;</span> {t("外部依赖与引用 ({n})", { n: depItems.length })}
-					</div>
-					{depItems.length === 0 ? (
-						<div style={{ fontSize: 12, color: "var(--text-faint)" }}>
-							{t("本角色卡未引用任何外部 CDN、脚本或字体库，完全本地离线运行。")}
-						</div>
-					) : (
-						<div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-							{depItems.map((d) => (
-								<span key={d.key} className="cs-badge cs-badge-gray" style={{ padding: "4px 8px" }}>
-									{d.label}
-								</span>
-							))}
-						</div>
-					)}
-				</div>
-
-				<div className="cs-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-					<div className="cs-card-title">
-						<span className="cs-arrow-gold">&gt;</span> {t("写入与导出")}
-					</div>
-					<div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
-						<button
-							type="button"
-							className="cs-btn-primary"
-							disabled={busy || pendingTotal === 0 || Boolean(status?.conflict)}
-							onClick={handleApply}
-						>
-							{t("应用到当前角色卡 ({n} 项变更)", { n: pendingTotal })}
-						</button>
-						{pendingTotal > 0 && (
-							<button type="button" className="cs-btn-ghost" disabled={busy} onClick={() => void runOp(async () => { await operation({ action: "discard" }); setDrafts({}); setNotice(t("已放弃全部未应用改动")); })}>
-								{t("放弃全部改动")}
-							</button>
-						)}
-						{status?.canUndo && pendingTotal === 0 && (
-							<button type="button" className="cs-btn-ghost" disabled={busy} onClick={handleUndo}>
-								{t("撤回上次应用")}
-							</button>
-						)}
-						<a
-							href={`/api/card/export?format=png&lore=active${cardPath ? `&card=${encodeURIComponent(cardPath)}` : ""}`}
-							download
-							className="cs-btn-ghost"
-							style={{ textDecoration: "none" }}
-						>
-							{t("导出带封面 PNG")}
-						</a>
-						<a
-							href={`/api/card/export?format=json&lore=active${cardPath ? `&card=${encodeURIComponent(cardPath)}` : ""}`}
-							download
-							className="cs-btn-ghost"
-							style={{ textDecoration: "none" }}
-						>
-							{t("导出 JSON 格式")}
-						</a>
-					</div>
-				</div>
-			</div>
-		);
-	};
+	const activeBook = overview?.loreBooks.find((b) => b.folder === selectedBookFolder) ?? overview?.loreBooks[0];
+	const activeUiRule = uiRules[selectedUiIdx];
+	const activeScript = scripts[selectedScriptIdx];
 
 	return (
-		<div className="cs-root" role="dialog" aria-label={t("角色卡工坊")}>
-			{/* 顶栏 */}
-			<header className="cs-header">
-					<div className="cs-header-left">
-						{onBack && (
-							<button
-								type="button"
-								className="cs-btn-micro cs-back-btn"
-								onClick={onBack}
-								title={t("返回档案")}
-							>
-								<IconBack size={13} />
-								<span>{t("返回档案")}</span>
-							</button>
-						)}
-						<button
-							type="button"
-							className="cs-nav-toggle-btn"
-							onClick={() => setMobileNavOpen((v) => !v)}
-							aria-label={mobileNavOpen ? t("收起创作大纲") : t("展开创作大纲")}
-							title={t("创作大纲")}
-						>
-							<IconList size={13} />
-							<span>{t("大纲")}</span>
-							<span className="cs-nav-toggle-sec">{curSectionMeta.num}</span>
+		<div className="studio-shell">
+			<header className="studio-topbar">
+				<div className="studio-top-left">
+					{onBack && (
+						<button type="button" className="icon-act" onClick={onBack} title={t("返回")}>
+							<IconBack size={16} />
 						</button>
-						<span className="cs-header-title">
-							<IconEdit size={14} />
-							<span>{t("角色卡工坊")}</span>
-						</span>
-						<span className="cs-header-sep" aria-hidden="true">·</span>
-						<span className="cs-header-card-name" title={cardInfo?.name}>{cardInfo?.name || t("未命名卡片")}</span>
-						<span className={changedCount > 0 ? "cs-dot-unsaved" : "cs-dot-saved"} title={changedCount > 0 ? t("{n} 项未应用", { n: changedCount }) : t("已保存")} />
-						{changedCount > 0 && <span className="cs-header-badge-count">{t("{n} 项未应用", { n: changedCount })}</span>}
-					</div>
-
-					<div className="cs-header-right">
-						<button type="button" className="cs-btn-micro" onClick={refreshAll} disabled={busy} title={t("刷新卡片数据")}>
-							{t("刷新")}
-						</button>
-						<button type="button" className="cs-btn-micro" onClick={handleCheck} disabled={busy} title={t("检查语法与规范")}>
-							{t("检查")}
-						</button>
-						<button type="button" className="cs-btn-micro" onClick={handlePreview} disabled={busy} title={t("沙箱预览")}>
-							{t("预览")}
-						</button>
-						<button
-							type="button"
-							className={`cs-btn-micro ${changedCount > 0 ? "cs-btn-micro-primary" : ""}`}
-							onClick={handleApply}
-							disabled={busy || changedCount === 0}
-							title={t("应用到当前角色卡")}
-						>
-							{t("应用")}{changedCount > 0 ? ` (${changedCount})` : ""}
-						</button>
-						<button
-							type="button"
-							className="icon-btn cs-close-btn"
-							onClick={onClose}
-							title={t("收起工坊")}
-							aria-label={t("收起工坊")}
-						>
-							<IconClose size={15} />
-						</button>
-					</div>
-				</header>
-
-			{/* 全局通告栏 */}
-			{(error || notice) && (
-				<div
-					style={{
-						padding: "8px 16px",
-						fontSize: 12,
-						background: error ? "var(--accent-wash-strong)" : "var(--accent-wash)",
-						color: error ? "var(--accent-strong)" : "var(--accent)",
-						borderBottom: "1px solid var(--hairline)",
-						display: "flex",
-						alignItems: "center",
-						justifyContent: "space-between",
-					}}
-				>
-					<span>{error || notice}</span>
+					)}
 					<button
 						type="button"
-						style={{ background: "none", border: "none", color: "inherit", cursor: "pointer" }}
-						onClick={() => {
-							setError("");
-							setNotice("");
-						}}
+						className="icon-act studio-nav-toggle"
+						onClick={() => setMobileNavOpen((v) => !v)}
+						title={t("目录")}
 					>
-						<IconClose size={12} />
+						<IconList size={16} />
 					</button>
+					<div className="studio-title-wrap">
+						<strong>{cardJson.name || overview?.cardName || t("工作区表单视图")}</strong>
+						{workspaceId && <span className="v3-badge">{`cards/${workspaceId}`}</span>}
+					</div>
+				</div>
+				<div className="studio-top-right">
+					<button type="button" className="drawer-btn" disabled={busy || !workspaceId} onClick={() => void openLivePreview()}>
+						{t("沙箱预览")}
+					</button>
+					<button type="button" className="drawer-btn" disabled={busy || !workspaceId} onClick={() => { setSection("export"); void runCheck(); }}>
+						{t("静态体检")}
+					</button>
+					<button type="button" className="icon-act" onClick={onClose} title={t("关闭")}>
+						<IconClose size={16} />
+					</button>
+				</div>
+			</header>
+
+			{error && <div className="v3-check-banner error">{error}</div>}
+			{notice && <div className="v3-check-banner ok">{notice}</div>}
+
+			{loading ? (
+				<div className="fs-empty-state">{t("正在读取工作区明文文件…")}</div>
+			) : (
+				<div className="studio-body">
+					<aside className={`studio-nav ${mobileNavOpen ? "open" : ""}`}>
+						{SECTIONS.map((s) => (
+							<button
+								key={s.id}
+								type="button"
+								className={`studio-nav-item ${section === s.id ? "active" : ""}`}
+								onClick={() => {
+									setSection(s.id);
+									setMobileNavOpen(false);
+								}}
+							>
+								<span className="studio-nav-num">{s.num}</span>
+								<span>{s.title()}</span>
+							</button>
+						))}
+					</aside>
+
+					<main className="studio-main" style={{ padding: 18, overflow: "auto", flex: 1 }}>
+						{section === "meta" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 720 }}>
+								<div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
+									{hasCover && !coverFailed ? (
+										<img
+											src={`/api/cards/image?workspace=${encodeURIComponent(workspaceId)}&v=${coverBust}`}
+											alt={cardJson.name}
+											className="v3-studio-cover"
+											onError={() => setCoverFailed(true)}
+										/>
+									) : (
+										<div className="v3-studio-cover-placeholder" aria-hidden="true">
+											<span className="v3-studio-cover-seal">
+												{(cardJson.name || workspaceId || "?").replace(/^[《「【(\s]+/, "").slice(0, 1) || "?"}
+											</span>
+											<span className="v3-studio-cover-sub">{t("暂无封面")}</span>
+										</div>
+									)}
+									<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+										<input
+											ref={coverInputRef}
+											type="file"
+											accept="image/png,image/jpeg,image/webp"
+											style={{ display: "none" }}
+											onChange={(e) => {
+												const f = e.target.files?.[0];
+												if (!f) return;
+												void runAct(async () => {
+													await setWorkspaceCoverApi(workspaceId, f);
+													setHasCover(true);
+													setCoverFailed(false);
+													setCoverBust((n) => n + 1);
+												}, t("已更新工作区封面 cover.png"));
+												e.target.value = "";
+											}}
+										/>
+										<button type="button" className="drawer-btn" disabled={busy} onClick={() => coverInputRef.current?.click()}>
+											{t("更换封面 (cover.png)")}
+										</button>
+										<div className="field-hint">{t("所有修改均直接写入工作区明文文件，实时生效。")}</div>
+									</div>
+								</div>
+
+								<div className="v3-lore-grid">
+									<div className="v3-field">
+										<label>{t("角色名称")}</label>
+										<input
+											type="text"
+											value={cardJson.name ?? ""}
+											onChange={(e) => setCardJson({ ...cardJson, name: e.target.value })}
+										/>
+									</div>
+									<div className="v3-field">
+										<label>{t("作者")}</label>
+										<input
+											type="text"
+											value={cardJson.creator ?? ""}
+											onChange={(e) => setCardJson({ ...cardJson, creator: e.target.value })}
+										/>
+									</div>
+									<div className="v3-field">
+										<label>{t("版本号")}</label>
+										<input
+											type="text"
+											value={cardJson.character_version ?? ""}
+											onChange={(e) => setCardJson({ ...cardJson, character_version: e.target.value })}
+										/>
+									</div>
+									<div className="v3-field">
+										<label>{t("标签（逗号分隔）")}</label>
+										<input
+											type="text"
+											value={tagsInput}
+											onChange={(e) => setTagsInput(e.target.value)}
+										/>
+									</div>
+								</div>
+								<div>
+									<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveCardJson()}>
+										<IconSave size={13} /> {t("保存基本信息")}
+									</button>
+								</div>
+
+								<div className="v3-lore-grid" style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+									<div className="v3-field">
+										<label>{t("一档卡面皮肤")}</label>
+										<label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", padding: "6px 0" }}>
+											<input
+												type="checkbox"
+												checked={wsSkinEnabled}
+												disabled={busy}
+												onChange={(e) =>
+													void updateWorkspaceMetaField(
+														{ skinEnabled: e.target.checked },
+														e.target.checked ? t("已开启卡面皮肤") : t("已关闭卡面皮肤"),
+													)
+												}
+											/>
+											<span>{t("启用显示正则与卡面装饰")}</span>
+										</label>
+									</div>
+								</div>
+							</div>
+						)}
+
+						{section === "profile" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
+								<div className="ws-quick-actions">
+									{PROFILE_FILES.map((item) => (
+										<button
+											key={item.file}
+											type="button"
+											className={`ws-pill-btn ${activeProfileFile === item.file ? "primary" : ""}`}
+											onClick={() => setActiveProfileFile(item.file)}
+										>
+											{item.label()}
+										</button>
+									))}
+								</div>
+								<textarea
+									className="v3-lore-textarea"
+									style={{ minHeight: 360 }}
+									value={fileTexts[activeProfileFile] ?? ""}
+									onChange={(e) => setFileTexts((p) => ({ ...p, [activeProfileFile]: e.target.value }))}
+									spellCheck={false}
+								/>
+								<div>
+									<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveSlotFile(activeProfileFile)}>
+										<IconSave size={13} /> {t("保存到 {file}", { file: activeProfileFile })}
+									</button>
+								</div>
+							</div>
+						)}
+
+						{section === "lore" && scope && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
+								<div className="ws-quick-actions" style={{ justifyContent: "space-between" }}>
+									<div className="ws-quick-actions">
+										{(overview?.loreBooks ?? []).map((b) => (
+											<button
+												key={b.folder}
+												type="button"
+												className={`ws-pill-btn ${activeBook?.folder === b.folder ? "primary" : ""}`}
+												onClick={() => {
+													setSelectedBookFolder(b.folder);
+													setSelectedLoreFile(b.entries[0]?.file ?? "");
+												}}
+											>
+												{b.name} ({b.count})
+											</button>
+										))}
+									</div>
+									<div className="ws-quick-actions">
+										<button type="button" className="ws-pill-btn" disabled={busy} onClick={() => void addLoreEntry()}>
+											<IconPlus size={12} /> {t("新建条目")}
+										</button>
+										{activeBook && (
+											<button type="button" className="ws-pill-btn" disabled={busy} onClick={() => void saveLoreBookToSharedLibrary()}>
+												{t("另存到共享世界书库")}
+											</button>
+										)}
+									</div>
+								</div>
+
+								<div className="studio-lore-split">
+									<div style={{ borderRight: "1px solid var(--hairline)", paddingRight: 8, overflow: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+										{(activeBook?.entries ?? []).map((ent) => (
+											<button
+												key={ent.file}
+												type="button"
+												className={`ws-session-row ${selectedLoreFile === ent.file ? "active" : ""}`}
+												onClick={() => setSelectedLoreFile(ent.file)}
+											>
+												<span className="ws-session-name">{ent.title || ent.file}</span>
+												{!ent.enabled && <span className="v3-badge">{t("停")}</span>}
+											</button>
+										))}
+									</div>
+									<div style={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
+										{selectedLoreFile ? (
+											<LoreEntryEditor
+												scope={scope}
+												relPath={selectedLoreFile}
+												revisionKey={loreRev}
+												onSaved={() => void loadWorkspace(workspaceId)}
+												onDeleted={() => {
+													setSelectedLoreFile("");
+													void loadWorkspace(workspaceId);
+												}}
+												toast={(lvl, msg) => (lvl === "error" ? setError(msg) : showNotice(msg))}
+											/>
+										) : (
+											<div className="fs-empty-state">{t("从左侧选择条目或点击「新建条目」。")}</div>
+										)}
+									</div>
+								</div>
+							</div>
+						)}
+
+						{section === "rules" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+								<div className="ws-quick-actions">
+									{RULE_FILES.map((item) => (
+										<button
+											key={item.file}
+											type="button"
+											className={`ws-pill-btn ${activeRuleFile === item.file ? "primary" : ""}`}
+											onClick={() => setActiveRuleFile(item.file)}
+										>
+											{item.label()}
+										</button>
+									))}
+								</div>
+								<textarea
+									className="v3-lore-textarea"
+									style={{ minHeight: 360 }}
+									value={fileTexts[activeRuleFile] ?? ""}
+									onChange={(e) => setFileTexts((p) => ({ ...p, [activeRuleFile]: e.target.value }))}
+									spellCheck={false}
+								/>
+								<div>
+									<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveSlotFile(activeRuleFile)}>
+										<IconSave size={13} /> {t("保存到 {file}", { file: activeRuleFile })}
+									</button>
+								</div>
+							</div>
+						)}
+
+						{section === "greetings" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+								<div className="ws-quick-actions">
+									{(overview?.files.greetings ?? []).map((g) => (
+										<button
+											key={g.file}
+											type="button"
+											className={`ws-pill-btn ${selectedGreetingFile === g.file ? "primary" : ""}`}
+											onClick={() => void selectGreeting(g.file)}
+										>
+											{g.index === 0 ? t("默认开场白") : t("备选 #{n}", { n: g.index })}
+										</button>
+									))}
+									<button type="button" className="ws-pill-btn" disabled={busy} onClick={() => void addGreeting()}>
+										<IconPlus size={12} /> {t("新增分支")}
+									</button>
+								</div>
+								<textarea
+									className="v3-lore-textarea"
+									style={{ minHeight: 360 }}
+									value={greetingContent}
+									onChange={(e) => setGreetingContent(e.target.value)}
+									spellCheck={false}
+								/>
+								<div style={{ display: "flex", gap: 8 }}>
+									<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveGreeting()}>
+										<IconSave size={13} /> {t("保存开场白")}
+									</button>
+									{selectedGreetingFile &&
+										!selectedGreetingFile.endsWith("00-default.md") &&
+										overview?.files.greetings[0]?.file !== selectedGreetingFile && (
+										<ConfirmButton className="drawer-btn danger" disabled={busy} confirmText={t("确认删除")} onConfirm={() => deleteGreeting(selectedGreetingFile)}>
+											<IconTrash size={13} /> {t("删除此分支")}
+										</ConfirmButton>
+									)}
+								</div>
+							</div>
+						)}
+
+						{section === "ui" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+								<div className="ws-quick-actions">
+									{uiRules.map((r, i) => (
+										<button
+											key={`${r.id ?? i}`}
+											type="button"
+											className={`ws-pill-btn ${selectedUiIdx === i ? "primary" : ""}`}
+											onClick={() => void selectUiRule(i)}
+										>
+											{r.scriptName || t("规则 #{n}", { n: i + 1 })}
+										</button>
+									))}
+								</div>
+								{!activeUiRule ? (
+									<div className="fs-empty-state">{t("当前工作区暂无 ui/rules.json 显示正则规则。")}</div>
+								) : (
+									<>
+										<div className="v3-lore-grid">
+											<div className="v3-field">
+												<label>{t("规则名称")}</label>
+												<input
+													type="text"
+													value={activeUiRule.scriptName}
+													onChange={(e) =>
+														setUiRules((prev) =>
+															prev.map((r, i) => (i === selectedUiIdx ? { ...r, scriptName: e.target.value } : r)),
+														)
+													}
+												/>
+											</div>
+											<div className="v3-field">
+												<label>{t("匹配正则 (findRegex)")}</label>
+												<input
+													type="text"
+													value={activeUiRule.findRegex}
+													onChange={(e) =>
+														setUiRules((prev) =>
+															prev.map((r, i) => (i === selectedUiIdx ? { ...r, findRegex: e.target.value } : r)),
+														)
+													}
+												/>
+											</div>
+										</div>
+										<div style={{ display: "flex", gap: 10, fontSize: 12.5 }}>
+											<label style={{ display: "flex", alignItems: "center", gap: 4 }}>
+												<input
+													type="checkbox"
+													checked={!activeUiRule.disabled}
+													onChange={(e) =>
+														setUiRules((prev) =>
+															prev.map((r, i) => (i === selectedUiIdx ? { ...r, disabled: !e.target.checked } : r)),
+														)
+													}
+												/>
+												{t("启用规则")}
+											</label>
+											{activeUiRule.templateFile && (
+												<span className="v3-badge">{`ui/${activeUiRule.templateFile}`}</span>
+											)}
+										</div>
+										<textarea
+											className="v3-lore-textarea"
+											style={{ minHeight: 320 }}
+											value={uiTemplateText}
+											onChange={(e) => setUiTemplateText(e.target.value)}
+											spellCheck={false}
+										/>
+										<div style={{ display: "flex", gap: 8 }}>
+											<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveUiRule()}>
+												<IconSave size={13} /> {t("保存规则与模板")}
+											</button>
+											<button type="button" className="drawer-btn" disabled={busy} onClick={() => void openLivePreview()}>
+												{t("沙箱实时预览")}
+											</button>
+										</div>
+									</>
+								)}
+							</div>
+						)}
+
+						{section === "scripts" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+								<div className="ws-quick-actions">
+									{scripts.map((s, i) => (
+										<button
+											key={s.id}
+											type="button"
+											className={`ws-pill-btn ${selectedScriptIdx === i ? "primary" : ""}`}
+											onClick={() => void selectScript(i)}
+										>
+											{s.name}
+										</button>
+									))}
+								</div>
+								{!activeScript ? (
+									<div className="fs-empty-state">{t("当前工作区暂无 scripts/ 扩展脚本。")}</div>
+								) : (
+									<>
+										<div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+											<span className="v3-badge">{`scripts/${activeScript.file}`}</span>
+											<label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
+												<input
+													type="checkbox"
+													checked={activeScript.enabled}
+													onChange={(e) =>
+														setScripts((prev) =>
+															prev.map((s, i) => (i === selectedScriptIdx ? { ...s, enabled: e.target.checked } : s)),
+														)
+													}
+												/>
+												{t("启用脚本")}
+											</label>
+										</div>
+										<textarea
+											className="v3-lore-textarea"
+											style={{ minHeight: 360 }}
+											value={scriptCode}
+											onChange={(e) => setScriptCode(e.target.value)}
+											spellCheck={false}
+										/>
+										<div>
+											<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void saveScript()}>
+												<IconSave size={13} /> {t("保存脚本")}
+											</button>
+										</div>
+									</>
+								)}
+							</div>
+						)}
+
+						{section === "export" && (
+							<div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 740 }}>
+								{/* 1. 静态体检 */}
+								<div className="v3-lib-card">
+									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+										<strong>{t("工作区静态体检")}</strong>
+										<button type="button" className="ws-pill-btn primary" disabled={busy} onClick={() => void runCheck()}>
+											{t("运行体检")}
+										</button>
+									</div>
+									{checkResult ? (
+										<div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
+											<div>
+												{checkResult.ok
+													? t("体检通过：世界书 {lore} 篇 · HTML {html} 个 · 脚本 {js} 个 · 正则 {rx} 条", {
+															lore: checkResult.checked.loreFiles,
+															html: checkResult.checked.htmlTemplates,
+															js: checkResult.checked.scriptFiles,
+															rx: checkResult.checked.regexRules,
+														})
+													: t("发现 {err} 项错误、{warn} 项警告", {
+															err: checkResult.errors.length,
+															warn: checkResult.warnings.length,
+														})}
+											</div>
+											{[...checkResult.errors, ...checkResult.warnings].map((iss, i) => (
+												<div key={i} style={{ color: iss.severity === "error" ? "var(--danger)" : "var(--warn)" }}>
+													[{iss.file}] {iss.message}
+												</div>
+											))}
+										</div>
+									) : (
+										<div className="field-hint">{t("校验 card.json、世界书 YAML Frontmatter、正则编译、HTML 标签与 JS 语法。")}</div>
+									)}
+								</div>
+
+								{/* 2. 打包回角色卡库 / 导出下载 */}
+								<div className="v3-lib-card">
+									<strong>{t("打包回角色卡库 / 导出酒馆兼容卡")}</strong>
+									<div className="v3-lore-grid">
+										<div className="v3-field">
+											<label>{t("输出格式")}</label>
+											<select value={packFormat} onChange={(e) => setPackFormat(e.target.value as "png" | "json")}>
+												<option value="png">{t("PNG 角色卡（双 chunk V3/V2 无损）")}</option>
+												<option value="json">{t("JSON 角色卡")}</option>
+											</select>
+										</div>
+										<div className="v3-field">
+											<label>{t("世界书打入策略")}</label>
+											<select value={packLoreMode} onChange={(e) => setPackLoreMode(e.target.value as "card" | "all" | "none")}>
+												<option value="all">{t("合并工作区全部世界书")}</option>
+												<option value="card">{t("仅打入卡自带世界书 (lore/card)")}</option>
+												<option value="none">{t("不打入世界书")}</option>
+											</select>
+										</div>
+										<div className="v3-field">
+											<label>{t("入库文件名（另存时）")}</label>
+											<input type="text" value={packStem} onChange={(e) => setPackStem(e.target.value)} />
+										</div>
+									</div>
+									<label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+										<input type="checkbox" checked={packOverwrite} onChange={(e) => setPackOverwrite(e.target.checked)} />
+										{t("覆盖原来源原包（不勾选则另存为新版本，不破坏原包）")}
+									</label>
+									<div className="v3-lib-actions">
+										<button type="button" className="drawer-btn spv2-modal-ok" disabled={busy} onClick={() => void runPackToLibrary()}>
+											<IconSave size={13} /> {t("打包回角色卡库")}
+										</button>
+										<button type="button" className="drawer-btn" disabled={busy} onClick={() => void runDownloadExport()}>
+											<IconDownload size={13} /> {t("导出下载")}
+										</button>
+									</div>
+								</div>
+
+								{/* 2b. 整工作区迁移包导出（含进度/会话/状态/记忆） */}
+								<div className="v3-lib-card">
+									<strong>{t("导出完整工作区迁移包（.liyuan-ws.zip）")}</strong>
+									<div className="field-hint">
+										{t("打包当前工作区全部文件、正文章节、双模式会话记录、世界状态、前情摘要与记忆，适合跨设备完整迁移。")}
+									</div>
+									<label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+										<input
+											type="checkbox"
+											checked={archiveIncludeHistory}
+											onChange={(e) => setArchiveIncludeHistory(e.target.checked)}
+										/>
+										{t("一并包含版本历史仓（.liyuan/repo/，体积会略增）")}
+									</label>
+									<div className="v3-lib-actions">
+										<button type="button" className="drawer-btn" disabled={busy} onClick={() => void runDownloadArchive()}>
+											<IconDownload size={13} /> {t("导出整工作区 (.zip)")}
+										</button>
+									</div>
+								</div>
+
+								{/* 3. 工作区版本历史 */}
+								<div className="v3-lib-card">
+									<strong>{t("工作区版本历史（.liyuan/repo/）")}</strong>
+									{checkpoints.length === 0 ? (
+										<div className="field-hint">{t("尚无版本记录。扮演、写作或手动修改文件后都会自动记一条。")}</div>
+									) : (
+										<>
+											{checkpoints.slice(0, 12).map((cp, idx) => (
+												<div key={cp.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingTop: 6, borderTop: "1px dashed var(--hairline)" }}>
+													<div style={{ fontSize: 12 }}>
+														<strong>{cp.message || cp.id}</strong>{" "}
+														<span className="v3-badge">{t("{n} 个文件", { n: cp.fileCount })}</span>{" "}
+														<span style={{ color: "var(--text-soft)" }}>{new Date(cp.at).toLocaleString()}</span>
+													</div>
+													<div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+														<ConfirmButton className="ws-pill-btn" disabled={busy || idx === 0} confirmText={t("确认仅恢复设定")} onConfirm={() => runRestoreCheckpoint(cp.id, "card")}>
+															{t("仅恢复设定")}
+														</ConfirmButton>
+														<ConfirmButton className="ws-pill-btn" disabled={busy || idx === 0} confirmText={t("确认恢复全部")} onConfirm={() => runRestoreCheckpoint(cp.id, "all")}>
+															{t("恢复全部")}
+														</ConfirmButton>
+													</div>
+												</div>
+											))}
+											{checkpoints.length > 12 && (
+												<div className="field-hint" style={{ paddingTop: 6 }}>
+													{t("仅显示最近 12 条（共 {n} 条，完整时间线与 Diff 可在「历史」面板查看）", { n: checkpoints.length })}
+												</div>
+											)}
+										</>
+									)}
+								</div>
+							</div>
+						)}
+					</main>
 				</div>
 			)}
 
-			{/* 主容器：左目录 + 中工作区（宽度彻底舒展） */}
-			<div className="cs-container">
-				{mobileNavOpen && (
-					<div
-						className="cs-sidebar-backdrop"
-						onClick={() => setMobileNavOpen(false)}
-						aria-hidden="true"
-					/>
-				)}
-				{/* 左栏：创作目录 */}
-				<aside className={`cs-sidebar-left ${mobileNavOpen ? "is-open-mobile" : ""}`}>
-					<div className="cs-nav-header">
-						<span className="cs-nav-title">{t("创作大纲")}</span>
-						<span className="cs-nav-count">{t("10 板块")}</span>
-						<button
-							type="button"
-							className="icon-btn cs-nav-close-btn"
-							onClick={() => setMobileNavOpen(false)}
-							aria-label={t("关闭大纲")}
-							title={t("关闭大纲")}
-						>
-							<IconClose size={14} />
-						</button>
-					</div>
-
-					<div className="cs-nav-list">
-						{SECTIONS.map((sec) => {
-							const isAct = sec.code === activeSec;
-							let badgeLabel = t("未开始");
-							let badgeClass = "cs-badge-gray";
-
-							if (sec.code === "00") {
-								badgeLabel = t("已设置");
-								badgeClass = "cs-badge-green";
-							} else if (sec.code === "01") {
-								badgeLabel = rawCard?.personality ? t("已设置") : t("未开始");
-								badgeClass = rawCard?.personality ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "02") {
-								const cnt = rawCard?.character_book?.entries?.length || 0;
-								badgeLabel = cnt > 0 ? t("{n} 条目", { n: cnt }) : t("未启用");
-								badgeClass = cnt > 0 ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "03") {
-								badgeLabel = rawCard?.system_prompt ? t("已设置") : t("未开始");
-								badgeClass = rawCard?.system_prompt ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "04") {
-								const cnt = 1 + (rawCard?.alternate_greetings?.length || 0);
-								badgeLabel = t("{n} 项", { n: cnt });
-								badgeClass = "cs-badge-green";
-							} else if (sec.code === "05") {
-								const hasMvu = Boolean(rawCard?.extensions?.tavern_helper?.variables);
-								badgeLabel = hasMvu ? t("已启用") : t("未启用");
-								badgeClass = hasMvu ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "06") {
-								const hasUi = (outline?.sections.find((s) => s.id === "ui")?.items.length || 0) > 0;
-								badgeLabel = hasUi ? t("已启用") : t("未启用");
-								badgeClass = hasUi ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "07") {
-								const cnt = rawCard?.extensions?.regex_scripts?.length || 0;
-								badgeLabel = cnt > 0 ? t("{n} 条目", { n: cnt }) : t("未启用");
-								badgeClass = cnt > 0 ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "08") {
-								const hasEjs = (outline?.sections.find((s) => s.id === "ejs")?.items.length || 0) > 0;
-								badgeLabel = hasEjs ? t("已启用") : t("未启用");
-								badgeClass = hasEjs ? "cs-badge-green" : "cs-badge-gray";
-							} else if (sec.code === "09") {
-								badgeLabel = changedCount > 0 ? t("{n} 项改动", { n: changedCount }) : t("未开始");
-								badgeClass = changedCount > 0 ? "cs-badge-gold" : "cs-badge-gray";
-							}
-
-							return (
-								<button
-									key={sec.code}
-									type="button"
-									className={`cs-nav-item ${isAct ? "is-active" : ""}`}
-									onClick={() => {
-											setActiveSec(sec.code);
-											setMobileNavOpen(false);
-										}}
-								>
-									<span className="cs-nav-item-name">
-										{sec.num} {t(sec.title)}
-									</span>
-									<span className={`cs-badge ${badgeClass}`}>{badgeLabel}</span>
-								</button>
-							);
-						})}
-					</div>
-
-					</aside>
-
-				{/* 中间栏：主工作区 */}
-				<main className={`cs-main ${["02", "06", "07"].includes(activeSec) ? "cs-main-split" : ""}`}>
-					<div className="cs-content-wrap">
-						<div className="cs-sec-header-compact">
-							<div className="cs-sec-title-row">
-								<span className="cs-sec-num-badge">{curSectionMeta.num}</span>
-								<h1 className="cs-sec-title">{t(curSectionMeta.title)}</h1>
-								<span className="cs-sec-desc-inline">{t(curSectionMeta.desc)}</span>
-							</div>
-						</div>
-
-						{activeSec === "00" && renderSection00()}
-						{activeSec === "01" && renderSection01()}
-						{activeSec === "02" && renderSection02()}
-						{activeSec === "03" && renderSection03()}
-						{activeSec === "04" && renderSection04()}
-						{activeSec === "05" && renderSection05()}
-						{activeSec === "06" && renderSection06()}
-						{activeSec === "07" && renderSection07()}
-						{activeSec === "08" && renderSection08()}
-						{activeSec === "09" && renderSection09()}
-					</div>
-				</main>
-			</div>
-
-			{/* 测试预览弹层 */}
 			{preview && (
-				<div
-					style={{
-						position: "fixed",
-						bottom: 24,
-						right: 24,
-						width: 520,
-						height: 580,
-						background: "var(--surface)",
-						border: "1px solid var(--hairline-strong)",
-						borderRadius: "var(--radius-s)",
-						display: "flex",
-						flexDirection: "column",
-						boxShadow: "var(--shadow-3)",
-						zIndex: 600,
-						overflow: "hidden",
-					}}
-				>
-					<div
-						style={{
-							padding: "10px 14px",
-							background: "var(--surface-dim)",
-							borderBottom: "1px solid var(--hairline)",
-							display: "flex",
-							justifyContent: "space-between",
-							alignItems: "center",
-							fontSize: 13,
-							fontWeight: 600,
-							color: "var(--text-strong)",
-						}}
-					>
-						<span>{t("组件与状态栏实时运行预览")}</span>
-						<button
-							type="button"
-							className="cs-btn-ghost"
-							style={{ padding: "3px 8px" }}
-							onClick={() => setPreview(null)}
-						>
-							{t("关闭")}
-						</button>
+				<div className="ws-modal-backdrop" onClick={() => setPreview(null)}>
+					<div className="ws-modal-card" style={{ width: "min(860px, 95vw)", height: "82vh" }} onClick={(e) => e.stopPropagation()}>
+						<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+							<h4 className="ws-modal-title">{t("卡面沙箱实时预览")}</h4>
+							<button type="button" className="icon-act" onClick={() => setPreview(null)} aria-label={t("关闭")}>
+								<IconClose size={15} />
+							</button>
+						</div>
+						{preview.loading ? (
+							<div className="fs-empty-state">{t("正在构建预览沙箱…")}</div>
+						) : preview.error ? (
+							<div className="v3-check-banner error">{preview.error}</div>
+						) : (
+							<iframe
+								style={{ flex: 1, width: "100%", border: "1px solid var(--border)", borderRadius: 8 }}
+								src={preview.url}
+								sandbox={CARD_PREVIEW_SANDBOX}
+								title={t("卡面沙箱实时预览")}
+							/>
+						)}
+						<PreviewEventList events={previewEvents} />
 					</div>
-					<iframe
-						key={preview.token}
-						ref={frame}
-						title={t("角色卡预览")}
-						sandbox={CARD_PREVIEW_SANDBOX}
-						src={preview.url}
-						style={{ flex: 1, width: "100%", border: "none", background: "var(--surface)", colorScheme: "light" }}
-					/>
-					<PreviewEventList events={previewEvents} />
 				</div>
 			)}
 		</div>

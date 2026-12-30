@@ -53,9 +53,12 @@ const estimateOf = (messages: ContextMessage[], summary?: string): number =>
 	messages.reduce((n, m) => n + estimateMessageTokens(m), 0) + Math.ceil((summary?.length ?? 0) / 4);
 
 /** 讨论侧的估算占用（含摘要）——压缩前后各取一次，比值即「压掉了多少份额」 */
-export function discussionTokens(branch: ConversationEntry[]): number {
+export function discussionTokens(
+	branch: ConversationEntry[],
+	opts?: { excludeLegacyAuthoring?: boolean },
+): number {
 	const { live, summary } = liveDiscussion(branch);
-	return estimateOf(authoringHistory(live), summary);
+	return estimateOf(authoringHistory(live, opts), summary);
 }
 
 /**
@@ -83,9 +86,12 @@ export function promptTokensOfMessages(messages: ContextMessage[]): number | nul
 	return null;
 }
 
-export function livePromptTokens(branch: ConversationEntry[]): number | null {
+export function livePromptTokens(
+	branch: ConversationEntry[],
+	opts?: { excludeLegacyAuthoring?: boolean },
+): number | null {
 	const { live } = liveDiscussion(branch);
-	return promptTokensOfMessages(authoringHistory(live));
+	return promptTokensOfMessages(authoringHistory(live, opts));
 }
 
 const latestSummary = (branch: ConversationEntry[]): { at: number; data: DiscussionSummaryData } | null => {
@@ -106,10 +112,13 @@ function liveDiscussion<T extends ConversationEntry>(branch: T[]): { live: T[]; 
 	return { live: branch.slice(kept >= 0 ? kept : s.at + 1), summary: s.data.summary };
 }
 
-/** agent 轮的讨论历史：摘要作首条 user，其后原样回放（authoringHistory 那条路） */
-export function agentHistory(branch: ConversationEntry[]): ContextMessage[] {
+/** agent/roleplay 共用的工作历史：摘要作首条 user，其后原样回放（authoringHistory 那条路） */
+export function agentHistory(
+	branch: ConversationEntry[],
+	opts?: { excludeLegacyAuthoring?: boolean },
+): ContextMessage[] {
 	const { live, summary } = liveDiscussion(branch);
-	const messages = authoringHistory(live);
+	const messages = authoringHistory(live, opts);
 	if (summary) {
 		const en = getUiLocale() === "en";
 		const text = en
@@ -140,6 +149,8 @@ interface DiscussionCompactOptions {
 	force?: boolean;
 	/** 手动压缩的地板（估算 token）：可压部分低于它不值得烧一次旁路调用 */
 	minCoveredTokens?: number;
+	/** 扮演模式下跳过历史旧 authoring 条目，与 agentHistory 口径一致 */
+	excludeLegacyAuthoring?: boolean;
 }
 
 /**
@@ -151,10 +162,11 @@ export function planDiscussionCompaction(branch: ConversationEntry[], o: Discuss
 	if (!(o.contextWindow > 0)) return null;
 	const reserve = o.reserveTokens ?? 16384;
 	const keepRecent = o.keepRecentTokens ?? 20000;
+	const histOpts = o.excludeLegacyAuthoring ? { excludeLegacyAuthoring: true } : undefined;
 	const { live, summary } = liveDiscussion(branch);
-	const messages = authoringHistory(live);
+	const messages = authoringHistory(live, histOpts);
 	const estimatedTokens = estimateOf(messages, summary);
-	const real = livePromptTokens(branch);
+	const real = livePromptTokens(branch, histOpts);
 	const tokensBefore = real ?? estimatedTokens;
 	if (!o.force && tokensBefore <= o.contextWindow - reserve) return null;
 	/**
@@ -170,12 +182,12 @@ export function planDiscussionCompaction(branch: ConversationEntry[], o: Discuss
 	let kept = 0;
 	for (; cut > 0; cut--) {
 		const start = turnStarts[cut]!, end = cut + 1 < turnStarts.length ? turnStarts[cut + 1]! : live.length;
-		kept += authoringHistory(live.slice(start, end)).reduce((n, m) => n + estimateMessageTokens(m), 0);
+		kept += authoringHistory(live.slice(start, end), histOpts).reduce((n, m) => n + estimateMessageTokens(m), 0);
 		if (kept >= keepTarget) break;
 	}
 	if (cut <= 0) cut = 1;
 	const firstKeptEntryId = live[turnStarts[cut]!]!.id!;
-	const covered = authoringHistory(live.slice(0, turnStarts[cut]!));
+	const covered = authoringHistory(live.slice(0, turnStarts[cut]!), histOpts);
 	if (!covered.length) return null;
 	if (o.minCoveredTokens !== undefined && estimateOf(covered) < o.minCoveredTokens) return null;
 	return { firstKeptEntryId, conversationText: serializeDiscussion(covered), ...(summary ? { previousSummary: summary } : {}), tokensBefore, estimatedTokens, turns: cut };

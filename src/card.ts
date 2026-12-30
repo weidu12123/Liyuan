@@ -191,20 +191,14 @@ function buildPngChunk(type: string, data: Buffer): Buffer {
 }
 
 /**
- * 把角色卡 JSON 写回 PNG 的 chara/ccv3 tEXt（优先改已有 keyword；都没有则在 IEND 前插入 chara）。
+ * 剥离 PNG 中的 chara / ccv3 角色卡 tEXt chunk，完整保留像素与所有非卡 chunk（用于工作区 cover.png）。
  */
-export function writeCardJsonToPng(buf: Buffer, json: unknown): Buffer {
+export function stripCardChunksFromPng(buf: Buffer): Buffer {
 	if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
 		throw new Error("不是有效的 PNG 文件");
 	}
-	const chunks = extractPngTextChunks(buf);
-	const keyword = chunks["ccv3"] !== undefined ? "ccv3" : "chara";
-	const b64 = Buffer.from(JSON.stringify(json), "utf8").toString("base64");
-	const textData = Buffer.concat([Buffer.from(keyword, "latin1"), Buffer.from([0]), Buffer.from(b64, "latin1")]);
-
 	const out: Buffer[] = [buf.subarray(0, 8)];
 	let offset = 8;
-	let replaced = false;
 	while (offset + 12 <= buf.length) {
 		const length = buf.readUInt32BE(offset);
 		const type = buf.toString("ascii", offset + 4, offset + 8);
@@ -216,14 +210,93 @@ export function writeCardJsonToPng(buf: Buffer, json: unknown): Buffer {
 			const data = buf.subarray(dataStart, dataEnd);
 			const sep = data.indexOf(0x00);
 			const kw = sep > 0 ? data.toString("latin1", 0, sep) : "";
-			if (kw === keyword) {
-				out.push(buildPngChunk("tEXt", textData));
-				replaced = true;
-			} else {
-				out.push(whole);
+			if (kw === "ccv3" || kw === "chara") {
+				offset = dataEnd + 4;
+				continue;
 			}
+		}
+		out.push(whole);
+		if (type === "IEND") break;
+		offset = dataEnd + 4;
+	}
+	return Buffer.concat(out);
+}
+
+/** 构造一条 PNG tEXt chunk（keyword + NUL + base64(JSON)） */
+function buildCardTextChunk(keyword: "ccv3" | "chara", json: unknown): Buffer {
+	const b64 = Buffer.from(JSON.stringify(json), "utf8").toString("base64");
+	const textData = Buffer.concat([Buffer.from(keyword, "latin1"), Buffer.from([0]), Buffer.from(b64, "latin1")]);
+	return buildPngChunk("tEXt", textData);
+}
+
+/** 由 V3 卡 JSON 派生兼容 V2 降级体（给 chara chunk 使用，避免双 chunk 漂移） */
+function deriveV2CompatJson(json: unknown): unknown {
+	if (!json || typeof json !== "object" || Array.isArray(json)) return json;
+	const obj = json as Record<string, unknown>;
+	if (obj.spec !== "chara_card_v3") return json;
+	return { ...obj, spec: "chara_card_v2", spec_version: "2.0" };
+}
+
+/**
+ * 把角色卡 JSON 写回 PNG 的 chara/ccv3 tEXt。
+ * - 若为 chara_card_v3（或原 PNG 同时带有 ccv3 与 chara），同步写入 ccv3 与 chara 两个 chunk，杜绝双 chunk 漂移。
+ * - 否则仅更新 chara chunk（若原无则在 IEND 前插入）。
+ */
+export function writeCardJsonToPng(
+	buf: Buffer,
+	json: unknown,
+	opts?: { syncBothChunks?: boolean; v2FallbackJson?: unknown },
+): Buffer {
+	if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+		throw new Error("不是有效的 PNG 文件");
+	}
+	const chunks = extractPngTextChunks(buf);
+	const isV3 =
+		Boolean(json && typeof json === "object" && !Array.isArray(json) && (json as Record<string, unknown>).spec === "chara_card_v3") ||
+		chunks["ccv3"] !== undefined;
+	const writeBoth = opts?.syncBothChunks ?? (isV3 && (chunks["chara"] !== undefined || (json as Record<string, unknown>)?.spec === "chara_card_v3"));
+
+	const desired = new Map<"ccv3" | "chara", Buffer>();
+	if (writeBoth) {
+		desired.set("ccv3", buildCardTextChunk("ccv3", json));
+		desired.set("chara", buildCardTextChunk("chara", opts?.v2FallbackJson ?? deriveV2CompatJson(json)));
+	} else {
+		const kw: "ccv3" | "chara" = isV3 ? "ccv3" : "chara";
+		desired.set(kw, buildCardTextChunk(kw, json));
+	}
+
+	const out: Buffer[] = [buf.subarray(0, 8)];
+	const written = new Set<string>();
+	let offset = 8;
+	while (offset + 12 <= buf.length) {
+		const length = buf.readUInt32BE(offset);
+		const type = buf.toString("ascii", offset + 4, offset + 8);
+		const dataStart = offset + 8;
+		const dataEnd = dataStart + length;
+		if (dataEnd + 4 > buf.length) break;
+		const whole = buf.subarray(offset, dataEnd + 4);
+		if (type === "tEXt") {
+			const data = buf.subarray(dataStart, dataEnd);
+			const sep = data.indexOf(0x00);
+			const kw = sep > 0 ? data.toString("latin1", 0, sep) : "";
+			if (kw === "ccv3" || kw === "chara") {
+				const replacement = desired.get(kw);
+				if (replacement && !written.has(kw)) {
+					out.push(replacement);
+					written.add(kw);
+				}
+				// 不在 desired 中（或重复出现）的旧卡 chunk 一律移除，防残留陈旧数据
+				offset = dataEnd + 4;
+				continue;
+			}
+			out.push(whole);
 		} else if (type === "IEND") {
-			if (!replaced) out.push(buildPngChunk("tEXt", textData));
+			for (const [kw, chunkBuf] of desired.entries()) {
+				if (!written.has(kw)) {
+					out.push(chunkBuf);
+					written.add(kw);
+				}
+			}
 			out.push(whole);
 			break;
 		} else {
@@ -263,72 +336,6 @@ function writeCardRaw(path: string, isPng: boolean, raw: Record<string, unknown>
 	} else {
 		writeFileSync(path, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
 	}
-}
-
-/**
- * 写入整表开场白：greetings[0]=first_mes，其余=alternate_greetings。
- * 至少保留 1 条；支持 JSON 与 PNG 卡。
- */
-export function setCardGreetings(path: string, greetings: string[]): void {
-	const list = greetings.map((g) => g.replace(/\r\n/g, "\n"));
-	if (list.length === 0) throw new Error("至少保留一条开场白");
-	const { isPng, raw } = readCardRawJson(path);
-	const target = cardDataTarget(raw);
-	target.first_mes = list[0];
-	target.alternate_greetings = list.slice(1);
-	writeCardRaw(path, isPng, raw);
-}
-
-/** 更新单条开场白（index 0=first_mes） */
-export function updateCardGreeting(path: string, index: number, text: string): void {
-	const card = loadCardFile(path);
-	const pool = [card.firstMes, ...card.alternateGreetings];
-	if (index < 0 || index >= pool.length) throw new Error(`开场白序号越界：${index}`);
-	pool[index] = text.replace(/\r\n/g, "\n");
-	setCardGreetings(path, pool);
-}
-
-/** 追加一条备选开场白 */
-export function addCardGreeting(path: string, text = ""): number {
-	const card = loadCardFile(path);
-	const pool = [card.firstMes, ...card.alternateGreetings, text.replace(/\r\n/g, "\n")];
-	setCardGreetings(path, pool);
-	return pool.length - 1;
-}
-
-/** 删除一条开场白（不能删光） */
-export function deleteCardGreeting(path: string, index: number): void {
-	const card = loadCardFile(path);
-	const pool = [card.firstMes, ...card.alternateGreetings];
-	if (pool.length <= 1) throw new Error("至少保留一条开场白");
-	if (index < 0 || index >= pool.length) throw new Error(`开场白序号越界：${index}`);
-	pool.splice(index, 1);
-	setCardGreetings(path, pool);
-}
-
-/**
- * 开场白上下移动（index 0=默认 first_mes，可与备选互换）。
- * delta: -1 上移 / +1 下移。返回新位置。
- */
-export function moveCardGreeting(path: string, index: number, delta: number): number {
-	const card = loadCardFile(path);
-	const pool = [card.firstMes, ...card.alternateGreetings];
-	if (pool.length <= 1) throw new Error("只有一条开场白，无法移动");
-	if (index < 0 || index >= pool.length) throw new Error(`开场白序号越界：${index}`);
-	const to = index + delta;
-	if (to < 0 || to >= pool.length) throw new Error(delta < 0 ? "已是第一条" : "已是最后一条");
-	const [item] = pool.splice(index, 1);
-	pool.splice(to, 0, item);
-	setCardGreetings(path, pool);
-	return to;
-}
-
-/** greetingIndex 在移动 index→to 后的新值 */
-export function remapGreetingIndexAfterMove(gi: number, from: number, to: number): number {
-	if (gi === from) return to;
-	if (from < to && gi > from && gi <= to) return gi - 1;
-	if (from > to && gi >= to && gi < from) return gi + 1;
-	return gi;
 }
 
 // ---------- 导出（JSON / PNG；可并入活跃世界书） ----------

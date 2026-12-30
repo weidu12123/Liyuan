@@ -11,6 +11,7 @@ import {
 	exportNovelManuscript,
 	markdownToPlainNovelText,
 	normalizeChapterFileName,
+	stripCardFrontendForExport,
 } from "../src/novel-export.ts";
 import { agentHistory } from "../src/stage/discussion.ts";
 import { STORY_CHECKPOINT_TYPE, StoryHistory, storyDirectory } from "../src/stage/story-history.ts";
@@ -153,5 +154,36 @@ describe("novel-export & user manuscript checkpoint replay", () => {
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+
+	it("strips card frontend blocks, <details> status panels, and --!> hidden comments for pure novel export", () => {
+		const raw = [
+			'<!--{"type":"character","name":"隐藏设定"}--!>',
+			"<details><summary>【状态栏】</summary>👤 姓名: 林远\n💰 资产: 45两</details>",
+			"<status_card>HP: 100 | 好感: 60</status_card>",
+			"下了无名青山，天地陡然宽阔。",
+			"```html\n<!DOCTYPE html><html><body><div>交互面板</div></body></html>\n```",
+			"晚风拂过茶棚。",
+		].join("\n\n");
+
+		const blockRule = {
+			name: "状态卡美化",
+			source: String.raw`<status_card>[\s\S]*?<\/status_card>`,
+			flags: "g",
+			replace: `<div class="status-card">$&</div>`,
+		};
+
+		const cleaned = stripCardFrontendForExport(raw, {
+			displayRules: [blockRule],
+			macros: { charName: "苏婉", userName: "林远" },
+		});
+		assert.equal(cleaned.includes("隐藏设定"), false, "剥除 --!> 隐藏注释");
+		assert.equal(cleaned.includes("45两"), false, "剥除 <details> 状态栏");
+		assert.equal(cleaned.includes("HP: 100"), false, "按卡显示正则剥除前端块");
+		assert.equal(cleaned.includes("交互面板"), false, "剥除围栏 HTML 面板");
+		assert.ok(cleaned.includes("下了无名青山") && cleaned.includes("晚风拂过茶棚"), "纯净正文完整保留");
+
+		const plain = markdownToPlainNovelText(cleaned);
+		assert.equal(plain, "下了无名青山，天地陡然宽阔。\n\n晚风拂过茶棚。");
 	});
 });

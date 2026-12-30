@@ -240,3 +240,80 @@ test("splitTextRuns: 表格与选项列表的既有行为不被引用块判据�
 	// 正文里句中出现的 > 不触发（判据只认行首）
 	assert.equal(splitTextRuns("他说 a > b 成立。")[0].kind, "text");
 });
+
+/* ── 讨论区结构化 Markdown（标题 / 列表 / 分割线 / 行内代码 / 链接） ── */
+
+test("splitMarkdownParts: 讨论区完整汇报结构（标题 + 段落 + 无序列表 + 分割线 + 有序列表）", () => {
+	const src = [
+		"## 删除结果",
+		"",
+		"已按你要求全部回滚，`grep -rn \"ny-\" preset memory` 零命中：",
+		"",
+		"- 删掉的新建文件（9 个）：`preset/agent/skills/ny-style`",
+		"  - 子项说明",
+		"- 还原 `preset/agent/preset.json` 采样：`temperature 0.85`",
+		"",
+		"---",
+		"",
+		"### 下一步",
+		"1. 读取编译净稿",
+		"   - 校验生效块",
+		"2. 存为全局预设并设为默认",
+	].join("\n");
+
+	const parts = splitMarkdownParts(src);
+	assert.deepEqual(
+		parts.map((p) => p.kind),
+		["heading", "text", "list", "hr", "heading", "list"],
+	);
+	assert.equal(parts[0].kind === "heading" ? parts[0].level : 0, 2);
+	assert.equal(parts[0].kind === "heading" ? parts[0].text : "", "删除结果");
+	assert.equal(parts[2].kind === "list" ? parts[2].ordered : true, false);
+	if (parts[2].kind === "list") {
+		assert.equal(parts[2].items.length, 3);
+		assert.equal(parts[2].items[0].depth, 0);
+		assert.equal(parts[2].items[1].depth, 1);
+		assert.equal(parts[2].items[1].text, "子项说明");
+	}
+	assert.equal(parts[4].kind === "heading" ? parts[4].level : 0, 3);
+	if (parts[5].kind === "list") {
+		assert.equal(parts[5].ordered, true);
+		assert.deepEqual(
+			parts[5].items.map((x) => [x.depth, x.ordered, x.text]),
+			[
+				[0, true, "读取编译净稿"],
+				[1, false, "校验生效块"],
+				[0, true, "存为全局预设并设为默认"],
+			],
+		);
+	}
+});
+
+test("splitMarkdownParts: 防误伤正文（#标签、破折号、负号不误判为标题/列表）", () => {
+	const src = "#无空格标签\n——破折号开头\n-5度也不算列表\n2026.无空格不算有序列表";
+	const parts = splitMarkdownParts(src);
+	assert.equal(parts.length, 1);
+	assert.equal(parts[0].kind, "text");
+});
+
+test("splitRpInline: 行内代码优先切分，防止内部引号/星号被误染为对白或斜体", () => {
+	const tokens = splitRpInline('执行 `grep -rn "ny-*" preset/` 后「雨停了」与 ~~旧方案~~ [文档](https://example.com)');
+	assert.deepEqual(
+		tokens.map((x) => [x.kind, x.text]),
+		[
+			["plain", "执行 "],
+			["code", 'grep -rn "ny-*" preset/'],
+			["plain", " 后"],
+			["quote", "「雨停了」"],
+			["plain", "与 "],
+			["del", "旧方案"],
+			["plain", " "],
+			["link", "文档"],
+		],
+	);
+	const linkTok = tokens[tokens.length - 1];
+	assert.equal(linkTok.kind === "link" ? linkTok.href : "", "https://example.com");
+	// 非 http/https/mailto 协议不转链接
+	const unsafe = splitRpInline("[点我](javascript:alert(1))");
+	assert.deepEqual(unsafe, [{ kind: "plain", text: "[点我](javascript:alert(1))" }]);
+});

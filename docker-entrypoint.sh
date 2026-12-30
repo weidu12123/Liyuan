@@ -49,7 +49,6 @@ link_data_file() {
   ln -sfn "$target" "/app/${name}"
 }
 link_data_file liyuan.agent.meta.json
-link_data_file liyuan-preset.json
 link_data_file .liyuan-personas.json
 link_data_file .liyuan-mcp.json
 
@@ -64,7 +63,7 @@ link_liyuan_data() {
   fi
   ln -sfn "$target" "/app/.liyuan/${name}"
 }
-for f in access.json settings.json output-contract.json output-contract.gen.json output-contract.declared.json output-contract.declared.raw.txt preset-override.json; do
+for f in access.json settings.json; do
   link_liyuan_data "$f"
 done
 
@@ -80,6 +79,5 @@ seed_assets() {
 }
 seed_assets /app/assets/cards     /app/assets/default/cards
 seed_assets /app/assets/lorebooks /app/assets/default/lorebooks
-seed_assets /app/skills           /app/assets/default/skills
 
 exec "$@"

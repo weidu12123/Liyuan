@@ -121,6 +121,9 @@ test("parseMcpServersMap: Claude-style stdio + sse", () => {
 
 test("discoverMcpCatalog merges project .mcp.json and liyuan-mcp; defaults off", () => {
 	const dir = mkdtempSync(join(tmpdir(), "liyuan-mcp-disc-"));
+	const isolatedAgentDir = mkdtempSync(join(tmpdir(), "liyuan-mcp-home-"));
+	const prevAgentDir = process.env.LIYUAN_CODING_AGENT_DIR;
+	process.env.LIYUAN_CODING_AGENT_DIR = isolatedAgentDir;
 	try {
 		resetMcpHubForTests();
 		writeFileSync(
@@ -157,7 +160,10 @@ test("discoverMcpCatalog merges project .mcp.json and liyuan-mcp; defaults off",
 		setDefaultEnabled(dir, "alpha", true);
 		assert.deepEqual(defaultSessionEnabledIds(dir), ["alpha"]);
 	} finally {
+		if (prevAgentDir === undefined) delete process.env.LIYUAN_CODING_AGENT_DIR;
+		else process.env.LIYUAN_CODING_AGENT_DIR = prevAgentDir;
 		rmSync(dir, { recursive: true, force: true });
+		rmSync(isolatedAgentDir, { recursive: true, force: true });
 		resetMcpHubForTests();
 	}
 });

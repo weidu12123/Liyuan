@@ -6,7 +6,7 @@
  * 页面重新可见或网络恢复时立刻补连。短闪断不立刻把 UI 打成「连接中」。
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { ClientFrame, ServerFrame } from "./wire.ts";
 
 export type ConnState = "connecting" | "open" | "closed";
@@ -158,14 +158,17 @@ export function useWire(onFrame: (frame: ServerFrame) => void, onState: (s: Conn
 		};
 	}, []);
 
-	return {
-		send: (frame) => {
-			const ws = wsRef.current;
-			if (ws && ws.readyState === WebSocket.OPEN) {
-				ws.send(JSON.stringify(frame));
-				return true;
-			}
-			return false;
-		},
-	};
+	return useMemo<WsHandle>(
+		() => ({
+			send: (frame: ClientFrame) => {
+				const ws = wsRef.current;
+				if (ws && ws.readyState === WebSocket.OPEN) {
+					ws.send(JSON.stringify(frame));
+					return true;
+				}
+				return false;
+			},
+		}),
+		[],
+	);
 }

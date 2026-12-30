@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>梨园 Liyuan · 官方使用说明与架构手册</title>
-  <meta name="description" content="梨园 Liyuan v1.6.5 官方说明文档：基于 pi 构建的 RP Agent，包含安装部署、双模式创作、外观主题中心、界面功能详解与常见问题解答。" />
+  <meta name="description" content="梨园 Liyuan V3 官方说明文档：基于统一内核构建的 RP 与小说创作 Agent，包含明文工作区、扮演/写作双模式、三板块提示词与方案快照、角色卡前端脚本、中转防拦截、英文全链路与常见问题解答。" />
   <link rel="icon" href="images/logo.png" type="image/png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -19,7 +19,7 @@
       <img class="brand-logo" src="images/logo.png" alt="梨园" />
       <div class="brand-title">
         梨园 <span>Liyuan</span>
-        <span class="badge-version">v1.6.5</span>
+        <span class="badge-version">V3</span>
       </div>
     </div>
 
@@ -153,7 +153,7 @@
           <div class="hero-meta-grid">
             <div class="meta-card">
               <div class="meta-card-label">当前版本</div>
-              <div class="meta-card-value">v1.6.5</div>
+              <div class="meta-card-value">v1.7.1</div>
             </div>
             <div class="meta-card">
               <div class="meta-card-label">内核</div>
@@ -199,7 +199,7 @@
                 <tr>
                   <td><strong>代码（Code）</strong></td>
                   <td>剧情正文（Story Prose）</td>
-                  <td>将叙事正文视为活的创作工件，区分扮演气泡与 Agent 一章一文件（<code>正文/*.md</code>）双模式。</td>
+                  <td>将叙事正文视为活的创作工件，扮演与写作双模式共用统一 <code>story/*.md</code> 书架与小说阅读器。</td>
                 </tr>
                 <tr>
                   <td><strong>局部改写（Edit / Patch）</strong></td>
@@ -214,7 +214,7 @@
                 <tr>
                   <td><strong>版本快照（Rewind / Checkpoint）</strong></td>
                   <td>检查点与分支回滚</td>
-                  <td>具备内容寻址的轻量快照仓（<code>历史/</code>），随改随存，支持任意改动行级 diff 与回退。</td>
+                  <td>具备内容寻址的统一版本库（<code>.liyuan/repo/</code>），随改随存，支持按正文/设定分范围行级 diff 与回退。</td>
                 </tr>
                 <tr>
                   <td><strong>上下文压缩（Compact）</strong></td>
@@ -227,9 +227,9 @@
                   <td>遇到重大剧情分歧时主动停笔，通过选择卡交由用户决策故事走向，实现人机真正共创。</td>
                 </tr>
                 <tr>
-                  <td><strong>规则分层（SYSTEM / AGENTS）</strong></td>
-                  <td>提示词三层体系</td>
-                  <td>引擎底层协议、全局追加准则与卡片世界法则分层存放，支持条目级单独开关。</td>
+                  <td><strong>提示词体系</strong></td>
+                  <td>三板块净骨架</td>
+                  <td>启动前加载 → 幕后推演 Skills → 脱壳执笔规则纵向三节点，支持条目开关与方案快照。</td>
                 </tr>
               </tbody>
             </table>
@@ -241,7 +241,7 @@
           </p>
           <ul>
             <li><strong>🎭 扮演模式（Roleplay Mode）</strong>：主打沉浸式剧情推演。底层技术调用在后台封闭，正文在消息流中作为拍级工件呈现，具备时间/地点/状态账本、登场名录与分支世界线回溯。</li>
-            <li><strong>📖 Agent 模式（Prose Agent Mode）</strong>：趋近于一般的 Coding Agent。正文与讨论层彻底分离：讨论区负责探讨、下达指令与修改意见，正文按「一章一文件」（<code>正文/001-章名.md</code>）持久化落盘，模型通过原生工具精准编辑文件，具备本地快照仓与行级 diff 回显。</li>
+            <li><strong>📖 写作（Agent）模式（Prose Agent Mode）</strong>：趋近于 Coding Agent。正文与讨论层彻底分离：讨论区负责探讨、下达指令与修改意见，正文按「一章一文件」（<code>story/001-章名.md</code>）持久化落盘，模型通过延时推演 + 脱壳执笔与原生工具精准编辑文件，具备统一版本库与行级 diff 回显。</li>
           </ul>
 
           <h3>1.3 安装与部署方式</h3>
@@ -372,7 +372,7 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
             <div class="step-item">
               <div class="step-title">第四步：让 Agent 人机协同写卡与自建世界</div>
               <p>
-                手头没有满意的角色卡？将顶栏模式切为「工作模式」，在对话框直接说：<em>“我想做一张修仙门派长老的角色卡，请帮我规划背景与技能，并录入工坊大纲”</em>。背后的 <code>card-authoring</code> 技能会自动调度工具集，遵循规范自动生成并落盘保存。
+                手头没有满意的角色卡？在工作区顶栏切到「写作模式」，在对话框直接说：<em>“我想做一张修仙门派长老的角色卡，请帮我规划背景与世界书条目并直接写进工作区”</em>。背后的 <code>card-authoring</code> 技能会自动调度文件与预览工具，按 V3 明文结构落盘并校验。
               </p>
             </div>
           </div>
@@ -419,7 +419,19 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                   </li>
                   <li class="keypoint-item">
                     <strong>底部自适应工具</strong>
-                    Agent 模式下自动切换为「存档」「回退」「上传」，屏蔽不相关的扮演专属动作。
+                    Agent 模式下自动切换为「存档」「回退」「上传」，屏蔽不相关的扮演专属动作；移动端底栏与主视窗严格避让，确保列表最底项可完整点选。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>同工作区双模式融合 & 无工作区独立会话</strong>
+                    同一角色卡工作区内随时在「扮演」与「写作（Agent）」之间一键切换，共享 <code>story/*.md</code> 小说阅读器与实时状态栏，会话轨道物理隔离、不污染主剧情；同时支持不绑定工作区的全局独立会话，用于随时讨论、整理预设与跨工作区资产。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>状态栏手动更新与名录整理</strong>
+                    状态栏支持双端纵向滚动，顶部新增「手动更新」按钮可随时补跑最新一轮状态刷新；登场名录各分节提供「清理非活跃」一键按钮与单条「合并」去重，转场时在场角色自动跟随当前场景。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>中断保留正文与自动断点续写</strong>
+                    生成途中遇到敏感词拦截或网络波动时，不再清空已输出正文，自动重试改为从截断处继续往下写并无缝拼接。
                   </li>
                 </ul>
               </div>
@@ -465,19 +477,19 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
                     <strong>一章一文件</strong>
-                    正文按 <code>正文/001-章名.md</code> 在磁盘独立排列，文件名即阅读顺序。正文完全开放原生读写，不再污染对话历史。
+                    正文按 <code>story/001-章名.md</code> 在磁盘独立排列，文件名即阅读顺序。扮演与写作双模式共用同一书架，不再污染讨论历史。
                   </li>
                   <li class="keypoint-item">
-                    <strong>快照仓与行级 Diff</strong>
-                    每次改动在 <code>历史/</code> 沉淀内容寻址快照与检查点，过程条展开显示绿色/红色行级差异，随时双击恢复或回到某次输入。
+                    <strong>统一版本库与行级 Diff</strong>
+                    每次改动在 <code>.liyuan/repo/</code> 沉淀内容寻址快照与检查点，支持按正文/设定分范围查看绿色/红色行级差异并一键回滚。
                   </li>
                   <li class="keypoint-item">
-                    <strong>多项目物理隔离守卫</strong>
-                    沙箱底层严格以当前项目为界，严禁任何工具跨项目读取、编辑、搜索或探测，保障卡下各个小说的绝对独立纯净。
+                    <strong>多项目物理隔离与项目工作空间</strong>
+                    「项目资产」面板支持查看与编辑模型在当前项目内创建的全部文件与子文件夹；当前项目空间内读写免反复弹窗，跨项目或越界修改外部文件则被沙箱严格拦截。
                   </li>
                   <li class="keypoint-item">
                     <strong>双端自适应交互</strong>
-                    桌面端支持鼠标拖拽正文与讨论的比例（20%~85%），双击恢复 60%；手机端支持顺畅的双轨滑动手势。
+                    桌面端支持鼠标拖拽正文与讨论的比例（20%~85%），双击恢复 60%，预览小窗支持自由拖拽移动与缩放；手机端支持顺畅的双轨滑动手势。
                   </li>
                 </ul>
               </div>
@@ -511,7 +523,11 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                   </li>
                   <li class="keypoint-item">
                     <strong>最大回复长度</strong>
-                    推荐 <code>16384</code>，确保模型输出长段落正文时不被截断。
+                    推荐 <code>16384</code>；后台状态更新与前情摘要模型同样遵循连接配置中各自模型的「最大回复」上限，不再被固定长度截断。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>默认开启原生看图</strong>
+                    连接配置中未单独指定输入能力的模型，默认即可直接识图，无需手动编辑配置文件补写图片输入能力。
                   </li>
                 </ul>
               </div>
@@ -520,9 +536,9 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
 
           <!-- 3.5 提示词体系 -->
           <div id="part3-ui-prompts" style="padding-top: 16px;">
-            <h3>3.5 提示词分层体系</h3>
+            <h3>3.5 提示词分层、角色卡前端与中转防拦截</h3>
             <p>
-              严守「禁止堆叠提示词」铁律，梨园的提示词由三处独立载体构成，互不污染：
+              严守「禁止堆叠提示词」铁律，梨园的提示词由三处独立载体构成，互不污染，并原生支持角色卡动态前端与纯后端发包中转保护：
             </p>
             <div class="screen-card">
               <div class="screen-card-header">
@@ -536,19 +552,23 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                 <img class="screen-img" src="images/05-prompt-system.png" alt="全局提示词体系" />
               </div>
               <div class="screen-card-body">
-                <div class="screen-card-title">三层提示词定位</div>
+                <div class="screen-card-title">三板块提示词、方案快照与中转防拦截</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>全局层 (SYSTEM / APPEND_SYSTEM)</strong>
-                    <code>SYSTEM.md</code> 定义基础环境认知；<code>APPEND_SYSTEM.md</code> 条目化管理核心准则，支持单项开关。
+                    <strong>1. 启动前加载（SYSTEM / APPEND_SYSTEM / AGENT_APPEND_SYSTEM）</strong>
+                    <code>SYSTEM.md</code> 定义基础环境认知，按模式叠加 <code>APPEND_SYSTEM.md</code>（扮演）或 <code>AGENT_APPEND_SYSTEM.md</code>（写作）；未手改的内置模板会随「界面语言」在中英正本间自动无损切换。
                   </li>
                   <li class="keypoint-item">
-                    <strong>卡档案 (AGENTS.md)</strong>
-                    存放卡私有规则与人设法则。<strong>底稿由系统纯粹生成，世界书条目由镜像动态持有，绝不硬编码抄进底稿</strong>，彻底消除无主孤儿条目。
+                    <strong>2. 幕后推演（按需 Skills）与 3. 动笔写正文（RP_WRITER / AGENT_WRITER）</strong>
+                    幕后推演由两级 <code>skills/</code> 按需读取指导分析；动笔脱壳通道直接注入节点 3 执笔条目（人称、控玩家、篇幅、转述、内心、去八股），并支持在模式栏下方一键「初始化 / 预设 / 保存」三板块方案快照。
                   </li>
                   <li class="keypoint-item">
-                    <strong>装配层 (预设库)</strong>
-                    作为数据解析外部酒馆预设，自动分拣机制段与写作规则，避免硬编码污染。
+                    <strong>角色卡动态脚本、EJS 模板与酒馆参考预设编译</strong>
+                    完整支持复杂角色卡前端界面、自定义交互脚本、MVU 状态联动与 EJS 动态条件模板；<code>assets/presets/</code> 中的第三方酒馆预设支持编译净稿预览与无损开关调整。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>中转防拦截与自愈保护（「设置 → 引擎设置 → 发包与中转策略」）</strong>
+                    全模式生效，提供「工具参数交稿（deliver_prose）」「上下文打包」「防路由混淆」选项；遭遇上游输入拦截或静默拒答时自动在当次请求内逐级切换策略重试。
                   </li>
                 </ul>
               </div>
@@ -573,16 +593,16 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                 <div class="screen-card-title">世界书核心机制</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>宽屏大展板 (LoreDetailCenter)</strong>
-                    电脑端点击条目「详情」直接在主视窗舒展呈现大字号标题、属性胶囊与宽大编辑域，支持 <code>Esc</code> 一键关闭。
+                    <strong>纯明文目录与逐级抽屉编辑</strong>
+                    工作区世界书直接以 <code>lore/&lt;书名&gt;/*.md</code> 明文存放，支持在左栏世界书抽屉与 420px 详情子栏直接编辑并立即生效，按 <code>Esc</code> 可快速关闭。
                   </li>
                   <li class="keypoint-item">
-                    <strong>无主条目自动收口</strong>
-                    删除或更换世界书时，系统无条件执行全量软刷新与镜像对账，自动剥除历史遗留无主条目，0 残留。
+                    <strong>按值拷入、零无主残留</strong>
+                    从全局共享世界书库拷入工作区均为按值复制、独立维护；删除或编辑条目直接操作明文文件，无需维护旧版镜像同步，彻底零残留。
                   </li>
                   <li class="keypoint-item">
-                    <strong>按需检索与蓝灯常驻</strong>
-                    常驻设定进入卡档案镜像，普通词条在需要时通过检索工具命中，不撑爆提示词窗口。
+                    <strong>绿灯按需查阅 + 蓝灯 32k 智能安全阀</strong>
+                    绿灯条目通过内置文件工具按需检索；蓝灯常驻条目默认走「智能 32k」安全阀（≤ 32k 全量直注，超限整条降级为带精确路径的目录索引按需 <code>read</code>），也可一键切为全量常驻或全部按需索引。
                   </li>
                 </ul>
               </div>
@@ -754,16 +774,20 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
                 <div class="screen-card-title">长文防爆与防漂移机制</div>
                 <ul class="keypoints-list">
                   <li class="keypoint-item">
-                    <strong>固定楼层压缩周期 (建议 20~30 轮)</strong>
-                    每满周期自动将早期正文提炼为接力摘要，原文归档入库，保持窗口轻量。
+                    <strong>固定周期压缩与上下文被动兜底</strong>
+                    扮演模式支持按固定拍数（默认 20~30 轮）提炼前情提要，并在上下文接近窗口上限时自动触发被动压缩（周期设为 <code>0</code> 时同样生效）；底部消息数严格对齐当前活动分支，压缩完成后「项目资产 → 前情提要」即时刷新。
                   </li>
                   <li class="keypoint-item">
-                    <strong>关键词扫描深度 (建议 4 轮)</strong>
-                    被动触发设定条目时仅回溯近拍，避免扫进陈旧剧情。
+                    <strong>英文全链路体验切换（「界面语言」）</strong>
+                    切换为英文后，界面文案、斜杠命令、过程条、状态栏与名录、桌面菜单以及内置系统提示词和工具交互均同步切换为英文；叙事正文与前情摘要本身则完全顺应当前对话、角色卡与预设的语言。
                   </li>
                   <li class="keypoint-item">
-                    <strong>全量一键备份与物理迁移</strong>
-                    在设置区可一键导出数据 zip 快照，导入时自动保留回退快照防止覆盖。
+                    <strong>Turbo 模式（「agent 行为」）</strong>
+                    开启前需二次确认；开启后完全放开沙箱目录隔离、终端命令执行询问与世界书/记忆写入限制，适合在个人设备上追求免打断自动化操作时启用。
+                  </li>
+                  <li class="keypoint-item">
+                    <strong>关键词扫描深度与全量快照备份</strong>
+                    被动触发世界书仅回溯近拍（建议 4 轮）避免扫进陈旧剧情；设置区支持一键导出全量数据 zip 快照，导入时自动先留回退快照防止误覆盖。
                   </li>
                 </ul>
               </div>
@@ -780,12 +804,11 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
 
           <div class="faq-group">
             <details class="faq-item">
-              <summary class="faq-summary">Q1：扮演模式、工作模式与 Agent 模式有什么区别？何时选用？</summary>
+              <summary class="faq-summary">Q1：扮演模式与写作（Agent）模式有什么区别？何时选用？</summary>
               <div class="faq-content">
                 <ul>
-                  <li><strong>🎭 扮演模式</strong>：用于与角色沉浸式演播。技术细节被封闭，正文在气泡中流式展现，自动记账好感与世界状态。</li>
-                  <li><strong>📖 Agent 模式</strong>：用于长篇小说/剧本独立创作。正文与讨论区彻底分流，讨论出结论后模型自动落盘为一章一文件（<code>001-初雪.md</code>），具备本地快照仓与行级 diff。</li>
-                  <li><strong>🛠️ 工作模式</strong>：在扮演中随时切入边聊边改卡片、调试前端正则或增删词条，改完切回扮演继续演出，调试 chatter 不污染剧情。</li>
+                  <li><strong>🎭 扮演模式</strong>：用于与角色沉浸式演播。技术细节被封闭，正文在气泡中流式展现，自动记账好感与世界状态，并同步归档到统一正文目录。</li>
+                  <li><strong>📖 写作（Agent）模式</strong>：用于长篇小说协作创作、角色卡改写、前端正则/脚本调试与设定整理。讨论区与正文 <code>story/*.md</code> 分离，拥有完整沙箱文件读写权限、分范围版本回退与延时反推构思流程，改完随时一键切回扮演。</li>
                 </ul>
               </div>
             </details>
@@ -806,42 +829,50 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
               <div class="faq-content">
                 在会话树中点击项目行的红色垃圾桶删除项目时，系统会：
                 <ol>
-                  <li>递归彻底删除子项目目录（包含正文、历史快照、会话、状态账本、面板与向量记忆）；</li>
-                  <li>同步物理删除卡文件夹内的复盘文件（<code>记忆/局/<id>.md</code>）；</li>
-                  <li>从清单中注销并登记进遗忘名单，驱动重新合并，彻底抹除已删局的所有剧情事实。</li>
+                  <li>软删整个工作区至回收站（包含正文、版本库、会话、状态账本、面板与向量记忆）；</li>
+                  <li>删章或回退时，统一向量记忆同步器按 <code>story/*.md</code> 内容 SHA 自动剔除已消失章节的向量分片；</li>
+                  <li>统一前情（<code>.liyuan/recap.json</code>）自动按章 SHA 失效清理，彻底抹除已删内容的剧情残留。</li>
                 </ol>
                 若删除的是当前正在打开的项目，系统会自动平滑切至同模式其它项目（或新开空白项目），体验丝滑无阻。
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q4：为什么删除世界书后，卡档案里的世界书条目不会变成“无主残留”？</summary>
+              <summary class="faq-summary">Q4：为什么修改或删除世界书条目后，不会出现“无主残留”？</summary>
               <div class="faq-content">
-                在 v1.6.3 中，卡档案（<code>AGENTS.md</code>）底稿建立时不再硬编码抄录世界书常驻条目，世界书条目 100% 由动态镜像机制（<code>syncLorebookMirror</code>）独立持有并带上来源后缀。删除或更换世界书时，系统会自动剥除历史遗留条目，绝不制造或遗留无主条目。
+                V3 工作区彻底废除了旧版 <code>AGENTS.md</code> 世界书镜像抄录机制，引擎直接按实时文件读取 <code>lore/&lt;书名&gt;/*.md</code>。修改、停用或删除世界书条目即时生效，永不产生无主残留。
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q5：旁路模型（Side Model）用于记账为什么必须关闭思考？</summary>
+              <summary class="faq-summary">Q5：旁路模型（Side Model）用于记账与摘要该如何配置？</summary>
               <div class="faq-content">
-                旁路模型用于在每轮末尾异步更新变量账本与人物名录。记账属于快速结构化提炼，必须将思考档设为 <code>off</code>。若开启思考，每轮末尾可能需要额外等待几十秒甚至几分钟，极大拖慢推演节奏。
+                旁路模型用于在每轮末尾异步更新变量账本、人物名录以及提炼前情提要。记账属于快速结构化提炼，建议将思考档设为 <code>off</code> 以免每轮末尾额外等待；同时自 v1.7.1 起，旁路模型严格遵循连接配置中自身设置的「最大回复」上限，建议设为 <code>4096</code> 及以上（若开启思考则建议更高），避免输出被截断导致本轮状态更新失败。若状态偶发未刷新，可直接点击状态栏顶部的「手动更新」按钮补跑。
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q6：连接 API 时遇到 400 报错或 Invalid Argument 怎么处理？</summary>
+              <summary class="faq-summary">Q6：连接 API 时遇到 400 报错、输入拦截或中途断线怎么处理？</summary>
               <div class="faq-content">
-                请对照以下三点快速排查：
+                请对照以下几项排查：
                 <ol>
                   <li><strong>思考档位 (Thinking Mode)</strong>：非推理型模型不支持思考参数，传入思考档名会导致接口拒绝，请设为 <code>off</code>；</li>
                   <li><strong>Base URL 端点格式</strong>：中转聚合站或第三方反代地址末尾是否正确补全了 <code>/v1</code> 或 <code>/v1/</code>；</li>
-                  <li><strong>上下文容量上限</strong>：确认填写的 Context Window 数值未超过该模型所允许的最大输入边界。</li>
+                  <li><strong>中转输入拦截或静默拒答</strong>：在「全局空间 → 设置 → 引擎设置 → 发包与中转策略」开启工具参数交稿、上下文打包或防路由混淆，系统也会在拦截时自动逐级切换策略重试；</li>
+                  <li><strong>生成中途报错截断</strong>：已输出的正文会被自动保留，重试将从断点处续写并无缝拼接，不会整段丢失。</li>
                 </ol>
               </div>
             </details>
 
             <details class="faq-item">
-              <summary class="faq-summary">Q7：如何把角色卡、会话与记忆数据完整迁移到另一台设备？</summary>
+              <summary class="faq-summary">Q7：切换界面语言为英文后，正文与前情摘要会强制变成英文吗？</summary>
+              <div class="faq-content">
+                不会。界面语言切为英文后，前端外壳、斜杠命令、过程条、状态栏、桌面菜单以及未手改过的内置系统提示词会全链路切为英文；而剧情正文与前情摘要的写作语言始终顺应当前对话、角色卡与预设本身的语言，引擎不再强行干预叙事语种。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">Q8：如何把角色卡、会话与记忆数据完整迁移到另一台设备？</summary>
               <div class="faq-content">
                 梨园采用一卡一目录的物理独立设计：
                 <ul>
@@ -872,7 +903,7 @@ npm run web          # 启动服务，浏览器打开 http://127.0.0.1:7620</cod
 
   <!-- ================= 页脚 Footer ================= -->
   <footer class="site-footer">
-    <p>梨园 Liyuan v1.6.5 · 基于 pi 构建的 RP Agent · Bringing Coding Agent Superpowers to Roleplay</p>
+    <p>梨园 Liyuan V3 · 统一内核 RP &amp; 写作 Agent · Bringing Coding Agent Superpowers to Roleplay</p>
     <p style="margin-top: 6px; font-size: 0.8rem;">
       <a href="https://github.com/weidu12123/Liyuan" target="_blank" rel="noreferrer">GitHub 仓库</a> ·
       <a href="https://github.com/weidu12123/Liyuan/releases/latest" target="_blank" rel="noreferrer">发布与更新</a> ·

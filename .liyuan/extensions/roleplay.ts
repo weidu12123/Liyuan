@@ -7,25 +7,20 @@
  * 剧情向压缩接管 → 每轮后场记记账 + 一致性审计（旁侧模型，D10：产出是数据与告警，绝不碰正文）。
  */
 
-import { existsSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { readFileSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@liyuan/agent-runtime";
-import { publishStageConnection, type StageHooks } from "../../src/stage/bridge.ts";
-import { completeSimple } from "@liyuan/ai/compat";
-import { Type } from "typebox";
 import { StoryHistory, listStoryFiles, storyDirectory } from "../../src/stage/story-history.ts";
-import { getUiLocale } from "../../src/i18n/index.ts";
-import { isShippedSlotDefault, shippedSlotPrompt } from "../../src/user-rules.ts";
 
 import { loadCardFile } from "../../src/card.ts";
-import { buildImportBlock, cleanChat, parseStChat, serializeForImportSummary } from "../../src/chatlog.ts";
+import { isV3WorkspaceDir, resolveWorkspace } from "../../src/workspace.ts";
+import { WorkspaceRepo } from "../../src/workspace-store/repo.ts";
+import { invalidateWorkspaceRecapIfStale } from "../../src/workspace-store/recap.ts";
+import { readWorkspaceCardData } from "../../src/workspace-codec.ts";
 import { findCommand } from "../../src/commands.ts";
-import { buildGreeting } from "../../src/greeting.ts";
+import { resolveGreetingSelection } from "../../src/greeting.ts";
 import { storyBranch } from "../../src/conversation-mode.ts";
-import { memorySearch } from "../../src/memory/index.ts";
-import { checkWriteGate } from "../../src/tools/gate.ts";
 import {
 	applyDisabledLore,
 	loadLorebookFile,
@@ -34,39 +29,18 @@ import {
 	searchEntries,
 	setMountedLorebooks,
 } from "../../src/lorebook.ts";
+import { resetDisplayTagExtras } from "../../src/postprocess.ts";
 import {
-	addFoldTags,
-	discoverFoldTagsFromTexts,
-	resetDisplayTagExtras,
-} from "../../src/postprocess.ts";
-import {
-	activePanels,
-	closePanel,
 	loadPanels,
-	PANEL_SOFT_LIMIT,
-	savePanels,
-	writePanel,
 	type PanelMap,
 } from "../../src/panels.ts";
-import { normalizeRpPreset, type RpPreset } from "../../src/preset.ts";
-import { registerStoryPanelSync, registerStoryStateSync } from "../../src/story-sync.ts";
-import { buildRpSummaryPrompt, buildScribeTurnPrompt, parseScribeResult } from "../../src/scribe.ts";
 import { isBackstageText } from "../../src/stance.ts";
 import {
-	applyPatch,
-	canonicalizeCharacterKeys,
 	defaultState,
 	formatState,
 	loadState,
 	saveState,
 } from "../../src/state.ts";
-import {
-	importLocalAudio,
-	loadTtsConfig,
-	saveAudioBuffer,
-	synthesizeSpeech,
-	ttsConfigHint,
-} from "../../src/tts.ts";
 import {
 	defaultSessionEnabledIds,
 	getMcpHub,
@@ -75,8 +49,8 @@ import {
 	sanitizeServerId,
 	type McpToolDescriptor,
 } from "../../src/mcp.ts";
-import { dir, resolveConfigPath } from "../../src/paths.ts";
-import { chatDataPath, chatModeOfSessionDir } from "../../src/cardspace.ts";
+import { resolveConfigPath } from "../../src/paths.ts";
+import { chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isGlobalSessionDir } from "../../src/cardspace.ts";
 import { DEFAULT_CONFIG, type CharacterCard, type LorebookEntry, type RpConfig, type WorldState } from "../../src/types.ts";
 import {
 	buildAncestryIndex,
@@ -94,27 +68,6 @@ import {
 	type TreeEntryLite,
 } from "../../src/worldline.ts";
 
-// 剧情工具（world_state_update 于 F3 还给主演——场记已兜底，主演亲手记账更及时，PLAN-PHASE3 §6.3；
-// lorebook_write：新造设定固化为正典，写入补充设定集 .liyuan-lore/，用户原始世界书永远只读；
-// show_image / show_audio / show_video：媒体通道交付；panel_*：agent 自建面板（PLAN-PHASE4 柱 2）。
-// skill_save 不在剧情侧（2026-07-14 拆分）：沉淀是工程活，归工作模式；使用权（read 笔记照调）仍在剧情侧）
-const RP_TOOLS = [
-	"lorebook_search",
-	"world_state_get",
-	"world_state_update",
-	"show_image",
-	"show_audio",
-	"show_video",
-	"show_html",
-	"tts",
-	"panel_write",
-	"panel_read",
-	"panel_close",
-];
-
-/** 决策门禁工具（PLAN-PHASE4 柱 1）：仅 creationMode==="ask" 时进活跃集，停笔向用户询问剧情决策 */
-const ASK_TOOL = "ask_director";
-
 /** 命令描述统一取自清单（src/commands.ts，与 Web 补全同源） */
 const cmdDesc = (name: string): string => {
 	const c = findCommand(name);
@@ -124,55 +77,9 @@ const cmdDesc = (name: string): string => {
 export default function roleplayExtension(pi: ExtensionAPI) {
 	let rpMode = true;
 	let savedTools: string[] | null = null;
-	let activeStage: StageHooks | undefined;
-	const stageToolErrors = new Set<string>();
-	let unpublishStage: (() => void) | undefined;
-	const rpToolDefinitions = new Map<string, ToolDefinition<any>>();
-	// 保留命令/非台上路径的工具定义；演出期间临时切到当前拍的完整工具清单。
+	// MCP 等命令侧外设工具注册入口；主舞台演出已全部迁入 src/kernel/loop.ts。
 	const registerRpTool = (tool: ToolDefinition<any>) => {
-		rpToolDefinitions.set(tool.name, tool);
-		if (!activeStage?.toolNames.includes(tool.name)) pi.registerTool(tool);
-	};
-
-	const connectStage = (sessionId: string) => {
-		unpublishStage?.();
-		unpublishStage = publishStageConnection(sessionId, {
-			activate(hooks, tools) {
-				if (activeStage) throw new Error("当前会话已有一拍正在运行");
-				const previousTools = pi.getActiveTools();
-				const restore = () => {
-					activeStage = undefined;
-					stageToolErrors.clear();
-					for (const tool of tools) {
-						const previous = rpToolDefinitions.get(tool.name);
-						if (previous) pi.registerTool(previous);
-					}
-					pi.setActiveTools(previousTools);
-				};
-				try {
-					activeStage = hooks;
-					for (const tool of tools) {
-						pi.registerTool({
-							...tool,
-							label: tool.name,
-							parameters: tool.parameters as any,
-							executionMode: "sequential",
-							async execute(id, input, signal) {
-								const result = await hooks.execute(tool.name, id, input as Record<string, unknown>, signal);
-								// Native AgentToolResult carries content/details; error state is applied by tool_result.
-								if (result.isError) stageToolErrors.add(id);
-								return { content: result.content, details: result.details, ...(result.terminate ? { terminate: true } : {}) };
-							},
-						});
-					}
-					pi.setActiveTools(hooks.toolNames);
-				} catch (error) {
-					restore();
-					throw error;
-				}
-				return restore;
-			},
-		});
+		pi.registerTool(tool);
 	};
 
 	let config: RpConfig = { ...DEFAULT_CONFIG };
@@ -183,12 +90,9 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 	// agent 自建面板（柱 2）：与 state 同一套「磁盘缓存 + 会话树快照」机制
 	let panels: PanelMap = {};
 	let panelsFile = "";
-	let preset: RpPreset | null = null;
 	/** 项目根（工具执行时无 ctx.cwd，session_start 捕获） */
 	let appCwd = process.cwd();
-	// 场记记账：进行中标志（防重入）；连续性审查已关闭
-	let scribeBusy = false;
-				// MCP 外设（柱 4）：本会话启用集 + 已注册工具（agent 绑对话，新对话=新窗口）
+	// MCP 外设（柱 4）：本会话启用集 + 已注册工具（agent 绑对话，新对话=新窗口）
 	let sessionMcpEnabled: string[] = [];
 	let mcpToolNames: string[] = [];
 	const mcpRegistered = new Set<string>();
@@ -212,23 +116,17 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 	 */
 	const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 	const applyRpToolset = () => {
-		if (activeStage) return; // 本拍工具集归台上快照；热更新不能混入旧工具。
-		// 决策门禁开时把 ask_director 并入剧情工具集（silent 档不注册，模型无从调用=旧行为）
-		const rpTools = config.creationMode === "ask" ? [...RP_TOOLS, ASK_TOOL] : RP_TOOLS;
-		const withMcp = [...rpTools, ...mcpToolNames];
 		if (config.backendControl !== false) {
-			const general = (savedTools ?? []).filter(
-				(t) => !rpTools.includes(t) && t !== ASK_TOOL && !t.startsWith("mcp__") && !mcpToolNames.includes(t),
-			);
+			const general = (savedTools ?? []).filter((t) => !t.startsWith("mcp__") && !mcpToolNames.includes(t));
 			const base = general.length > 0 ? general : BUILTIN_TOOLS;
 			try {
-				pi.setActiveTools([...new Set([...base, ...withMcp])]);
+				pi.setActiveTools([...new Set([...base, ...mcpToolNames])]);
 				return;
 			} catch {
-				// 个别工具名不可用：回落纯剧情工具集
+				// 个别工具名不可用：回落 MCP 集
 			}
 		}
-		pi.setActiveTools(withMcp);
+		pi.setActiveTools([...mcpToolNames]);
 	};
 
 	/** 把 hub 里已连接的 MCP 工具 register 进 agent（同名跳过，避免 reload 重复注册报错） */
@@ -371,48 +269,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		}
 	};
 
-	/** 面板落盘 + 快照（工具执行处共用）。写文件触发 server 的 fs.watch → panels 帧推送前端 */
-	const persistPanels = () => {
-		if (panelsFile) savePanels(panelsFile, panels);
-		snapshotPanels();
-	};
-
-	/**
-	 * 从磁盘收编面板（助手 / REST / 面板坞改动后磁盘更新、扩展内存可能仍旧）。
-	 * 每轮 LLM 前调用，避免剧情侧 panel_write 用陈旧内存把右侧改动盖回档。
-	 * 亦注册给 server 写盘后直调（避免 /panelsync 走 prompt 队列死锁）。
-	 */
-	const syncPanelsFromDisk = () => {
-		if (!panelsFile) return;
-		try {
-			const disk = loadPanels(panelsFile);
-			if (JSON.stringify(disk) !== JSON.stringify(panels)) {
-				panels = disk;
-				snapshotPanels();
-			}
-		} catch {
-			// 盘不可读时保持内存
-		}
-	};
-
-	/** 同 syncPanelsFromDisk：世界状态经助手/面板编辑后，剧情侧须从盘对齐 */
-	const syncStateFromDisk = () => {
-		if (!stateFile) return;
-		try {
-			const disk = { ...defaultState(), ...loadState(stateFile) };
-			if (JSON.stringify(disk) !== JSON.stringify(state)) {
-				state = disk;
-				snapshotState();
-			}
-		} catch {
-			// 保持内存
-		}
-	};
-
-	// 供 server importPanels / applyStatePatch 直调（不经 slash 命令桥）
-	registerStoryPanelSync(syncPanelsFromDisk);
-	registerStoryStateSync(syncStateFromDisk);
-
 	/** 从当前剧情分支上最近的面板快照恢复；无快照返回 false */
 	const restorePanelsFromBranch = (sm: { getBranch: (fromId?: string) => unknown[] }): boolean => {
 		try {
@@ -428,38 +284,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			// 树读取失败按无快照处理
 		}
 		return false;
-	};
-
-	/** 旁侧模型调用（场记/审计/摘要/别名共用）。返回文本或 null；错误上抛由调用方定夺 */
-	type SideCtx = Pick<ExtensionContext, "model" | "modelRegistry">;
-	const sideComplete = async (
-		ctx: SideCtx,
-		systemPrompt: string,
-		userText: string,
-		maxTokens: number,
-		signal?: AbortSignal,
-	): Promise<string | null> => {
-		if (!ctx.model) return null;
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
-		if (!auth.ok) throw new Error(auth.error);
-		const { apiKey, headers, baseUrl, env } = auth;
-		const response = await completeSimple(
-			baseUrl ? { ...ctx.model, baseUrl } : ctx.model,
-			{
-				systemPrompt,
-				messages: [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }],
-			},
-			{ apiKey, headers, env, signal, maxTokens },
-		);
-		if (response.stopReason === "error") {
-			throw new Error(response.errorMessage || "side model error");
-		}
-		const text = response.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map((c) => c.text)
-			.join("\n")
-			.trim();
-		return text || null;
 	};
 
 	/** 从任意消息对象提取纯文本（user 字符串、assistant/custom 内容块） */
@@ -514,455 +338,12 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		return result.cancelled ? "cancelled" : "injected";
 	};
 
-		// ---------- 幕后工具 ----------
-
-	try {
-		registerRpTool({
-			name: "lorebook_search",
-			label: "世界书检索",
-			description:
-				"Search the roleplay lorebook (world info) for setting details: places, races, history, characters, magic. Lore text is in English — use English keywords. Call this BEFORE writing narrative that involves world details you are not fully sure about.",
-			parameters: Type.Object({
-				query: Type.String({ description: "Keywords in the lorebook's own language" }),
-			}),
-			async execute(_id, params) {
-				const hits = searchEntries(entries, params.query, 3);
-				if (hits.length === 0) {
-					return { content: [{ type: "text", text: "No matching lore entries. The detail is unwritten — invent it consistently with established facts, then record important inventions via world_state_update (plot_threads or flags)." }] };
-				}
-				const text = hits
-					.map((h) => `### ${h.entry.comment || h.entry.keys[0] || "entry"} (keys: ${h.entry.keys.join(", ")})\n${h.entry.content}`)
-					.join("\n\n");
-				return { content: [{ type: "text", text }], details: { hits: hits.map((h) => ({ uid: h.entry.uid, score: h.score })) } };
-			},
-		});
-
-		registerRpTool({
-			name: "world_state_get",
-			label: "查看世界状态",
-			description: "Get the current structured world state (time, location, character affinity/status, inventory, flags, plot threads). Call when unsure about established facts.",
-			parameters: Type.Object({}),
-			async execute() {
-				return { content: [{ type: "text", text: formatState(state) + "\n\nRAW:\n" + JSON.stringify(state) }] };
-			},
-		});
-
-		// 索引→检索闭环：【登场名录】/【设定集索引】告诉模型「存在什么」,这个工具负责「取细节」。
-		// 检索范围 = 剧情库(滚动摘要 + 压缩归档的早期正文) + 额外库(导入资料)。
-		registerRpTool({
-			name: "memory_search",
-			label: "检索剧情记忆",
-			description:
-				"Search archived story memory (early narrative compressed out of context, rolling summaries, imported documents) by keyword or question. Call BEFORE re-introducing a character/item/plot thread listed in 【登场名录】 whose details you no longer have — do not invent facts about things that were established earlier. Query in the story's language.",
-			parameters: Type.Object({
-				query: Type.String({ description: "Keywords or a short question about past events" }),
-			}),
-			async execute(_id, params, _signal, _onUpdate, ctx) {
-				const scope = {
-					sessionId:
-						typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "_default",
-					card: config.card || undefined,
-				};
-				const [narrative, external] = await Promise.all([
-					memorySearch(appCwd, scope, "narrative", params.query).catch(() => []),
-					memorySearch(appCwd, scope, "external", params.query).catch(() => []),
-				]);
-				const hits = [...narrative, ...external].sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, 6);
-				if (hits.length === 0) {
-					return {
-						content: [
-							{
-								type: "text",
-								text: "记忆库无命中（可能未启用向量记忆，或该内容未被归档）。不要臆造当年的具体细节——正文里模糊化处理（角色可以「记不太清」），或沿用【世界状态】【登场名录】里已有的事实。",
-							},
-						],
-					};
-				}
-				const text = hits
-					.map((h, i) => {
-						const tag = h.meta?.title || h.meta?.fileName || h.meta?.source || "记忆";
-						return `${i + 1}. 〔${tag}〕${h.text}`;
-					})
-					.join("\n\n");
-				return { content: [{ type: "text", text }], details: { count: hits.length } };
-			},
-		});
-
-		registerRpTool({
-			name: "world_state_update",
-			label: "更新世界状态",
-			description:
-				"Record persistent changes to the world state. Call IMMEDIATELY when: time/location changes, items gained/lost, injuries/recovery, affinity or relationship shifts, promises made, new plot threads opened or resolved. Semantics: time/location = replace; characters/flags = per-key merge (null deletes); inventory/plot_threads = pass the COMPLETE new array (full replace).",
-			parameters: Type.Object({
-				time: Type.Optional(Type.String({ description: "In-story time, e.g. '第二天清晨'" })),
-				location: Type.Optional(Type.String()),
-				characters: Type.Optional(
-					Type.Record(
-						Type.String({
-							description:
-								"Character name — use the EXACT name as it already appears in 【世界状态】 or on the character card. NEVER invent alternate spellings or translations for the same character.",
-						}),
-						Type.Union([
-							Type.Object({
-								affinity: Type.Optional(Type.Number({ description: "-100..100 attitude toward the user" })),
-								status: Type.Optional(Type.String()),
-								notes: Type.Optional(Type.String()),
-							}),
-							Type.Null(),
-						]),
-					),
-				),
-				inventory: Type.Optional(Type.Array(Type.String(), { description: "COMPLETE inventory after the change" })),
-				flags: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Null()]))),
-				plot_threads: Type.Optional(Type.Array(Type.String(), { description: "COMPLETE list of open plot threads" })),
-			}),
-			async execute(_id, params) {
-				const knownNames = [
-					...(card ? [card.name] : []),
-					config.userName,
-					...Object.keys(state.characters),
-				];
-				const patch = canonicalizeCharacterKeys(params as Record<string, unknown>, knownNames);
-				const result = applyPatch(state, patch);
-				state = result.state;
-				if (stateFile) saveState(stateFile, state);
-				snapshotState();
-				const lines = [...result.applied.map((a) => `✓ ${a}`), ...result.warnings.map((w) => `⚠ ${w}`)];
-				return {
-					content: [{ type: "text", text: lines.length ? lines.join("\n") : "（无变更）" }],
-					details: { state },
-				};
-			},
-		});
-
-		// 图片通道（PLAN-PHASE3 §6.5）：交付数据放 details.rpImage，wire 层翻译成 image 消息
-		// （toolResult 自然进会话文件 → live 推送与刷新重放同一条路径；D10：插图是舞台美术，与正文明确区隔）
-		registerRpTool({
-			name: "show_image",
-			label: "展示图片",
-			description:
-				"Display an image to the user inside the chat (shown below the narrative, clearly separated). Use this to DELIVER any image the user asked for (e.g. one you just generated via an external API) — never just paste a link as text. source = an http(s) image URL, or a LOCAL file path of an image on this machine.",
-			parameters: Type.Object({
-				source: Type.String({ description: "http(s) image URL, or local image file path (.png/.jpg/.jpeg/.webp/.gif/.avif)" }),
-				caption: Type.Optional(Type.String({ description: "Short caption shown under the image" })),
-			}),
-			async execute(_id, params) {
-				let src: string;
-				if (/^https?:\/\//i.test(params.source)) {
-					src = params.source;
-				} else {
-					const abs = resolvePath(appCwd, params.source);
-					if (!existsSync(abs)) {
-						return { content: [{ type: "text", text: `图片文件不存在：${abs}` }], isError: true };
-					}
-					const ext = extname(abs).toLowerCase();
-					if (![".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"].includes(ext)) {
-						return { content: [{ type: "text", text: `不支持的图片格式：${ext || "（无扩展名）"}` }], isError: true };
-					}
-					// 复制进 .liyuan-media/（内容寻址命名）：会话可携带展示历史，原文件删了也不影响回看
-					const mediaDir = dir(appCwd, "media");
-					mkdirSync(mediaDir, { recursive: true });
-					const name = `${createHash("md5").update(readFileSync(abs)).digest("hex").slice(0, 16)}${ext}`;
-					copyFileSync(abs, join(mediaDir, name));
-					src = `/media/${name}`;
-				}
-				return {
-					content: [{ type: "text", text: "图片已在对话中展示给用户。" }],
-					details: { rpImage: { src, ...(params.caption ? { caption: params.caption } : {}) } },
-				};
-			},
-		});
-
-		// 音频通道（同 show_image）：交付配乐/配音文件；文生音见 tts 工具
-		registerRpTool({
-			name: "show_audio",
-			label: "展示音频",
-			description:
-				"Display an audio player in the chat (below narrative, clearly separated). Use after you generated or obtained an audio file — never just paste a bare link. source = http(s) audio URL, or a LOCAL audio file path (.mp3/.wav/.ogg/.m4a/.webm).",
-			parameters: Type.Object({
-				source: Type.String({ description: "http(s) audio URL, or local audio file path" }),
-				caption: Type.Optional(Type.String({ description: "Short label under the player" })),
-			}),
-			async execute(_id, params) {
-				let src: string;
-				if (/^https?:\/\//i.test(params.source)) {
-					src = params.source;
-				} else {
-					const abs = resolvePath(appCwd, params.source);
-					if (!existsSync(abs)) {
-						return { content: [{ type: "text", text: `音频文件不存在：${abs}` }], isError: true };
-					}
-					const ext = extname(abs).toLowerCase();
-					if (![".mp3", ".wav", ".ogg", ".m4a", ".webm", ".aac", ".flac"].includes(ext)) {
-						return { content: [{ type: "text", text: `不支持的音频格式：${ext || "（无扩展名）"}` }], isError: true };
-					}
-					const saved = importLocalAudio(appCwd, abs, ext);
-					src = saved.src;
-				}
-				return {
-					content: [{ type: "text", text: "音频已在对话中展示给用户（可播放）。" }],
-					details: { rpAudio: { src, ...(params.caption ? { caption: params.caption } : {}) } },
-				};
-			},
-		});
-
-		// 视频通道（同 show_image/audio）：第三方/本机生成的短视频交付到对话内播放器
-		registerRpTool({
-			name: "show_video",
-			label: "展示视频",
-			description:
-				"Display a video player in the chat (below narrative, clearly separated). Use after you generated or obtained a video (e.g. via external API or skill) — never just paste a bare link. source = http(s) video URL, or a LOCAL video file path (.mp4/.webm/.mov/.mkv/.ogv).",
-			parameters: Type.Object({
-				source: Type.String({ description: "http(s) video URL, or local video file path" }),
-				caption: Type.Optional(Type.String({ description: "Short caption under the player" })),
-			}),
-			async execute(_id, params) {
-				let src: string;
-				if (/^https?:\/\//i.test(params.source)) {
-					src = params.source;
-				} else {
-					const abs = resolvePath(appCwd, params.source);
-					if (!existsSync(abs)) {
-						return { content: [{ type: "text", text: `视频文件不存在：${abs}` }], isError: true };
-					}
-					const ext = extname(abs).toLowerCase();
-					if (![".mp4", ".webm", ".mov", ".mkv", ".ogv", ".m4v"].includes(ext)) {
-						return { content: [{ type: "text", text: `不支持的视频格式：${ext || "（无扩展名）"}` }], isError: true };
-					}
-					// 与图片同目录内容寻址：/media/ 已托管；大文件可接受（会话回放依赖副本）
-					const mediaDir = dir(appCwd, "media");
-					mkdirSync(mediaDir, { recursive: true });
-					const name = `${createHash("md5").update(readFileSync(abs)).digest("hex").slice(0, 16)}${ext}`;
-					const dest = join(mediaDir, name);
-					if (!existsSync(dest)) copyFileSync(abs, dest);
-					src = `/media/${name}`;
-				}
-				return {
-					content: [{ type: "text", text: "视频已在对话中展示给用户（可播放）。" }],
-					details: { rpVideo: { src, ...(params.caption ? { caption: params.caption } : {}) } },
-				};
-			},
-		});
-
-		// 对话流 HTML 底座：在聊天消息流中嵌入可渲染 HTML（手机框、小界面等），与角色卡前端无关
-		registerRpTool({
-			name: "show_html",
-			label: "展示 HTML",
-			description:
-				"Embed a custom HTML UI in the CHAT STREAM (below narrative, clearly separated)—e.g. a phone SMS thread, status card, mini map, or interactive widget. Pass complete HTML (fragment or full document). Set scripts=true when the UI needs JavaScript (runs in a sandboxed iframe isolated from the parent page). Prefer show_html over dumping raw HTML as plain text. For side-panel meta only, use panel_write instead.",
-			parameters: Type.Object({
-				html: Type.String({
-					description: "HTML document or fragment to render in the chat (e.g. phone chrome + message bubbles)",
-				}),
-				title: Type.Optional(Type.String({ description: "Short label above the frame" })),
-				scripts: Type.Optional(
-					Type.Boolean({
-						description:
-							"true = allow JS inside the iframe (still sandboxed, cannot access parent). false/default = static HTML/CSS only.",
-					}),
-				),
-			}),
-			async execute(_id, params) {
-				const html = typeof params.html === "string" ? params.html : "";
-				if (!html.trim()) {
-					return { content: [{ type: "text", text: "html 不能为空" }], isError: true };
-				}
-				if (html.length > 500_000) {
-					return { content: [{ type: "text", text: `html 过大（${html.length} 字符，上限 500000）` }], isError: true };
-				}
-				return {
-					content: [{ type: "text", text: "HTML 界面已在对话中展示给用户。" }],
-					details: {
-						rpHtml: {
-							html,
-							...(params.title ? { title: params.title } : {}),
-							scripts: params.scripts === true,
-						},
-					},
-				};
-			},
-		});
-
-		// 文生音：OpenAI 兼容 speech API → .liyuan-audio/ → 对话内播放器（与 show_audio 同一交付通道）
-		registerRpTool({
-			name: "tts",
-			label: "文生音",
-			description:
-				"Synthesize speech from text (TTS) and show a player in chat. Use when the user asks to 配音/朗读/生成语音 for dialogue or narration. Requires server TTS env (LIYUAN_TTS_API_KEY or OPENAI_API_KEY). Prefer Chinese text as-is; keep lines reasonably short.",
-			parameters: Type.Object({
-				text: Type.String({ description: "Text to speak (prefer one speech turn, not a whole chapter)" }),
-				caption: Type.Optional(Type.String({ description: "Label under the player" })),
-				voice: Type.Optional(Type.String({ description: "Voice id if the provider supports it (e.g. alloy, nova)" })),
-			}),
-			async execute(_id, params) {
-				const cfg = loadTtsConfig();
-				if (!cfg) {
-					return { content: [{ type: "text", text: ttsConfigHint() }], isError: true };
-				}
-				try {
-					const { buffer, ext } = await synthesizeSpeech(cfg, params.text, {
-						...(params.voice ? { voice: params.voice } : {}),
-					});
-					const saved = saveAudioBuffer(appCwd, buffer, ext);
-					return {
-						content: [{ type: "text", text: `已生成语音并展示（${saved.bytes} 字节）。` }],
-						details: {
-							rpAudio: {
-								src: saved.src,
-								caption: params.caption ?? params.text.slice(0, 40),
-							},
-						},
-					};
-				} catch (err) {
-					return {
-						content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-						isError: true,
-					};
-				}
-			},
-		});
-
-		// 技能沉淀（skill_save）不在剧情侧（2026-07-14 拆分）：摸索与沉淀是工程活，归工作模式，
-		// 不再打断剧情模型；技能清单仍进剧情 system prompt（使用权保留，见 director 技能库节）。
-
-		// ---------- Agent 自建面板（PLAN-PHASE4 柱 2）：agent 持有的前端展示面 ----------
-		//
-		// 面板种类不由我们穷举，由 agent 按剧情需要现场发明（地图/装备库/线索板……）。
-		// 持久化同 rp-state 三件套：.liyuan-artifacts/<sessionId>.json 缓存 + rp-panels 树快照，
-		// 落盘触发 server 的 fs.watch → panels 帧 → 前端右栏动态页签。D10：面板是舞台美术，不碰正文。
-
-		registerRpTool({
-			name: "panel_write",
-			label: "更新面板",
-			description:
-				"Create or update one of YOUR display panels — UI you own, shown beside the chat as a tab (map, inventory, clue board, relationship chart, custom tracker…). Invent panels as the story needs them; update a panel whenever its facts change. Same name = full replacement of content. kind: 'markdown' (lists/boards/tables), 'svg' (hand-drawn maps/diagrams — MUST include viewBox e.g. viewBox='0 0 400 300'; keep shapes inside; side panel is narrow ~280–360px, design for that width), 'html' (rich layout; use max-width:100% on images). STATIC content only: scripts and external resources are blocked by the sandbox. Panels hold meta-information for the user's eyes — NEVER narrative prose.",
-			parameters: Type.Object({
-				name: Type.String({ description: "Stable panel name, shown as the tab title, e.g. '地图'、'装备库'" }),
-				kind: Type.Union([Type.Literal("markdown"), Type.Literal("svg"), Type.Literal("html")], {
-					description: "markdown = lists/tables; svg = hand-drawn map/diagram (with viewBox); html = rich static layout",
-				}),
-				content: Type.String({ description: "Full panel content (complete replacement, not a diff)" }),
-			}),
-			async execute(_id, params) {
-				const r = writePanel(panels, params);
-				if (!r.ok) {
-					return { content: [{ type: "text", text: r.error }], isError: true };
-				}
-				panels = r.panels;
-				persistPanels();
-				const verb = r.created ? "已创建" : r.reopened ? "已重开并更新" : "已更新";
-				const over = r.overLimit
-					? `注意：活跃面板已有 ${r.activeCount} 个，超过建议上限 ${PANEL_SOFT_LIMIT}——用 panel_close 收拾不再需要的旧面板。`
-					: "";
-				return {
-					content: [
-						{
-							type: "text",
-							text: `面板「${params.name}」${verb}（${params.kind}，${params.content.length} 字符），用户侧页签已同步。${over}`,
-						},
-					],
-					details: { rpPanel: { name: params.name, kind: params.kind, activeCount: r.activeCount } },
-				};
-			},
-		});
-
-		registerRpTool({
-			name: "panel_read",
-			label: "查看面板",
-			description:
-				"Read the current content of one of your panels. Call before an incremental update when you are not sure what the panel currently shows (older turns' panel content may have left your context).",
-			parameters: Type.Object({
-				name: Type.String({ description: "Panel name to read" }),
-			}),
-			async execute(_id, params) {
-				const p = panels[params.name.trim()];
-				if (!p) {
-					const known = activePanels(panels).map((x) => x.name);
-					return {
-						content: [
-							{
-								type: "text",
-								text: `没有名为「${params.name}」的面板${known.length ? `（现有：${known.join("、")}）` : "（尚无面板）"}`,
-							},
-						],
-						isError: true,
-					};
-				}
-				return {
-					content: [{ type: "text", text: `面板「${p.name}」（${p.kind}${p.archived ? "，已归档" : ""}）当前内容：\n\n${p.content}` }],
-				};
-			},
-		});
-
-		registerRpTool({
-			name: "panel_close",
-			label: "收起面板",
-			description:
-				"Archive one of your panels when the story no longer needs it (its tab disappears for the user; content is kept on disk and panel_write with the same name reopens it). Keep the panel set tidy.",
-			parameters: Type.Object({
-				name: Type.String({ description: "Panel name to archive" }),
-			}),
-			async execute(_id, params) {
-				const r = closePanel(panels, params.name);
-				if (!r.ok) {
-					return { content: [{ type: "text", text: r.error }], isError: true };
-				}
-				panels = r.panels;
-				persistPanels();
-				return { content: [{ type: "text", text: `面板「${params.name.trim()}」已收起（内容保留，同名 panel_write 可重开）。` }] };
-			},
-		});
-
-		// 决策门禁（PLAN-PHASE4 柱 1）：模型判断到关键剧情决策点时停笔，向用户摊开选项。
-		// D10 主动形态——不只 harness 不代笔，更把重大创作决策交还用户。ctx.ui.select 在 Web
-		// 宿主被接成选择卡通道（server/main.ts）：返回用户所选文字，返回 undefined = 用户停止本回合。
-		registerRpTool({
-			name: ASK_TOOL,
-			label: "请用户定夺",
-			description:
-				"IN-STORY co-creation gate (not OOC assistant chat). Pause narrative and show a choice card so the user picks the next beat. MUST call FIRST when: (1) user seeks direction — 该做什么/怎么办/怎么走/下一步/给选项, even inside IC prose; (2) user asks to generate/define identity or persona — 生成身份/开始生成身份/建档/捏角色/人设 — do NOT write a full identity dossier yourself, split key choices into options; (3) scene has 2+ clear forks that change the next turns; (4) new important character, major irreversible plot turn, or locking world-canon. Do NOT write option lists in narrative prose — only this tool shows clickable cards. Provide 2-4 concrete IC options in the story language; user may type custom or stop. After answer, continue as the character/world, never as a system assistant. Skip only pure atmosphere with no real fork. Do NOT use this tool to ask whether to save/write something into the lorebook — those writes execute directly when the user requests them (lorebook_write), never through this choice card.",
-			parameters: Type.Object({
-				question: Type.String({
-					description: "Question on the choice card, in story language, e.g. '岔路口到了——你想这一步怎么走？'",
-				}),
-				options: Type.Array(Type.String(), {
-					description: "2-4 concrete, distinct in-scene options (actions/attitudes), not abstract meta labels.",
-					minItems: 2,
-					maxItems: 4,
-				}),
-			}),
-			async execute(_id, params, signal, _onUpdate, ctx) {
-				const options = params.options.slice(0, 4);
-				let answer: string | undefined;
-				try {
-					answer = await ctx.ui.select(params.question, options, { signal });
-				} catch {
-					// 无交互通道（print 模式等）：视作用户未参与，交回模型自主决定
-					return {
-						content: [{ type: "text", text: "（当前无法向用户询问，请你自行做出最合适的选择并继续。）" }],
-					};
-				}
-				if (answer === undefined) {
-					// 用户停止了本回合：笔还给用户。返回留痕，回合已由 harness abort。
-					return {
-						content: [{ type: "text", text: "用户选择停止本回合，收回主导权。就此停笔，不要继续叙事。" }],
-						details: { rpChoice: { question: params.question, options, stopped: true } },
-					};
-				}
-				return {
-					content: [{ type: "text", text: `用户的选择：${answer}\n\n据此继续叙事。` }],
-					details: { rpChoice: { question: params.question, options, answer } },
-				};
-			},
-		});
-	} catch {
-		// reload 场景下重复注册：忽略
-	}
+	// 主舞台演出（roleplay / agent）与旁路助手（@助手）均已统一迁入梨园原生内核 src/kernel/loop.ts；
+	// 本扩展仅保留会话初始化缓存同步、MCP/分支同步与 CLI 斜杠命令外壳。
 
 	// ---------- 会话生命周期 ----------
 
 	pi.on("session_start", async (event, ctx) => {
-		connectStage(ctx.sessionManager.getSessionId());
 		if (process.env.RP_DEBUG) console.error(`[rp-debug] session_start fired（v-f1）`);
 		try {
 			const configPath = resolveConfigPath(ctx.cwd);
@@ -972,37 +353,70 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				// 旧 lorebook 单本 → lorebooks[]；与 REST loadConfig 一致
 				config = setMountedLorebooks(raw, mountedLorebookPaths(raw));
 			}
-			{
+			// 无工作区独立会话：不装载任何卡/世界书/面板、不向树写入 rp-card、不注开场白、不弹「RP 模式已装载」，仅同步 MCP 外设
+			if (isGlobalSessionDir(ctx.sessionManager.getSessionDir?.())) {
+				card = {
+					name: "梨园助手",
+					description: "",
+					personality: "",
+					scenario: "",
+					firstMes: "",
+					mesExample: "",
+					systemPrompt: "",
+					postHistoryInstructions: "",
+					creatorNotes: "",
+					alternateGreetings: [],
+					tags: [],
+					book: [],
+				};
+				entries = [];
+				state = defaultState();
+				stateFile = "";
+				panels = {};
+				panelsFile = "";
+				if (!restoreMcpFromBranch(ctx.sessionManager)) {
+					sessionMcpEnabled = defaultSessionEnabledIds(ctx.cwd);
+					snapshotMcpEnabled();
+				}
+				syncMcpNonBlocking();
+				resetDisplayTagExtras();
+				return;
+			}
+			const v3Ws = resolveWorkspace(ctx.cwd, config.workspace ?? config.card);
+			if (v3Ws) {
+				const wsData = readWorkspaceCardData(v3Ws.dir);
+				card = wsData.card;
+				entries = wsData.loreEntries;
+			} else {
 				const cardAbs = resolvePath(ctx.cwd, config.card);
-				card = loadCardFile(cardAbs);
-			}
-
-			// 世界书只来自「已挂载的独立书（0..N 本）」；
-			// 卡内 character_book 不自动进上下文，单局新增设定归项目资产。
-			const fileGroups: LorebookEntry[][] = [];
-			for (const rel of mountedLorebookPaths(config)) {
-				const abs = resolvePath(ctx.cwd, rel);
-				if (existsSync(abs)) fileGroups.push(loadLorebookFile(abs));
-			}
-			const fileEntries = mergeEntries(...fileGroups);
-			entries = applyDisabledLore(fileEntries, config.disabledLore);
-
-			// 转换后的预设（可选）：system 块进 system prompt，postHistory 块进末端注入
-			// 工作草稿（preset-override.json）优先，与 hotReload 一致
-			preset = null;
-			if (config.preset) {
-				const overridePath = join(ctx.cwd, ".liyuan", "preset-override.json");
-				const presetPath = resolvePath(ctx.cwd, config.preset);
-				if (existsSync(overridePath)) {
-					try {
-						preset = normalizeRpPreset(JSON.parse(readFileSync(overridePath, "utf8")));
-					} catch {
-						preset = null;
-					}
+				if (existsSync(cardAbs)) {
+					card = loadCardFile(cardAbs);
+				} else {
+					card = {
+						name: "梨园",
+						description: "",
+						personality: "",
+						scenario: "",
+						firstMes: "",
+						mesExample: "",
+						systemPrompt: "",
+						postHistoryInstructions: "",
+						creatorNotes: "",
+						alternateGreetings: [],
+						tags: [],
+						book: [],
+					};
 				}
-				if (!preset && existsSync(presetPath)) {
-					preset = normalizeRpPreset(JSON.parse(readFileSync(presetPath, "utf8")));
+
+				// 世界书只来自「已挂载的独立书（0..N 本）」；
+				// 卡内 character_book 不自动进上下文，单局新增设定归项目资产。
+				const fileGroups: LorebookEntry[][] = [];
+				for (const rel of mountedLorebookPaths(config)) {
+					const abs = resolvePath(ctx.cwd, rel);
+					if (existsSync(abs)) fileGroups.push(loadLorebookFile(abs));
 				}
+				const fileEntries = mergeEntries(...fileGroups);
+				entries = applyDisabledLore(fileEntries, config.disabledLore);
 			}
 
 			stateFile = chatDataPath(ctx.cwd, ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId(), "state");
@@ -1023,7 +437,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				sessionMcpEnabled = defaultSessionEnabledIds(ctx.cwd);
 				snapshotMcpEnabled();
 			}
-			scribeBusy = false;
 			// 素材可能已变，允许重新初始化（有磁盘缓存，代价极低）
 
 			// MCP 外设：先捕获初始活跃工具集，再非阻塞挂载已连接工具并后台对账未连接的服务器
@@ -1069,19 +482,32 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			}
 
 			// 新会话注入开场白（既定第一条消息，参与 LLM 上下文并在 TUI 显示）。
-			// agent 子项目不注：first_mes 在那里是素材不是协议（docs/PLAN-AGENT-MODE.md §四·问 3）。
-			if (rpMode && config.greeting && card.firstMes && chatModeOfSessionDir(ctx.sessionManager.getSessionDir()) !== "agent") {
+			// agent 子项目不注：first_mes 在那里只落盘 story/000-开场.md，不进讨论树（docs/PLAN-AGENT-MODE.md §四·问 3）。
+			if (rpMode && chatModeOfSessionDir(ctx.sessionManager.getSessionDir()) !== "agent") {
 				const hasHistory = ctx.sessionManager
 					.getEntries()
 					.some((e: { type: string }) => e.type === "message" || e.type === "custom_message");
 				if (!hasHistory) {
-					pi.sendMessage({ customType: "rp-greeting", content: buildGreeting(card, config), display: true });
+					const picked = resolveGreetingSelection(card, config, v3Ws?.meta);
+					if (picked) {
+						pi.sendMessage({
+							customType: "rp-greeting",
+							content: picked.text,
+							display: true,
+							details: {
+								rpGreeting: {
+									index: picked.index,
+									total: picked.total,
+									fullIndex: picked.fullIndex,
+								},
+							},
+						});
+					}
 				}
 			}
 
-			const toolCount = RP_TOOLS.length + (config.creationMode === "ask" ? 1 : 0) + mcpToolNames.length;
 			const mcpNote = mcpToolNames.length ? `，MCP ${mcpToolNames.length}` : "";
-			notify(ctx, `RP 模式：${card.name} 已装载（世界书 ${entries.length} 条，工具 ${toolCount} 个${mcpNote}${config.creationMode === "ask" ? "，决策门禁：开" : ""}）`);
+			notify(ctx, `RP 模式：${card.name} 已装载（世界书 ${entries.length} 条${mcpNote}）`);
 		} catch (err) {
 			if (process.env.RP_DEBUG) {
 				console.error(`[rp-debug] session_start 装载失败：`, err);
@@ -1090,16 +516,9 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	/** 从当前预设扫描「应折叠」标签写入 postprocess（换预设即重扫） */
+	/** 重置显示层额外折叠标签（V3 原生预设不再使用旧块折叠扫描） */
 	const refreshDisplayTagExtras = () => {
 		resetDisplayTagExtras();
-		if (!preset) return;
-		const texts = preset.blocks.filter((b) => b.enabled).map((b) => b.content);
-		const discovered = discoverFoldTagsFromTexts(texts);
-		if (discovered.length) addFoldTags(discovered);
-		if (process.env.RP_DEBUG && discovered.length) {
-			console.error(`[rp-tags] 预设折叠标签：${discovered.join(", ")}`);
-		}
 	};
 
 	/**
@@ -1120,126 +539,34 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		refreshDisplayTagExtras();
 	};
 
-	// 回归 pi · 刀1：通道的唯一入口。主生成循环归 AgentSession，
-	// Stage 只处理每拍素材/稿纸/收尾；after_provider_response 是 HTTP 元数据，
-	// 模型增量与完整消息分别经 message_update / message_end。
-	//
-	// 刀1（docs/PLAN-AGENT-SLOTS.md §一/§七）：system 从「整份替换」改为「贡献」。
-	// pi 的基座串（SYSTEM.md 扮演骨架 + APPEND_SYSTEM.md 用户规矩 + AGENTS.md 链
-	// + skills 索引 + cwd 行）在前，梨园的每卡运行时段（用户身份/卡字段/常驻设定/
-	// 消息流约定/MCP）接在其后。三个文件槽位从此对用户生效。
-	//
-	// SYSTEM.md 缺席（customPrompt 为空：未播种或被清空）时 pi 会回落 coding 基座，
-	// 与「你是角色扮演 agent」互斥——此时退回随包骨架原文并每拍告警。这不是隐形兜底：
-	// 告警可见，用户要么建回文件、要么看着告警知道发生了什么。
-	const stageSystemSkeleton = (): string => {
-		try {
-			return shippedSlotPrompt("SYSTEM.md", getUiLocale());
-		} catch (err) {
-			console.error(
-				`[stage] 扮演骨架不可读（assets/SYSTEM.md）：${err instanceof Error ? err.message : String(err)}` +
-					"；本拍 system 无骨架，只有运行时段",
-			);
-			return "";
-		}
-	};
-	pi.on("before_agent_start", (event) => {
-		if (!activeStage) return undefined;
-		let base = event.systemPrompt;
-		const custom = event.systemPromptOptions?.customPrompt;
-		if (!custom) {
-			const skeleton = stageSystemSkeleton();
-			if (!skeleton) return { systemPrompt: activeStage.systemPrompt };
-			console.error("[stage] SYSTEM.md 缺席，本拍用随包扮演骨架（建回 <agentDir>/SYSTEM.md 可停用本告警）");
-			base = skeleton;
-		} else if (isShippedSlotDefault("SYSTEM.md", custom)) {
-			// 未手改的 SYSTEM.md 在切换语言后即时按当前语言替换骨架部分，无需重启
-			const target = stageSystemSkeleton().trim();
-			const srcTrim = custom.trim();
-			if (target && srcTrim && target !== srcTrim && base.includes(srcTrim)) {
-				base = base.replace(srcTrim, target);
-			}
-		}
-		return { systemPrompt: `${base}\n\n${activeStage.systemPrompt}` };
-	});
-	pi.on("context", (event) => activeStage ? { messages: activeStage.context(event.messages) as typeof event.messages } : undefined);
-	pi.on("before_provider_headers", (event, ctx) => activeStage?.providerHeaders?.(event.headers, ctx.model as never));
-	pi.on("before_provider_request", (event, ctx) => activeStage?.providerPayload(event.payload, ctx.model as never));
-	pi.on("message_update", (event) => activeStage?.update(event.assistantMessageEvent as never));
-	pi.on("message_end", (event) => activeStage?.messageEnd(event.message as never));
-	pi.on("tool_result", (event) => {
-		const nextContent = activeStage?.toolResult(event.toolName, event.content, event.input as Record<string, unknown>);
-		const isError = stageToolErrors.delete(event.toolCallId);
-		if (nextContent || isError) {
-			return {
-				...(nextContent ? { content: nextContent as typeof event.content } : {}),
-				...(isError ? { isError: true } : {}),
-			};
-		}
-	});
-	pi.on("turn_end", () => activeStage?.turnEnd(() => pi.setActiveTools([])));
-	pi.on("agent_end", (event) => activeStage?.end((event as { willRetry?: boolean }).willRetry));
-	pi.on("session_before_compact", () => activeStage ? { cancel: true } : undefined);
+	// 主舞台演出已直接走梨园统一内核（src/kernel/loop.ts），不再经 pi 扩展事件桥接。
 	pi.on("session_shutdown", async (event) => {
 		extensionDisposed = true;
-		unpublishStage?.();
-		unpublishStage = undefined;
 		if ((event as { reason?: string } | undefined)?.reason === "quit") {
 			await getMcpHub(appCwd).closeAll();
 		}
 	});
 
-
-	/** 取本拍最后一条用户原文（写入门禁判定用）。从会话 entries 倒序找第一条 user 消息。 */
-	const lastUserText = (ctx: { sessionManager?: { getBranch?: () => Array<Record<string, unknown>> } }): string => {
-		const entries = ctx.sessionManager?.getBranch?.() ?? [];
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const e = entries[i];
-			if (e.type === "message") {
-				const msg = e.message as { role?: string; content?: unknown } | undefined;
-				if (msg?.role === "user") {
-					if (typeof msg.content === "string") return msg.content;
-					if (Array.isArray(msg.content)) {
-						const texts = (msg.content as Array<{ type?: string; text?: string }>)
-							.filter((b) => b?.type === "text")
-							.map((b) => b.text ?? "");
-						return texts.join("");
-					}
-					return "";
-				}
-			}
-		}
-		return "";
-	};
-
-	pi.on("tool_call", async (event, ctx) => {
-		const input = (await activeStage?.toolCall(event.toolName, event.input)) ?? {
-			toolName: event.toolName,
-			lastUserText: lastUserText(ctx as never),
-			creationMode: rpMode && !config.turboMode ? config.creationMode : "silent",
-		};
-		if ("blockReason" in input && input.blockReason) return { block: true, reason: input.blockReason };
-		const verdict = checkWriteGate(input);
-		return verdict.allow ? undefined : { block: true, reason: verdict.reason };
-	});
-
-	/** 等待在途的场记调用归位（树导航前必须等：否则快照会写到导航后的位置上） */
-	const waitForScribe = async (ms = 20000) => {
-		const start = Date.now();
-		while (scribeBusy && Date.now() - start < ms) {
-			await new Promise((r) => setTimeout(r, 200));
-		}
-	};
-
 	// 树导航后：账本与面板随剧情位置回退（快照存在树里，导航到哪就恢复到哪）
 	pi.on("session_tree", async (_event, ctx) => {
 		if (!rpMode) return;
-		const restored = restoreStateFromBranch(ctx.sessionManager);
-		if (!restored) state = defaultState();
-		if (stateFile) saveState(stateFile, state);
-		// 面板同步回退：无快照 = 该剧情点尚无面板，清空（落盘触发前端页签同步）
-		if (!restorePanelsFromBranch(ctx.sessionManager)) panels = {};
-		if (panelsFile) savePanels(panelsFile, panels);
+		const sessionChatDir = chatDirOfSessionDir(ctx.sessionManager.getSessionDir());
+		const isV3Ws = Boolean(
+			(sessionChatDir && isV3WorkspaceDir(sessionChatDir)) ||
+				resolveWorkspace(appCwd, config.workspace || config.card),
+		);
+		// V3 工作区下，`.liyuan/state/state.json` 为双模式共享唯一实时真相，由 server/main.ts
+		// 仅在扮演显式分支导航时通过 WorkspaceStateStore 精准对齐；此处严禁写回，避免写作模式
+		// 树导航（树上无 rp-state）误将共享 state.json 清空！
+		let restored = false;
+		if (!isV3Ws) {
+			restored = restoreStateFromBranch(ctx.sessionManager);
+			if (!restored) state = defaultState();
+			if (stateFile) saveState(stateFile, state);
+			// 旧单文件卡面板同步回退：无快照 = 该剧情点尚无面板，清空（落盘触发前端页签同步）
+			if (!restorePanelsFromBranch(ctx.sessionManager)) panels = {};
+			if (panelsFile) savePanels(panelsFile, panels);
+		}
 		// 知识库挂载同步回退：无快照 = 该剧情点尚无挂载
 		// MCP 启用集随剧情位置：无快照回落到新对话默认
 		if (!restoreMcpFromBranch(ctx.sessionManager)) {
@@ -1247,7 +574,9 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		}
 		syncMcpNonBlocking();
 		if (rpMode) applyRpToolset();
-		notify(ctx, restored ? "世界状态已随剧情位置同步（/state 查看）" : "已回到无状态记录的剧情点，账本已清空");
+		if (!isV3Ws) {
+			notify(ctx, restored ? "世界状态已随剧情位置同步（/state 查看）" : "已回到无状态记录的剧情点，账本已清空");
+		}
 	});
 
 	// ---------- 命令 ----------
@@ -1281,7 +610,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				notify(ctx, "没有可重新生成的回合（需要先有一条用户输入）", "error");
 				return;
 			}
-			await waitForScribe();
 			// 有参：编辑用户输入后整轮重来。
 			// 必须 navigateTree(最后一条 user)：pi 会把 leaf 设为该 user 的 parent，
 			// 保留开场白/此前各轮；旧 user+回复进旁支。
@@ -1323,21 +651,44 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			}
 			const targetUserIdx = userIdxs[userIdxs.length - n];
 			const targetUser = branch[targetUserIdx];
-			await waitForScribe();
 			if (isAgent) {
 				const chatDir = chatDirOfSessionDir(ctx.sessionManager.getSessionDir());
 				if (chatDir) {
 					try {
-						const history = new StoryHistory(chatDir);
-						const all = history.list();
-						const hit = all.find((c) => c.turnId === targetUser.id);
-						if (hit) {
-							const idx = all.findIndex((c) => c.id === hit.id);
-							const fileTarget = all[idx - 1];
-							if (fileTarget) history.restore(fileTarget.id);
-							else {
-								for (const f of listStoryFiles(storyDirectory(chatDir))) {
-									try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+						if (isV3WorkspaceDir(chatDir)) {
+							const repo = new WorkspaceRepo(chatDir);
+							const all = repo.list();
+							let hitIdx = -1;
+							for (let i = all.length - 1; i >= 0; i--) {
+								if (all[i]!.turnId === targetUser.id) {
+									hitIdx = i;
+									break;
+								}
+							}
+							if (hitIdx >= 0) {
+								const fileTarget = all[hitIdx - 1];
+								if (fileTarget) {
+									repo.restore(fileTarget.id, { scope: "story", actor: "agent" });
+								} else {
+									for (const f of listStoryFiles(storyDirectory(chatDir))) {
+										try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+									}
+									repo.commit({ actor: "agent", message: "回退清空首轮正文" });
+								}
+								invalidateWorkspaceRecapIfStale(chatDir);
+							}
+						} else {
+							const history = new StoryHistory(chatDir);
+							const all = history.list();
+							const hit = all.find((c) => c.turnId === targetUser.id);
+							if (hit) {
+								const idx = all.findIndex((c) => c.id === hit.id);
+								const fileTarget = all[idx - 1];
+								if (fileTarget) history.restore(fileTarget.id);
+								else {
+									for (const f of listStoryFiles(storyDirectory(chatDir))) {
+										try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+									}
 								}
 							}
 						}
@@ -1402,22 +753,45 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				notify(ctx, "最后一轮还没有回复可删", "error");
 				return;
 			}
-			await waitForScribe();
 			const targetUserId = branch[lastUserIdx].id;
 			if (isAgent) {
 				const chatDir = chatDirOfSessionDir(ctx.sessionManager.getSessionDir());
 				if (chatDir) {
 					try {
-						const history = new StoryHistory(chatDir);
-						const all = history.list();
-						const hit = all.find((c) => c.turnId === targetUserId);
-						if (hit) {
-							const idx = all.findIndex((c) => c.id === hit.id);
-							const fileTarget = all[idx - 1];
-							if (fileTarget) history.restore(fileTarget.id);
-							else {
-								for (const f of listStoryFiles(storyDirectory(chatDir))) {
-									try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+						if (isV3WorkspaceDir(chatDir)) {
+							const repo = new WorkspaceRepo(chatDir);
+							const all = repo.list();
+							let hitIdx = -1;
+							for (let i = all.length - 1; i >= 0; i--) {
+								if (all[i]!.turnId === targetUserId) {
+									hitIdx = i;
+									break;
+								}
+							}
+							if (hitIdx >= 0) {
+								const fileTarget = all[hitIdx - 1];
+								if (fileTarget) {
+									repo.restore(fileTarget.id, { scope: "story", actor: "agent" });
+								} else {
+									for (const f of listStoryFiles(storyDirectory(chatDir))) {
+										try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+									}
+									repo.commit({ actor: "agent", message: "撤回首轮正文" });
+								}
+								invalidateWorkspaceRecapIfStale(chatDir);
+							}
+						} else {
+							const history = new StoryHistory(chatDir);
+							const all = history.list();
+							const hit = all.find((c) => c.turnId === targetUserId);
+							if (hit) {
+								const idx = all.findIndex((c) => c.id === hit.id);
+								const fileTarget = all[idx - 1];
+								if (fileTarget) history.restore(fileTarget.id);
+								else {
+									for (const f of listStoryFiles(storyDirectory(chatDir))) {
+										try { rmSync(join(storyDirectory(chatDir), f.name)); } catch {}
+									}
 								}
 							}
 						}
@@ -1457,7 +831,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 					break;
 				}
 			}
-			await waitForScribe();
 			if (lastUserIdx >= 0) {
 				// 退到最后一条用户消息本身（不是 parent），丢弃其后的角色回复（旧回复进旁支）
 				// 用 branch() 而非 navigateTree()：后者会退到 user 的 parent 并把 user 本身也丢掉
@@ -1538,7 +911,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			}
 
 			// 未开聊：退到开场白之前再注入 → 界面上同一条位置被替换（旧文案进会话树旁支）
-			await waitForScribe();
 			const nav = await navigateBeforeGreetings(ctx, branch);
 			if (nav === "cancelled") return;
 			if (nav === "injected") {
@@ -1560,7 +932,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 				notify(ctx, "会话为空，无从分支", "error");
 				return;
 			}
-			await waitForScribe();
 			const leaf = branch[branch.length - 1];
 			const result = await ctx.fork(leaf.id, { position: "at" });
 			if (!result.cancelled) {
@@ -1605,7 +976,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 	pi.registerCommand("store", {
 		description: cmdDesc("store"),
 		handler: async (args, ctx) => {
-			await waitForScribe();
 			const sm = ctx.sessionManager as {
 				getEntries: () => Array<Record<string, unknown>>;
 				getBranch: () => Array<{ id: string }>;
@@ -1638,7 +1008,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 	pi.registerCommand("back", {
 		description: cmdDesc("back"),
 		handler: async (args, ctx) => {
-			await waitForScribe();
 			const sm = ctx.sessionManager as {
 				getEntries: () => Array<Record<string, unknown>>;
 				getBranch: () => Array<{ id: string }>;
@@ -1708,20 +1077,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			});
 			const graph = buildAutoWorldlineGraph(autoEntries, meta, sm.getLeafId());
 			notify(ctx, formatAutoWorldlineText(graph));
-		},
-	});
-
-	pi.registerCommand("rp", {
-		description: cmdDesc("rp"),
-		handler: async (_args, ctx) => {
-			rpMode = !rpMode;
-			if (rpMode) {
-				savedTools = pi.getActiveTools();
-				applyRpToolset();
-			} else if (savedTools) {
-				pi.setActiveTools(savedTools);
-			}
-			notify(ctx, rpMode ? "RP 模式：开" : "RP 模式：关（coding 工具已恢复）");
 		},
 	});
 
@@ -1796,32 +1151,38 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 			const raw = { ...DEFAULT_CONFIG, ...(JSON.parse(readFileSync(configPath, "utf8")) as Partial<RpConfig>) };
 			config = setMountedLorebooks(raw, mountedLorebookPaths(raw));
 		}
-		{
+		const v3Ws = resolveWorkspace(cwd, config.workspace ?? config.card);
+		if (v3Ws) {
+			const wsData = readWorkspaceCardData(v3Ws.dir);
+			card = wsData.card;
+			entries = wsData.loreEntries;
+		} else {
 			const cardAbs = resolvePath(cwd, config.card);
-			card = loadCardFile(cardAbs);
-		}
-		const fileGroups: LorebookEntry[][] = [];
-		for (const rel of mountedLorebookPaths(config)) {
-			const abs = resolvePath(cwd, rel);
-			if (existsSync(abs)) fileGroups.push(loadLorebookFile(abs));
-		}
-		const fileEntries = mergeEntries(...fileGroups);
-		entries = applyDisabledLore(fileEntries, config.disabledLore);
-		preset = null;
-		if (config.preset) {
-			// 工作草稿优先（面板改开关/正文立即生效但不写盘）；无草稿才读预设文件
-			const overridePath = join(cwd, ".liyuan", "preset-override.json");
-			const presetPath = resolvePath(cwd, config.preset);
-			if (existsSync(overridePath)) {
-				try {
-					preset = normalizeRpPreset(JSON.parse(readFileSync(overridePath, "utf8")));
-				} catch {
-					preset = null;
-				}
+			if (existsSync(cardAbs)) {
+				card = loadCardFile(cardAbs);
+			} else {
+				card = {
+					name: "梨园",
+					description: "",
+					personality: "",
+					scenario: "",
+					firstMes: "",
+					mesExample: "",
+					systemPrompt: "",
+					postHistoryInstructions: "",
+					creatorNotes: "",
+					alternateGreetings: [],
+					tags: [],
+					book: [],
+				};
 			}
-			if (!preset && existsSync(presetPath)) {
-				preset = normalizeRpPreset(JSON.parse(readFileSync(presetPath, "utf8")));
+			const fileGroups: LorebookEntry[][] = [];
+			for (const rel of mountedLorebookPaths(config)) {
+				const abs = resolvePath(cwd, rel);
+				if (existsSync(abs)) fileGroups.push(loadLorebookFile(abs));
 			}
+			const fileEntries = mergeEntries(...fileGroups);
+			entries = applyDisabledLore(fileEntries, config.disabledLore);
 		}
 		rebuildSystemPrompts(cwd);
 		if (rpMode) applyRpToolset();
@@ -1840,33 +1201,16 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 面板磁盘同步（柱 2 导入导出）：REST 导入直接写 .liyuan-artifacts 文件后经命令桥调用本命令，
-	// 把磁盘状态收编进扩展内存并快照进会话树（否则下次 panel_write 会覆盖导入、rewind 也退不回来）
-	pi.registerCommand("panelsync", {
-		description: "从磁盘同步面板（面板导入后由系统自动调用）",
-		handler: async (_args, ctx) => {
-			if (!panelsFile) return;
-			panels = loadPanels(panelsFile);
-			snapshotPanels();
-			notify(ctx, `面板已同步：${activePanels(panels).length} 个活跃`);
-		},
-	});
-
-	// 状态磁盘同步（panelsync 同款命令桥模式）：状态面板的用户编辑经 REST 直接写 .liyuan-state
-	// 文件后调用本命令，把磁盘状态收编进扩展内存并快照进会话树（用户主权，不经模型；rewind 可回退）
-	pi.registerCommand("statesync", {
-		description: "从磁盘同步世界状态（状态面板编辑后由系统自动调用）",
-		handler: async (_args, ctx) => {
-			if (!stateFile) return;
-			state = { ...defaultState(), ...loadState(stateFile) };
-			snapshotState();
-			notify(ctx, "世界状态已按面板编辑更新");
-		},
-	});
-
 	pi.registerCommand("state", {
 		description: cmdDesc("state"),
 		handler: async (_args, ctx) => {
+			if (stateFile) {
+				try {
+					state = { ...defaultState(), ...loadState(stateFile) };
+				} catch {
+					/* 读盘失败回落内存态 */
+				}
+			}
 			notify(ctx, formatState(state));
 		},
 	});
@@ -1881,87 +1225,6 @@ export default function roleplayExtension(pi: ExtensionAPI) {
 					? hits.map((h) => `${h.entry.comment || h.entry.keys[0]}（score ${h.score}）`).join("；")
 					: "无命中",
 			);
-		},
-	});
-
-	// ST 聊天记录导入：素材消化（解析→清洗→旧轮摘要→场记建账→前情注入）
-	// 用法：/import <path.jsonl> [正文标签名]。建议在新会话中执行。
-	pi.registerCommand("import", {
-		description: cmdDesc("import"),
-		handler: async (args, ctx) => {
-			if (!rpMode || !card) {
-				notify(ctx, "RP 模式未就绪，无法导入", "error");
-				return;
-			}
-			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
-			const path = parts[0];
-			const extractTag = parts[1];
-			if (!path) {
-				notify(ctx, "用法：/import <ST聊天.jsonl> [正文标签名]（标签名如 content，表示正文在 <content>…</content> 之间）", "error");
-				return;
-			}
-			try {
-				const parsed = parseStChat(readFileSync(resolvePath(ctx.cwd, path), "utf8"));
-				const cleaned = cleanChat(parsed.messages, {
-					extractTag,
-					stripTags: config.importStripTags ?? [],
-				});
-				if (cleaned.length === 0) {
-					notify(ctx, "清洗后没有剩下任何消息——正文标签名是否写错？", "error");
-					return;
-				}
-				const removed = parsed.messages.length - cleaned.length;
-				const KEEP_RECENT = 8;
-				const recent = cleaned.slice(-KEEP_RECENT);
-				const older = cleaned.slice(0, -KEEP_RECENT);
-
-				const hiddenNote = parsed.hiddenCount > 0 ? `，含 ${parsed.hiddenCount} 条对方隐藏楼层（剧情照常纳入）` : "";
-				notify(ctx, `解析 ${parsed.messages.length} 条（清洗后剩 ${cleaned.length}，剔除 ${removed} 条空壳${hiddenNote}）。正在消化旧剧情（${older.length} 条）…`);
-
-				// 旧轮次 → 剧情向接力摘要（复用压缩摘要提示词）
-				let summary = "";
-				if (older.length > 0) {
-					const prompt = buildRpSummaryPrompt({
-						conversationText: serializeForImportSummary(older, config.userName),
-						stateSnapshot: formatState(state),
-						language: config.language,
-						userName: config.userName,
-					});
-					summary = (await sideComplete(ctx, prompt.systemPrompt, prompt.userText, 4096)) ?? "";
-				}
-
-				// 场记建账：从摘要+最近对白初始化世界状态
-				const digest = [summary, ...recent.map((m) => `${m.name}：${m.text}`)].filter(Boolean).join("\n\n");
-				const scribePrompt = buildScribeTurnPrompt({
-					state,
-					userText: "（导入的历史剧情，正文见助手侧）",
-					assistantText: digest,
-					charName: card.name,
-					userName: config.userName,
-				});
-				const scribeText = await sideComplete(ctx, scribePrompt.systemPrompt, scribePrompt.userText, 2048);
-				const scribeResult = scribeText ? parseScribeResult(scribeText) : null;
-				if (scribeResult && Object.keys(scribeResult.patch).length > 0) {
-					const knownNames = [card.name, config.userName, ...Object.keys(state.characters)];
-					const applied = applyPatch(state, canonicalizeCharacterKeys(scribeResult.patch, knownNames));
-					state = applied.state;
-					if (stateFile) saveState(stateFile, state);
-					snapshotState();
-				}
-
-				// 前情块注入会话（custom 消息，TUI 可见，LLM 以 user 角色读到）
-				pi.sendMessage({
-					customType: "rp-import",
-					content: buildImportBlock({ summary, recentTurns: recent, charName: card.name, userName: config.userName }),
-					display: true,
-				});
-				notify(
-					ctx,
-					`导入完成：摘要 ${older.length} 条 + 原文保留 ${recent.length} 条；世界状态已建账（/state 查看）。继续你的剧情吧。`,
-				);
-			} catch (err) {
-				notify(ctx, `导入失败：${err instanceof Error ? err.message : String(err)}`, "error");
-			}
 		},
 	});
 }

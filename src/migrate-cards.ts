@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, join } from "node:path";
 
 import { loadCardFile } from "./card.ts";
-import { writeChatMemoryDoc } from "./card-memory-tools.ts";
+import { reconcileChatMemoryIndex } from "./cardspace.ts";
 import { copyPathSafe } from "./fs-copy.ts";
 import { loadLorebookFile } from "./lorebook.ts";
 import { loadPersonas, savePersonas } from "./personas.ts";
@@ -499,10 +499,12 @@ export function migrateLegacyCardMemoryToChatAssets(cwd: string): string[] {
 	const log: string[] = [];
 	for (const space of listCardSpaces(cwd)) {
 		// 1) 迁移旧卡根目录 记忆/局/<chatId>.md → 对话/<chatId>/记忆/剧情复盘.md
+		const chats = listChats(space.dir);
 		const legacyMemDir = cardMemoryDirOf(space.dir);
 		if (existsSync(legacyMemDir)) {
 			const recapsDir = join(legacyMemDir, CARD_MEMORY_RECAPS_DIR);
 			let migratedRecaps = 0;
+			let canRemoveLegacyMem = true;
 			if (existsSync(recapsDir)) {
 				try {
 					for (const f of readdirSync(recapsDir)) {
@@ -514,29 +516,43 @@ export function migrateLegacyCardMemoryToChatAssets(cwd: string): string[] {
 						if (!recapText) continue;
 						const targetDoc = join(chatMemoryDocsDirOf(targetChatDir), "剧情复盘.md");
 						if (!existsSync(targetDoc)) {
-							writeChatMemoryDoc(targetChatDir, { title: "剧情复盘", text: recapText });
+							mkdirSync(chatMemoryDocsDirOf(targetChatDir), { recursive: true });
+							writeFileSync(targetDoc, `${recapText.trim()}\n`, "utf8");
+							reconcileChatMemoryIndex(targetChatDir);
 							migratedRecaps += 1;
 						}
 					}
 				} catch (err) {
+					canRemoveLegacyMem = false;
 					log.push(`迁移卡「${space.folder}」旧局复盘异常：${err instanceof Error ? err.message : String(err)}`);
 				}
 			}
-			try {
-				rmSync(legacyMemDir, { recursive: true, force: true });
-				log.push(
-					migratedRecaps > 0
-						? `卡「${space.folder}」：${migratedRecaps} 份局复盘迁入子项目资产，已清理旧卡根 记忆/`
-						: `卡「${space.folder}」：已清理旧卡根 记忆/`,
-				);
-			} catch (err) {
-				log.push(`清理卡「${space.folder}」旧 记忆/ 失败：${err instanceof Error ? err.message : String(err)}`);
+			// 尚无子项目但卡根留有用户记忆文件时暂不删除，留待后续工作区迁移
+			if (chats.length === 0) {
+				const hasManualCardMem = ["常驻摘要.md", "记忆.md"].some((name) => {
+					const p = join(legacyMemDir, name);
+					return existsSync(p) && readFileSync(p, "utf8").trim().length > 0;
+				});
+				if (hasManualCardMem) canRemoveLegacyMem = false;
+			}
+			if (canRemoveLegacyMem) {
+				try {
+					rmSync(legacyMemDir, { recursive: true, force: true });
+					log.push(
+						migratedRecaps > 0
+							? `卡「${space.folder}」：${migratedRecaps} 份局复盘迁入子项目资产，已清理旧卡根 记忆/`
+							: `卡「${space.folder}」：已清理旧卡根 记忆/`,
+					);
+				} catch (err) {
+					log.push(`清理卡「${space.folder}」旧 记忆/ 失败：${err instanceof Error ? err.message : String(err)}`);
+				}
+			} else {
+				log.push(`卡「${space.folder}」：尚无子项目或迁移遇错，保留旧卡根 记忆/ 待后续迁移`);
 			}
 		}
 
 		// 2) 为已有 rp-summary 但尚未落盘 前情提要.md 的旧子项目补齐项目资产文件
 		let backfilledSummaries = 0;
-		const chats = listChats(space.dir);
 		for (const chat of chats) {
 			if (readChatSummary(chat.dir)) continue;
 			const summary = latestSummaryFromSessionsDir(chat.sessionsDir);
@@ -565,39 +581,49 @@ export function migrateLegacyCardMemoryToChatAssets(cwd: string): string[] {
 			if (!existsSync(overlayFile)) continue;
 			try {
 				const entries = loadLorebookFile(overlayFile);
-				if (entries.length > 0 && chats.length > 0) {
-					const targetChat =
-						chats.find((c) => {
-							if (!existsSync(c.sessionsDir)) return false;
-							for (const f of readdirSync(c.sessionsDir)) {
-								if (!f.endsWith(".jsonl")) continue;
-								try {
-									const raw = readFileSync(join(c.sessionsDir, f), "utf8");
-									if (raw.includes('"lorebook_write"') || entries.some((e) => e.comment && raw.includes(e.comment))) {
-										return true;
-									}
-								} catch {
-									/* ignore */
-								}
-							}
-							return false;
-						}) ?? chats.find((c) => c.sessionCount > 0) ?? chats[0];
-					if (targetChat) {
-						const targetDoc = join(chatMemoryDocsDirOf(targetChat.dir), "补充设定.md");
-						if (!existsSync(targetDoc)) {
-							const body = entries
-								.map((e) => {
-									const title = e.comment || e.keys[0] || "设定条目";
-									const keysLine = e.keys.length > 0 ? `> 关键词：${e.keys.join("、")}\n\n` : "";
-									return `## ${title}\n\n${keysLine}${e.content.trim()}`;
-								})
-								.join("\n\n---\n\n");
-							writeChatMemoryDoc(targetChat.dir, { title: "补充设定", text: body });
-							log.push(`卡「${space.folder}」：${entries.length} 条补充设定已迁入子项目 ${targetChat.id} 记忆/补充设定.md`);
-						}
-					}
+				if (entries.length === 0) {
+					rmSync(overlayFile, { force: true });
+					continue;
 				}
-				rmSync(overlayFile, { force: true });
+				if (chats.length === 0) {
+					// 尚无子项目时不删除补充设定集，留待建子项目或 V3 迁移接管
+					log.push(`卡「${space.folder}」：尚无子项目，保留补充设定集（${entries.length} 条）不删`);
+					continue;
+				}
+				const targetChat =
+					chats.find((c) => {
+						if (!existsSync(c.sessionsDir)) return false;
+						for (const f of readdirSync(c.sessionsDir)) {
+							if (!f.endsWith(".jsonl")) continue;
+							try {
+								const raw = readFileSync(join(c.sessionsDir, f), "utf8");
+								if (raw.includes('"lorebook_write"') || entries.some((e) => e.comment && raw.includes(e.comment))) {
+									return true;
+								}
+							} catch {
+								/* ignore */
+							}
+						}
+						return false;
+					}) ?? chats.find((c) => c.sessionCount > 0) ?? chats[0];
+				if (targetChat) {
+					const targetDoc = join(chatMemoryDocsDirOf(targetChat.dir), "补充设定.md");
+					if (!existsSync(targetDoc)) {
+						const body = entries
+							.map((e) => {
+								const title = e.comment || e.keys[0] || "设定条目";
+								const keysLine = e.keys.length > 0 ? `> 关键词：${e.keys.join("、")}\n\n` : "";
+								return `## ${title}\n\n${keysLine}${e.content.trim()}`;
+							})
+							.join("\n\n---\n\n");
+						const overlayDoc = join(chatMemoryDocsDirOf(targetChat.dir), "补充设定.md");
+						mkdirSync(chatMemoryDocsDirOf(targetChat.dir), { recursive: true });
+						writeFileSync(overlayDoc, `${body.trim()}\n`, "utf8");
+						reconcileChatMemoryIndex(targetChat.dir);
+						log.push(`卡「${space.folder}」：${entries.length} 条补充设定已迁入子项目 ${targetChat.id} 记忆/补充设定.md`);
+					}
+					rmSync(overlayFile, { force: true });
+				}
 			} catch (err) {
 				log.push(`迁移卡「${space.folder}」补充设定失败：${err instanceof Error ? err.message : String(err)}`);
 			}

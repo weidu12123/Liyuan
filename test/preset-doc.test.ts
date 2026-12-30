@@ -38,8 +38,8 @@ const rpRaw = () => ({
 });
 
 test("文档层：判别格式、预设名取文件名不取文件内容", () => {
-	assert.equal(loadPresetDoc(stRaw(), "双人成行").kind, "st");
-	assert.equal(loadPresetDoc(stRaw(), "双人成行").name, "双人成行");
+	assert.equal(loadPresetDoc(stRaw(), "示例预设A").kind, "st");
+	assert.equal(loadPresetDoc(stRaw(), "示例预设A").name, "示例预设A");
 	const rp = loadPresetDoc(rpRaw(), "旧文件");
 	assert.equal(rp.kind, "rp");
 	assert.equal(rp.name, "旧文件", "旧格式文件里的 name 也不作数，文件名才是名字");

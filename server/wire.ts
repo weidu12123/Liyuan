@@ -23,7 +23,11 @@ import { messageMode, type ConversationMode } from "../src/conversation-mode.ts"
 import { STORY_CHECKPOINT_TYPE } from "../src/stage/story-history.ts";
 import { DISCUSSION_SUMMARY_TYPE } from "../src/stage/discussion.ts";
 import { SUMMARY_ENTRY_TYPE } from "../src/stage/assemble.ts";
+import { appendFrontAddonForDisplay } from "../src/stage/card-front-addon.ts";
 import type { ActivityFileChange } from "../src/activity-format.ts";
+import type { AskAnswerItem, AskOptionItem, AskQuestionItem } from "../src/ask-choice.ts";
+import type { PlanStepItem, PlanStepStatus } from "../src/stage/agent.ts";
+export type { AskAnswerItem, AskOptionItem, AskQuestionItem, PlanStepItem, PlanStepStatus };
 export type { ConversationMode };
 import { applyDraftOps, type DraftMsgLike } from "../src/draft.ts";
 import type { RpPanel } from "../src/panels.ts";
@@ -74,11 +78,17 @@ interface WireChangeSet {
 export interface WireCheckpoint {
 	id: string;
 	ts: number;
-	author: "agent" | "user";
+	author: "agent" | "roleplay" | "user";
+	actor?: "roleplay" | "agent" | "btw" | "user" | "worldline" | "system";
 	message: string;
 	turnId?: string;
 	aborted?: boolean;
 	restoredFrom?: string;
+	restoredScope?: string;
+	hasStoryChanges?: boolean;
+	hasCardChanges?: boolean;
+	cardChanged?: WireChangeSet;
+	allChanged?: WireChangeSet;
 	changed: WireChangeSet;
 }
 
@@ -90,17 +100,34 @@ export interface WireSwipe {
 	total: number;
 }
 
+/** 扮演模式下挂载在对应 story/*.md 章节上的树侧元数据（供 StoryPane 展示变体/思考过程/备注/选项） */
+export interface WireStoryBeatMeta {
+	entryId?: string;
+	/** 与 Script API getChatMessages 对齐的 0-based 楼层号（供 StoryPane 内交互脚本卡精准识别当前楼层） */
+	messageId?: number;
+	swipe?: WireSwipe;
+	timeline?: WireSegment[];
+	thinking?: string;
+	notes?: string[];
+	greetingPick?: { index: number; total: number };
+	unfinished?: boolean;
+	isLatest?: boolean;
+	isGreeting?: boolean;
+}
+
 /**
  * 时间线段（与 src/stage/workspace.ts 的 TurnSegment、web/src/timeline.ts 同构）。
  * 跨边界只走 JSON，故三处各自声明结构而不共享类型。
  */
-type WireSegment =
-	| { kind: "thinking"; text: string }
+export type WireSegment =
+	| { kind: "thinking"; text: string; startedAt?: number; endedAt?: number }
 	| { kind: "text"; text: string; draft?: boolean }
-	| { kind: "tool"; activities: WireActivity[] };
+	| { kind: "tool"; activities: WireActivity[]; startedAt?: number; endedAt?: number };
 
 export interface WireMsg {
 	channel: WireChannel;
+	/** 会话树源条目 ID（供 storyView / Script API 对齐 0-based 楼层号） */
+	entryId?: string;
 	mode?: ConversationMode;
 	/** 发言者显示名（narrative/greeting 为角色名，user 为用户名） */
 	name?: string;
@@ -175,8 +202,12 @@ export interface WireChoice {
 	options: string[];
 	/** 自由输入框占位文本（input 对话框用） */
 	placeholder?: string;
-	/** 已决：用户的回答（选项原文或自由输入） */
+	/** 新版多题/单多选结构（1–4 题；缺省则按单题 question + options 渲染） */
+	questions?: AskQuestionItem[];
+	/** 已决：用户的回答摘要（单题单选＝选项原文，多选/多题＝汇总文本） */
 	answer?: string;
+	/** 已决：新版结构化逐题答案 */
+	answers?: AskAnswerItem[];
 	/** 已决：用户停止了本回合（笔还给用户） */
 	stopped?: boolean;
 }
@@ -199,6 +230,8 @@ export interface WireSessionInfo {
 	card?: string;
 	/** 两层布局：所在子项目（对话/<id>/）——老布局不带 */
 	chatId?: string;
+	/** 所属轨道模式（按需工作区会话预览或独立会话标记） */
+	mode?: "roleplay" | "agent";
 }
 
 /** 子项目（一段独立对话）条目：两层布局的 sessions 帧附带；老布局不带 ⇒ 前端回落扁平列表 */
@@ -245,6 +278,10 @@ export interface WireActivity {
 	isError?: boolean;
 	/** tool_start 专用：原生 edit / write 的原文改动（前端展开成行级 diff） */
 	change?: ActivityFileChange;
+	/** tool_end 专用：ask 工具的已决选择卡留痕（供交错时间线原地渲染只读卡片） */
+	choice?: WireChoice;
+	/** tool_end 专用：update_plan 工具的最新进度勾选卡快照（供讨论区与助手实时渲染） */
+	plan?: PlanStepItem[];
 }
 
 /**
@@ -278,14 +315,6 @@ export interface UpdateWire {
 	desktopDeploy?: boolean;
 }
 
-/** 旁路助手（/btw）单条内存消息（仅活在当前内存草稿槽，不落盘、不进主会话树） */
-export interface WireBtwMsg {
-	role: "user" | "assistant";
-	text: string;
-	thinking?: string;
-	tools?: string[];
-}
-
 /** Server → Client 帧 */
 export type ServerFrame =
 	| {
@@ -301,18 +330,17 @@ export type ServerFrame =
 			userName: string;
 			messages: WireMsg[];
 			workspace?: DraftView;
+			/** 进行中回合的实时时间线（含 agent 写作/改卡的思考与工具链，供 WS 重连/刷新无损恢复） */
+			liveTimeline?: DraftView["timeline"];
 			streaming?: boolean;
 			state: WorldState | null;
 			stats: WireStats | null;
 			/** agent 自建面板（柱 2）：当前活跃面板全量（页签序） */
 			panels: RpPanel[];
-			/** 旁路助手（/btw）配置与当前内存草稿快照 */
-			btw?: {
-				name: string;
-				avatar?: string;
-				streaming: boolean;
-				messages: WireBtwMsg[];
-			};
+			/** V3 当前工作区 ID（非空时前端可直接按工作区两层模型展示文件浏览器） */
+			workspaceId?: string;
+			/** 会话作用域：workspace = 绑定工作区，global = 无工作区独立会话 */
+			sessionScope?: "workspace" | "global";
 			/**
 			 * 一档卡皮肤(与 GET /api/cardfront 同源)。
 			 * 随 hello 同步下发,保证首屏消息与规则同帧到达——避免 REST 缓存/竞态导致 StatusBlock 回落统一面板。
@@ -351,21 +379,53 @@ export type ServerFrame =
 	| { type: "notify"; level: "info" | "warning" | "error"; text: string }
 	| { type: "compaction"; state: "start" | "end"; kind?: "discussion" | "story"; detail?: string; ok?: boolean }
 	| { type: "sessions"; list: WireSessionInfo[]; chats?: WireChatInfo[] }
-	/** 剧情决策询问（ask_director 停笔）：前端渲染选择卡，等用户应答 */
-	| { type: "choice"; id: string; question: string; options: string[]; placeholder?: string }
+	/** 剧情决策询问（ask 停笔）：前端渲染选择卡，等用户应答（支持多题与单/多选） */
+	| { type: "choice"; id: string; question: string; options: string[]; placeholder?: string; questions?: AskQuestionItem[] }
 	/** 询问已决（本端应答成功 / 他端先答 / 超时/中止）：前端把未决卡收敛成留痕态 */
-	| { type: "choice_resolved"; id: string; answer?: string; stopped?: boolean }
-	/** agent 请求页面渲染当前创作稿并回报（POST /api/card/authoring/preview-report） */
-	| { type: "card_preview"; id: string; data: CardProjectPreview; message: string; variables: Record<string, unknown>; wait: number }
-	/** agent 请求页面把当前稿子画面截成图并回报（POST /api/screenshot/report） */
-	| { type: "screenshot"; id: string; file?: string }
+	| { type: "choice_resolved"; id: string; answer?: string; answers?: AskAnswerItem[]; stopped?: boolean }
+	/** agent 请求页面渲染当前创作稿并回报（POST /api/preview/report） */
+	| {
+			type: "card_preview";
+			id: string;
+			data: CardProjectPreview;
+			message: string;
+			variables: Record<string, unknown>;
+			wait: number;
+			sourceUsed?: "latest" | "greeting" | "custom";
+			theme?: "current" | "light" | "dark";
+			viewportWidth?: number;
+			interactions?: Array<{ click?: string; fill?: { selector: string; value: string }; waitMs?: number }>;
+			capture?: boolean;
+	  }
+	/** agent 请求页面把当前稿子或最新聊天消息画面截成图并回报（POST /api/screenshot/report） */
+	| { type: "screenshot"; id: string; file?: string; target?: "story" | "chat" }
 	/** 在线更新状态变化（发现新版/下载进度/就绪）：全量状态推送 */
 	| { type: "update"; update: UpdateWire }
-	| { type: "btw_user"; text: string }
-	| { type: "btw_state"; state: "start" | "end" | "clear"; aborted?: boolean; error?: string }
-	| { type: "btw_delta"; kind: "text" | "thinking"; delta: string }
-	| { type: "btw_tool"; detail: string }
-	| { type: "btw_sync"; messages: WireBtwMsg[]; streaming?: boolean }
+	/** V3 轻量增量帧：工作区版本检查点更新（非 story 改动、REST 恢复后实时同步 StoryPane 历史列表） */
+	| { type: "story_checkpoints"; checkpoints: WireCheckpoint[] }
+	/** V3 轻量增量帧：工作区 ui/scripts 改动时仅刷新皮肤规则与脚本清单，不重放整屏消息 */
+	| {
+			type: "cardfront_updated";
+			cardfront: {
+				enabled: boolean;
+				hasSkin: boolean;
+				rules: Array<{ name: string; source: string; flags: string; replace: string }>;
+				charName: string;
+				userName: string;
+				scriptManifest?: Array<{ id: string; source: "preset" | "card"; len: number; hash?: string }>;
+			};
+	  }
+	/** V3 轻量增量帧：工作区名/卡名/模式变更 */
+	| {
+			type: "workspace_meta";
+			workspaceId: string;
+			name: string;
+			charName: string;
+			userName: string;
+			mode: "roleplay" | "agent";
+	  }
+	/** V3 轻量增量帧：工作区可见文件改动通知（前端文件浏览器按需局部刷新） */
+	| { type: "fs_changed"; scope: "workspace" | "library"; workspaceId?: string; paths: string[] }
 	| { type: "error"; text: string };
 
 /** 浏览器脚本通过 injectPrompts / setExtensionPrompt 注册的运行期临时片段 */
@@ -399,17 +459,17 @@ export type ClientFrame =
 	| { type: "compact" }
 	| { type: "sessions" }
 	| { type: "open"; path: string }
-	/** 剧情决策应答：value=选项原文或自由输入；stop=停止本回合（笔还给用户） */
-	| { type: "choice_reply"; id: string; value?: string; stop?: boolean }
+	/** 剧情决策应答：value=选项原文或自由输入；answers=新版多题/多选结构化答案；stop=停止本回合（笔还给用户） */
+	| { type: "choice_reply"; id: string; value?: string; answers?: AskAnswerItem[]; stop?: boolean }
 	/** greeting：agent 子项目把第 N 条开场白（0=first_mes）落成稿子第一个文件 */
 	| { type: "new"; name?: string; mode?: "agent"; greeting?: number }
 	/** agent 模式：回退到写入该章的那一轮之后（之后的章随分支退掉，文件仍在；再写＝分叉） */
-	/** agent 模式：恢复到检查点。files＝只恢复文件；both＝文件和对话一起（截到那轮输入之前） */
-	| { type: "story_restore"; checkpointId: string; scope: "files" | "both" }
+	/** 恢复到检查点。files＝只恢复文件；both＝文件和对话一起（仅写作模式）；repoScope 指定文件作用域（story/card/all） */
+	| { type: "story_restore"; checkpointId: string; scope: "files" | "both"; repoScope?: "story" | "card" | "all" }
 	/** agent 模式：手动保存检查点快照 */
 	| { type: "story_checkpoint"; message?: string }
-	/** 两层布局：在指定子项目里再开一个会话（「第二个窗口继续聊」） */
-	| { type: "chat_new_session"; chatId: string }
+	/** V3 工作区模式切换（同一工作区内秒切 roleplay ↔ agent，不换目录、不动 story/） */
+	| { type: "switch_mode"; mode: "roleplay" | "agent" }
 	| { type: "ping" }; // 保活，服务端丢弃
 
 /** 翻译时需要的显示名 */
@@ -428,6 +488,8 @@ interface MsgLike {
 	isError?: unknown;
 	/** assistant 停止原因：aborted = 用户中断，半截稿须可上屏 */
 	stopReason?: unknown;
+	/** branchMessages() 透传的会话树条目 id */
+	__entryId?: unknown;
 }
 
 /** show_image 工具结果 → image 消息（图片通道 §6.5）；非该工具或出错返回 null */
@@ -545,6 +607,18 @@ function hasToolCall(content: unknown): boolean {
 type ToWireOpts = { backstage?: boolean; skin?: DisplaySkin | null };
 
 export function toWireMsg(m: unknown, names: WireNames, opts?: ToWireOpts): WireMsg | null {
+	const out = toWireMsgInner(m, names, opts);
+	if (!out) return null;
+	if (m && typeof m === "object") {
+		const eid = (m as MsgLike).__entryId;
+		if (typeof eid === "string" && eid) {
+			return { ...out, entryId: eid };
+		}
+	}
+	return out;
+}
+
+function toWireMsgInner(m: unknown, names: WireNames, opts?: ToWireOpts): WireMsg | null {
 	if (!m || typeof m !== "object") return null;
 	const msg = m as MsgLike;
 	const text = textOf(msg.content).trim();
@@ -568,8 +642,11 @@ export function toWireMsg(m: unknown, names: WireNames, opts?: ToWireOpts): Wire
 	}
 	if (msg.role === "assistant") {
 		const draftPhase = (msg.details as { rpDraft?: { phase?: string } } | undefined)?.rpDraft?.phase;
+		const isOocReply = Boolean(
+			msg.details && typeof msg.details === "object" && !Array.isArray(msg.details) && (msg.details as Record<string, unknown>).liyuanOocReply === true,
+		);
 		const aborted = draftPhase === "stopped" || draftPhase === "error" || (!draftPhase && msg.stopReason === "aborted");
-		const channel: WireChannel = opts?.backstage ? "backstage" : "narrative";
+		const channel: WireChannel = opts?.backstage || isOocReply ? "backstage" : "narrative";
 		const modelThinking = thinkingOf(msg.content).trim();
 		// 正常中间 tool 轮：跳过（防叠泡）；**用户中断**的半截须上屏，即便夹着 toolCall
 		if (!aborted && hasToolCall(msg.content)) return null;
@@ -578,11 +655,19 @@ export function toWireMsg(m: unknown, names: WireNames, opts?: ToWireOpts): Wire
 
 		const scaffoldThinking = text ? extractScaffoldThinking(text) : "";
 		const thinking = [modelThinking, scaffoldThinking].filter(Boolean).join("\n\n").trim();
-		// narrative：先卡显示正则再策略；backstage 仍纯文本策略（不套角色卡皮肤）
-		const display = text
+		const rpFrontAddon =
+			msg.details && typeof msg.details === "object" && !Array.isArray(msg.details)
+				? typeof (msg.details as Record<string, unknown>).rpFrontAddon === "string"
+					? ((msg.details as Record<string, unknown>).rpFrontAddon as string)
+					: undefined
+				: undefined;
+		const effectiveNarrativeText =
+			channel === "narrative" ? appendFrontAddonForDisplay(text, rpFrontAddon, Boolean(skin)) : text;
+		// narrative：先拼旁路卡前端（仅皮肤开启时）再走卡显示正则与策略；backstage 仍纯文本策略（不套角色卡皮肤）
+		const display = effectiveNarrativeText
 			? channel === "narrative"
-				? prepareDisplayText(text, skin)
-				: prepareDisplayText(text, null)
+				? prepareDisplayText(effectiveNarrativeText, skin)
+				: prepareDisplayText(effectiveNarrativeText, null)
 			: "";
 
 		if (!display && !thinking) {
@@ -609,14 +694,41 @@ export function toWireMsg(m: unknown, names: WireNames, opts?: ToWireOpts): Wire
 				? (msg.details as Record<string, unknown>).rpTimeline
 				: undefined;
 		const tlSkin = channel === "narrative" ? skin : null;
-		const timeline =
-			Array.isArray(rpTimeline) && rpTimeline.length > 0
-				? (rpTimeline as WireSegment[]).map((seg) =>
-						seg.kind === "text"
-							? { ...seg, text: prepareDisplayText(seg.text, tlSkin) }
-							: seg,
-					)
-				: undefined;
+		const rawTimeline = Array.isArray(rpTimeline) && rpTimeline.length > 0 ? (rpTimeline as WireSegment[]) : undefined;
+		let lastDraftTextIdx = -1;
+		if (rawTimeline) {
+			for (let ti = rawTimeline.length - 1; ti >= 0; ti--) {
+				const seg = rawTimeline[ti];
+				if (seg?.kind === "text" && seg.draft === true) {
+					lastDraftTextIdx = ti;
+					break;
+				}
+			}
+		}
+		const hasDraftTextSeg = lastDraftTextIdx >= 0;
+		let lastTextSegIdx = -1;
+		if (rawTimeline) {
+			for (let ti = rawTimeline.length - 1; ti >= 0; ti--) {
+				const seg = rawTimeline[ti];
+				// v1.8.0 幕后备忘总在 draft=true 之前；v1.7.2 尾部状态栏等非 draft 文本在 draft=true 之后，归正文轨
+				if (seg?.kind === "text" && (!hasDraftTextSeg || seg.draft === true || ti > lastDraftTextIdx)) {
+					lastTextSegIdx = ti;
+					break;
+				}
+			}
+		}
+		const timeline = rawTimeline
+			? rawTimeline.map((seg, ti) => {
+					if (seg.kind !== "text") return seg;
+					// 当时间线包含正式正文段（draft=true）时，出现在其之前的非 draft 文本是主循环的幕后备忘，保持纯文本不套卡皮肤正则
+					if (hasDraftTextSeg && seg.draft !== true && ti < lastDraftTextIdx) return seg;
+					const src =
+						ti === lastTextSegIdx && channel === "narrative"
+							? appendFrontAddonForDisplay(seg.text, rpFrontAddon, Boolean(tlSkin))
+							: seg.text;
+					return { ...seg, text: prepareDisplayText(src, tlSkin) };
+				})
+			: undefined;
 		// 导演备注（只作显示）：本条回复生成时随行的备注，前端在用户气泡下渲染小气泡
 		const rpNotes = (msg.details as { rpNotes?: unknown } | undefined)?.rpNotes;
 		const notes =
@@ -760,7 +872,8 @@ export function foldTurnNarratives(msgs: WireMsg[]): WireMsg[] {
 			...prev,
 			text: join(prev.text, m.text),
 			...(thinking ? { thinking } : {}),
-			// 变体元数据以最后一段为准（annotateSwipes 挂在末条）
+			// 变体元数据与源条目 id 以最后一段为准（annotateSwipes 挂在末条）
+			...(m.entryId ? { entryId: m.entryId } : prev.entryId ? { entryId: prev.entryId } : {}),
 			...(m.swipe ? { swipe: m.swipe } : prev.swipe ? { swipe: prev.swipe } : {}),
 			...(m.name ? { name: m.name } : {}),
 			...(unfinished ? { unfinished: true } : {}),

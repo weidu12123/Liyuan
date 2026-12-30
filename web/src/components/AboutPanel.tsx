@@ -105,8 +105,8 @@ export function AboutPanel({ update, onOpenUpdate, toast }: AboutPanelProps) {
 							disabled={checking}
 							onClick={() => void checkUpdate()}
 						>
-							<IconRefresh size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
-							{checking ? t("检查中…") : t("检查更新")}
+							<IconRefresh size={14} />
+							<span>{checking ? t("检查中…") : t("检查更新")}</span>
 						</button>
 					</div>
 				</div>
@@ -137,8 +137,8 @@ export function AboutPanel({ update, onOpenUpdate, toast }: AboutPanelProps) {
 						rel="noreferrer"
 						className="drawer-btn about-link-btn"
 					>
-						<IconGithub size={14} style={{ marginRight: 6, verticalAlign: -2 }} />
-						{t("GitHub 源码仓库")}
+						<IconGithub size={14} />
+						<span>{t("GitHub 源码仓库")}</span>
 					</a>
 				</div>
 			</section>

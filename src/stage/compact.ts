@@ -83,8 +83,12 @@ interface PlanCompactionOptions {
 	keepRecentBeats?: number;
 	/** 可裁正文字数地板（缺省 MIN_COMPACT_CHARS） */
 	minChars?: number;
-	/** 稿子目录（agent 模式，docs/PLAN-AGENT-CODING.md §七）：单位从「拍」换成「文件」，正文从文件读 */
+	/** 稿子目录（V3 双模式或 agent 模式，docs/PLAN-AGENT-CODING.md §七）：单位从「拍」换成「文件」，正文从文件读 */
 	storyDir?: string;
+	/** 已验证内容指纹一致的覆盖文件名集合（由 WorkspaceRecap 提供，优先于会话树上的 coveredFiles） */
+	alreadyCoveredFiles?: ReadonlySet<string>;
+	/** 文件模式下是否要求达到 everyNTurns 篇未覆盖章才按周期触发（扮演自动压缩传 true，agent 检查点/手动传 false） */
+	requireCadence?: boolean;
 	/** 项目级跨会话前情兜底（当前会话尚无 rp-summary 时合并 `<子项目>/前情提要.md`） */
 	previousSummaryFallback?: string;
 	/** 上下文吃紧被动触发信息（usedTokens > contextWindow - reserveTokens 时不受 everyNTurns 限制） */
@@ -176,9 +180,19 @@ export function planCompaction(branch: BranchEntryLike[], opts: PlanCompactionOp
 	if (conversationText.length < effectiveMinChars) return null;
 
 	const prev = active?.summary || opts.previousSummaryFallback?.trim() || undefined;
+	const coveredFileSet = new Set<string>(active?.coveredFiles ?? []);
+	for (const e of covered) {
+		if (e.type === "custom_message" && e.customType === "rp-greeting") {
+			coveredFileSet.add("000-开场.md");
+		} else if (e.type === "message" && e.message?.role === "assistant") {
+			const sf = (e.message.details as { storyFile?: unknown } | undefined)?.storyFile;
+			if (typeof sf === "string" && sf.trim()) coveredFileSet.add(sf.trim());
+		}
+	}
 	return {
 		coversThroughId,
 		covered,
+		...(coveredFileSet.size > 0 ? { coveredFiles: [...coveredFileSet] } : {}),
 		turns: beatStarts.length - effectiveKeep,
 		conversationText,
 		...(prev ? { previousSummary: prev } : {}),
@@ -186,19 +200,40 @@ export function planCompaction(branch: BranchEntryLike[], opts: PlanCompactionOp
 }
 
 /**
- * agent 模式（docs/PLAN-AGENT-CODING.md §七）：单位是文件不是拍。上下文里没有正文，「到期」＝按文件名序排在最后
- * keep 个文件之外、且还没被摘要覆盖过的正文攒够字数。摘要条目记 coveredFiles（文件名）；改名/新插的文件不在
- * 名单里就重新算活的（多摘一次不丢）。coversThroughId 取分支末条，只为满足 activeSummary 的锚点。
+ * 文件模式压缩（V3 双模式共用 & agent 子项目）：单位是 `story/*.md` 文件不是拍。
+ * 触发满足其一即可：
+ * 1) 固定节奏：`everyNTurns > 0` 且位于保留窗口 `keep` 之前的未覆盖文件达到阈值；
+ * 2) 上下文吃紧：`contextPressure` 超过 `contextWindow - reserveTokens`（即使 `everyNTurns <= 0` 也生效）。
  */
 function planFileCompaction(branch: BranchEntryLike[], opts: PlanCompactionOptions, storyDir: string): CompactPlan | null {
 	const keep = opts.keepRecentBeats ?? KEEP_RECENT_BEATS;
 	const minChars = opts.minChars ?? MIN_COMPACT_CHARS;
-	if (!Number.isFinite(opts.everyNTurns) || opts.everyNTurns <= 0) return null;
 
 	const active = activeSummary(branch);
-	const coveredNames = new Set(latestCoveredFiles(branch));
+	const coveredNames = opts.alreadyCoveredFiles
+		? new Set(opts.alreadyCoveredFiles)
+		: new Set(latestCoveredFiles(branch));
 	const files = listStoryFiles(storyDir);
-	const candidates = files.slice(0, Math.max(0, files.length - keep)).filter((f) => !coveredNames.has(f.name));
+	const uncoveredBeforeKeep = files.slice(0, Math.max(0, files.length - keep)).filter((f) => !coveredNames.has(f.name));
+
+	const turnDue =
+		Number.isFinite(opts.everyNTurns) &&
+		opts.everyNTurns > 0 &&
+		(opts.requireCadence ? uncoveredBeforeKeep.length >= opts.everyNTurns : uncoveredBeforeKeep.length > 0);
+
+	let pressureDue = false;
+	if (opts.contextPressure && opts.contextPressure.usedTokens > 0 && opts.contextPressure.contextWindow > 0) {
+		const cw = opts.contextPressure.contextWindow;
+		const reserve = opts.contextPressure.reserveTokens ?? Math.min(16384, Math.floor(cw * 0.25));
+		pressureDue = opts.contextPressure.usedTokens > cw - reserve;
+	}
+	if (!turnDue && !pressureDue) return null;
+
+	const effectiveKeep =
+		turnDue || uncoveredBeforeKeep.length > 0
+			? keep
+			: Math.max(1, Math.min(keep, files.length - 1));
+	const candidates = files.slice(0, Math.max(0, files.length - effectiveKeep)).filter((f) => !coveredNames.has(f.name));
 	if (!candidates.length) return null;
 
 	const parts: string[] = [];
@@ -206,15 +241,16 @@ function planFileCompaction(branch: BranchEntryLike[], opts: PlanCompactionOptio
 		try { parts.push(`${f.name}\n\n${readFileSync(join(storyDir, f.name), "utf8")}`); } catch { continue; }
 	}
 	const conversationText = parts.join("\n\n");
-	if (conversationText.length < minChars) return null;
+	const effectiveMinChars = pressureDue ? Math.min(minChars, MANUAL_MIN_COMPACT_CHARS) : minChars;
+	if (conversationText.length < effectiveMinChars) return null;
 
 	const last = branch[branch.length - 1];
-	if (!last?.id) return null;
-	const prev = active?.summary || opts.previousSummaryFallback?.trim() || undefined;
+	const coversThroughId = last?.id ?? `story:${candidates[candidates.length - 1]!.name}`;
+	const prev = opts.previousSummaryFallback?.trim() || active?.summary || undefined;
 	return {
-		coversThroughId: last.id,
+		coversThroughId,
 		covered: [],
-		coveredFiles: [...coveredNames, ...candidates.map((f) => f.name)],
+		coveredFiles: [...new Set([...coveredNames, ...candidates.map((f) => f.name)])],
 		turns: candidates.length,
 		conversationText,
 		...(prev ? { previousSummary: prev } : {}),
@@ -254,8 +290,12 @@ interface CompactRunInput {
 	everyNTurns: number;
 	keepRecentBeats?: number;
 	minChars?: number;
-	/** 稿子目录（agent 模式；给了就按文件计划） */
+	/** 稿子目录（V3 双模式或 agent 模式；给了就按文件计划） */
 	storyDir?: string;
+	/** 已验证内容指纹一致的覆盖文件名集合 */
+	alreadyCoveredFiles?: ReadonlySet<string>;
+	/** 文件模式下是否要求达到 everyNTurns 篇未覆盖章才触发 */
+	requireCadence?: boolean;
 	/** 项目级跨会话前情兜底（当前会话尚无 rp-summary 时合并 `<子项目>/前情提要.md`） */
 	previousSummaryFallback?: string;
 	/** 上下文吃紧被动触发信息 */
@@ -266,7 +306,7 @@ export type CompactOutcome =
 	| { kind: "skipped"; reason: string }
 	| { kind: "stale" }
 	| { kind: "failed"; error: string }
-	| { kind: "compacted"; summary: string; turns: number; chars: number };
+	| { kind: "compacted"; summary: string; turns: number; chars: number; coveredFiles?: string[] };
 
 /**
  * 一次压缩。任何失败都只跳过本次压缩，不影响正文——下一拍会再判一次。
@@ -280,6 +320,8 @@ export async function runCompaction(deps: CompactRunDeps, input: CompactRunInput
 		keepRecentBeats: input.keepRecentBeats,
 		minChars: input.minChars,
 		...(input.storyDir !== undefined ? { storyDir: input.storyDir } : {}),
+		...(input.alreadyCoveredFiles !== undefined ? { alreadyCoveredFiles: input.alreadyCoveredFiles } : {}),
+		...(input.requireCadence !== undefined ? { requireCadence: input.requireCadence } : {}),
 		...(input.previousSummaryFallback ? { previousSummaryFallback: input.previousSummaryFallback } : {}),
 		...(input.contextPressure ? { contextPressure: input.contextPressure } : {}),
 	});
@@ -349,5 +391,11 @@ export async function runCompaction(deps: CompactRunDeps, input: CompactRunInput
 		: t("前情已压缩：{turns} 拍 {chars} 字 → 摘要 {summaryChars} 字", { turns: plan.turns, chars: plan.conversationText.length, summaryChars: summary.length });
 	deps.onActivity?.(doneDetail);
 	deps.onCompaction?.({ state: "end", ok: true, detail: doneDetail });
-	return { kind: "compacted", summary, turns: plan.turns, chars: plan.conversationText.length };
+	return {
+		kind: "compacted",
+		summary,
+		turns: plan.turns,
+		chars: plan.conversationText.length,
+		...(plan.coveredFiles ? { coveredFiles: plan.coveredFiles } : {}),
+	};
 }

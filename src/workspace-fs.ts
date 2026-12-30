@@ -8,7 +8,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, closeSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 
 import {
@@ -38,6 +38,27 @@ import {
 	resolveCardSpace,
 	type ChatInfo,
 } from "./cardspace.ts";
+import { resolveWorkspace } from "./workspace.ts";
+import {
+	LIBRARY_CARDS_DIR,
+	LIBRARY_LOREBOOKS_DIR,
+	WS_AGENTS_FILE,
+	WS_APPEND_SYSTEM_FILE,
+	WS_CARD_FILE,
+	WS_COVER_FILE,
+	WS_GREETINGS_DIR,
+	WS_LORE_DIR,
+	WS_MEMORY_DIR,
+	WS_MEMORY_INDEX_FILE,
+	WS_META_DIR,
+	WS_PANELS_DIR,
+	WS_PRESET_DIR,
+	WS_PROFILE_DIR,
+	WS_SCRIPTS_DIR,
+	WS_SKILLS_DIR,
+	WS_STORY_DIR,
+	WS_UI_DIR,
+} from "./workspace-types.ts";
 
 export type FsFileCategory = "directory" | "markdown" | "text" | "image" | "video" | "audio" | "other";
 
@@ -59,6 +80,8 @@ export interface FsTreeNode {
 }
 
 export type FsScope =
+	| { kind: "workspace"; workspace: string }
+	| { kind: "library"; lib: "cards" | "lorebooks" | "presets" | "skills" }
 	| { kind: "card"; card: string }
 	| { kind: "chat"; card: string; chatId: string }
 	| { kind: "uploads" };
@@ -120,9 +143,7 @@ const TEXT_EXTS = new Set([
 export const UPLOADS_ROOT_UPLOADS = "uploads";
 export const UPLOADS_ROOT_MEDIA = "media";
 
-const HOT_INJECT_CARD_FILES = new Set(["AGENTS.md", "APPEND_SYSTEM.md"]);
 const HOT_INJECT_CHAT_PATHS = new Set([
-	"APPEND_SYSTEM.md",
 	CHAT_SUMMARY_FILE,
 	`${CHAT_DOCS_MEMORY_DIR}/${CHAT_MEMORY_INDEX_FILE}`,
 ]);
@@ -133,6 +154,29 @@ const CHAT_ROOT_PRIORITY = new Map<string, number>([
 	[CHAT_SUMMARY_FILE, 2],
 	["APPEND_SYSTEM.md", 3],
 ]);
+
+const WORKSPACE_ROOT_PRIORITY = new Map<string, number>([
+	[WS_COVER_FILE, 0],
+	[WS_CARD_FILE, 1],
+	[WS_AGENTS_FILE, 2],
+	[WS_APPEND_SYSTEM_FILE, 3],
+	[WS_PRESET_DIR, 4],
+	[WS_PROFILE_DIR, 5],
+	[WS_GREETINGS_DIR, 6],
+	[WS_LORE_DIR, 7],
+	[WS_PANELS_DIR, 8],
+	[WS_UI_DIR, 9],
+	[WS_SCRIPTS_DIR, 10],
+	[WS_MEMORY_DIR, 11],
+	[WS_STORY_DIR, 12],
+	[WS_SKILLS_DIR, 13],
+]);
+
+const HOT_INJECT_WORKSPACE_PATHS = new Set([
+	`${WS_MEMORY_DIR}/${WS_MEMORY_INDEX_FILE}`,
+]);
+
+const PROTECTED_WORKSPACE_ROOT_FILES = new Set([WS_CARD_FILE]);
 
 const CARD_ROOT_PRIORITY = new Map<string, number>([
 	["AGENTS.md", 0],
@@ -203,11 +247,37 @@ function assertValidSegments(rel: string): string[] {
 	return segs;
 }
 
+/** 校验目标（或其最近已存在祖先目录）的真实物理路径仍在 rootAbs 内，防止工作区内软链穿透 */
+function insideRealPath(rootAbs: string, targetAbs: string): boolean {
+	try {
+		const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : resolve(rootAbs);
+		let probe = resolve(targetAbs);
+		while (!existsSync(probe)) {
+			const parent = dirname(probe);
+			if (parent === probe) break;
+			probe = parent;
+		}
+		const targetReal = existsSync(probe) ? realpathSync(probe) : probe;
+		return insidePath(rootReal, targetReal);
+	} catch {
+		return false;
+	}
+}
+
 export function isHiddenInFsScope(scope: FsScope, relPath: string): boolean {
 	const norm = normalizeRelPath(relPath);
 	if (!norm) return false;
 	const segs = norm.split("/").filter(Boolean);
 	if (segs.some((s) => s === "." || s === "..")) return true;
+	if (scope.kind === "workspace") {
+		// 大小写不敏感拦截 .liyuan/，防止 Windows NTFS 经 .LIYUAN/ 绕过
+		if (segs[0]?.toLowerCase() === WS_META_DIR.toLowerCase()) return true;
+		return false;
+	}
+	if (scope.kind === "library") {
+		if (segs[0]?.startsWith(".")) return true;
+		return false;
+	}
 	if (scope.kind === "card") {
 		// 对话根容器在左栏角色卡树前两行单独展开，此处跳过避免重复嵌套
 		if (isChatsRootDirName(segs[0]!)) return true;
@@ -247,6 +317,18 @@ function protectedReason(
 		}
 		return null;
 	}
+	if (scope.kind === "workspace") {
+		const seg0Lower = (segs[0] ?? "").toLowerCase();
+		if (seg0Lower === WS_META_DIR.toLowerCase()) return "内部运行态目录不可直接删除或重命名";
+		if (segs.length === 1 && [...PROTECTED_WORKSPACE_ROOT_FILES].some((f) => f.toLowerCase() === seg0Lower)) {
+			return `工作区核心元信息文件不可删除或重命名：${segs[0]}`;
+		}
+		return null;
+	}
+	if (scope.kind === "library") {
+		return null;
+	}
+
 	const cardRef = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
 	const space = resolveCardSpace(cwd, cardRef);
 	if (scope.kind === "card") {
@@ -321,6 +403,37 @@ export function resolveFsScopeTarget(
 		const targetAbs = resolve(uploadsAbs, norm);
 		if (!insidePath(uploadsAbs, targetAbs)) throw new Error(`路径越界：${relPath}`);
 		return { rootAbs: uploadsAbs, targetAbs, relPath: `${UPLOADS_ROOT_UPLOADS}/${norm}` };
+	}
+
+	if (scope.kind === "workspace") {
+		const ws = resolveWorkspace(cwd, scope.workspace);
+		if (!ws) throw new Error(`工作区不存在：${scope.workspace}`);
+		if (norm && isHiddenInFsScope(scope, norm)) {
+			throw new Error(`受保护路径不可直接操作：${norm}`);
+		}
+		const rootAbs = resolve(ws.dir);
+		const targetAbs = norm ? resolve(rootAbs, norm) : rootAbs;
+		if (!insidePath(rootAbs, targetAbs) || !insideRealPath(rootAbs, targetAbs)) throw new Error(`路径越界：${relPath}`);
+		return { rootAbs, targetAbs, relPath: norm };
+	}
+
+	if (scope.kind === "library") {
+		const relLib =
+			scope.lib === "cards"
+				? LIBRARY_CARDS_DIR
+				: scope.lib === "lorebooks"
+					? LIBRARY_LOREBOOKS_DIR
+					: scope.lib === "skills"
+						? "skills"
+						: "assets/presets";
+		if (norm && isHiddenInFsScope(scope, norm)) {
+			throw new Error(`受保护路径不可直接操作：${norm}`);
+		}
+		const rootAbs = resolve(cwd, relLib);
+		mkdirSync(rootAbs, { recursive: true });
+		const targetAbs = norm ? resolve(rootAbs, norm) : rootAbs;
+		if (!insidePath(rootAbs, targetAbs) || !insideRealPath(rootAbs, targetAbs)) throw new Error(`路径越界：${relPath}`);
+		return { rootAbs, targetAbs, relPath: norm };
 	}
 
 	const cardRef = scope.card.startsWith("cards/") ? scope.card : `cards/${scope.card}`;
@@ -404,13 +517,14 @@ function scanDirRecursive(
 			});
 		} else if (entry.isFile()) {
 			const hotInject =
-				scope.kind === "card"
-					? depth === 0 && HOT_INJECT_CARD_FILES.has(name)
+				scope.kind === "workspace"
+					? HOT_INJECT_WORKSPACE_PATHS.has(relPath)
 					: scope.kind === "chat"
 						? HOT_INJECT_CHAT_PATHS.has(relPath)
 						: false;
 			const isProtectedFile =
-				hotInject ||
+				(scope.kind === "workspace" && depth === 0 && PROTECTED_WORKSPACE_ROOT_FILES.has(name)) ||
+				(scope.kind !== "workspace" && hotInject) ||
 				(scope.kind === "card" &&
 					depth === 0 &&
 					(PROTECTED_CARD_ROOT_FILES.has(name) || (cardMainFileName !== undefined && name === cardMainFileName))) ||
@@ -432,8 +546,13 @@ function scanDirRecursive(
 	}
 
 	nodes.sort((a, b) => {
-		if (depth === 0 && (scope.kind === "chat" || scope.kind === "card")) {
-			const map = scope.kind === "chat" ? CHAT_ROOT_PRIORITY : CARD_ROOT_PRIORITY;
+		if (depth === 0 && (scope.kind === "workspace" || scope.kind === "chat" || scope.kind === "card")) {
+			const map =
+				scope.kind === "workspace"
+					? WORKSPACE_ROOT_PRIORITY
+					: scope.kind === "chat"
+						? CHAT_ROOT_PRIORITY
+						: CARD_ROOT_PRIORITY;
 			const pa = map.get(a.name) ?? 100;
 			const pb = map.get(b.name) ?? 100;
 			if (pa !== pb) return pa - pb;
@@ -608,13 +727,14 @@ export function renameFsPath(
 	return { fromPath: from.relPath, toPath: to.relPath };
 }
 
-/** 上传二进制文件到指定目录 */
+/** 上传二进制文件到指定目录（createOnly=true 时若目标已存在则拒绝，避免静默覆盖） */
 export function uploadFsBuffer(
 	cwd: string,
 	scope: FsScope,
 	targetDirRel: string,
 	rawFileName: string,
 	data: Buffer,
+	opts?: { createOnly?: boolean },
 ): { relPath: string; sizeBytes: number } {
 	const safeName = basename(rawFileName.replace(/\\/g, "/"))
 		.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
@@ -626,6 +746,11 @@ export function uploadFsBuffer(
 		combined = `${UPLOADS_ROOT_UPLOADS}/${combined}`;
 	}
 	const resolved = resolveFsScopeTarget(cwd, scope, combined, { requireExistingChat: true });
+	if (existsSync(resolved.targetAbs)) {
+		const st = statSync(resolved.targetAbs);
+		if (st.isDirectory()) throw new Error(`目标路径是文件夹：${resolved.relPath}`);
+		if (opts?.createOnly) throw new Error(`文件已存在，未覆盖：${resolved.relPath}`);
+	}
 	atomicWriteBuffer(resolved.targetAbs, data);
 	return { relPath: resolved.relPath, sizeBytes: data.byteLength };
 }

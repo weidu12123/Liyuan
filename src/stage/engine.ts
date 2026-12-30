@@ -1,62 +1,131 @@
 /**
- * 台上一拍的领域逻辑：装配 → pi 生成/工具循环 → 定稿/场记/存档。
+ * 台上一拍的领域逻辑：装配 → 梨园统一会话循环内核（src/kernel/loop.ts） → 定稿/场记/存档。
  *
- * 生成只经 AgentSession.prompt；真实钩子由 roleplay 扩展注册。
- * 本层保留 RP 的拍级队列、稿纸、合并、媒体与旁路工作，不再自持模型循环。
+ * roleplay 与 agent 模式共享同一套内核循环、插件管线、只读并行/写屏障与中转防拦截传输；
+ * 仅复用 pi 的 SessionManager 落盘与底层编码工具实现，不再依赖 AgentSession.prompt / StageHooks。
  */
 
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isContextOverflow } from "@liyuan/ai";
 import { isRetryableAssistantError } from "@liyuan/ai/compat";
 
-import { applyProjectedSamplers } from "../samplers.ts";
+import {
+	askSummaryTitle,
+	buildChoiceRecord,
+	formatAskToolResultText,
+	normalizeAskInput,
+	normalizeAskReply,
+	type AskReplyOutcome,
+	type AskRequest,
+} from "../ask-choice.ts";
 import { getUiLocale, t } from "../i18n/index.ts";
-import { getStageConnection, type StageHooks, type StageToolResult } from "./bridge.ts";
 import { DraftStore, draftDirectory, listDrafts } from "./draft-store.ts";
 import { applyDraftRevisions, DRAFT_REVISION_TYPE } from "./draft-projection.ts";
-import { PreviousDraftEditor } from "./previous-draft.ts";
-import { projectToolContext } from "./context.ts";
 import { authoringHistory, authoringRequestIds, contextText, conversationMode, CONVERSATION_PROCESS_TYPE, type ConversationMode, type ContextMessage } from "../conversation-mode.ts";
 import { authoringTools, runAuthoringTool, AUTHORING_NATIVE_TOOLS } from "./authoring.ts";
-import { AGENT_ASK_TOOL, AGENT_SCREENSHOT_TOOL, agentSystemPrompt, buildAgentStateBlock } from "./agent.ts";
-import { btwSystemPrompt, buildBtwCardBrief, buildBtwStageBlock } from "./btw.ts";
-import { readUserRules } from "../user-rules.ts";
-import { describeChange, listStoryFiles, STORY_CHECKPOINT_TYPE, StoryHistory, storyDirectory, type ChangeSet } from "./story-history.ts";
-import { agentHistory, buildDiscussionSummaryPrompt, discussionTokens, DISCUSSION_SUMMARY_TYPE, livePromptTokens, MANUAL_MIN_DISCUSSION_TOKENS, planDiscussionCompaction, promptTokensOfMessages } from "./discussion.ts";
-import { readFileSync } from "node:fs";
-import { createSandboxGate, filterSandboxToolContent, NATIVE_TOOL_ACCESS, sandboxGrantsFromBranch, sandboxScope, SANDBOX_GRANT_TYPE } from "../sandbox.ts";
-import { fileChangeOf } from "../activity-format.ts";
-import type { CardDeps } from "../tools/card.ts";
+import { AGENT_ASK_TOOL, AGENT_PLAN_TOOL, AGENT_SCREENSHOT_TOOL, agentSystemPrompt, buildAgentStateBlock, normalizePlanSteps } from "./agent.ts";
 import {
-	loreFingerprint,
-	scanEntries,
-	searchEntries,
-} from "../lorebook.ts";
-import { formatPanelIndex, formatPanelSnapshot, loadPanels } from "../panels.ts";
-import { cardDirOfChatDir, chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, readChatMemoryIndex, readChatSummary, resolveCardSpace, writeChatSummary } from "../cardspace.ts";
-import { changeChatMemory, listChatMemory, readChatMemory, searchChatMemory, writeChatMemoryDoc } from "../card-memory-tools.ts";
+	runChapterWriter,
+	runStagePerform,
+	STAGE_PERFORM_TOOL,
+	STAGE_PERFORM_TOOL_NAME,
+	STORY_COMPOSE_TOOL,
+	STORY_COMPOSE_TOOL_NAME,
+	stripMechanicalBlocksForComposerHistory,
+} from "./chapter-writer.ts";
+import { projectControlTool, runProjectControlTool, type ProjectControlDeps } from "../tools/project-control.ts";
+import { applyMacros } from "../card.ts";
+import { resolveGreetingSelection } from "../greeting.ts";
+import { renderForModel } from "../prompt-entries.ts";
+import {
+	isShippedSlotDefault,
+	readCustomGlobalRulesForMode,
+	readLocalizedGlobalSlot,
+	readWriterRulesForMode,
+	shippedSlotPrompt,
+	systemPromptPath,
+} from "../user-rules.ts";
+import {
+	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+	nextStreamEventWithTimeout,
+	runLiyuanKernelTurn,
+} from "../kernel/loop.ts";
+import { hasPrevTurnAborted, KERNEL_ATTEMPT_TYPE, KERNEL_TURN_ABORTED_TYPE } from "../kernel/ledger.ts";
+import { createKernelRelayTransport } from "../kernel/relay.ts";
+import {
+	buildNativeCodingKernelTools,
+	createCarrierKernelTool,
+	createSandboxAndGatePlugin,
+	createWorkspaceResourceStamp,
+	normalizeKernelContent,
+	PI_NATIVE_TOOL_NAMES,
+	resolveKernelRetryLimits,
+	type RuntimeToolLike,
+} from "../kernel/native-tools.ts";
+import { runDiscussionCompaction } from "../kernel/discussion-compact.ts";
+import { createReadBudgetPlugin } from "../kernel/plugins/read-budget.ts";
+import { createRepeatGuardPlugin, ReadFingerprintCache } from "../kernel/plugins/repeat-guard.ts";
+import { createAbortRecoveryPlugin } from "../kernel/plugins/abort-recovery.ts";
+import { createNovelDelayGuardPlugin, extractActiveLoadedSkillsFromBranch } from "../kernel/plugins/novel-delay-guard.ts";
+import type { KernelToolDef, KernelToolResult } from "../kernel/types.ts";
+import { describeChange, formatStoryIndex, listStoryFiles, STORY_CHECKPOINT_TYPE, StoryHistory, storyDirectory, type ChangeSet } from "./story-history.ts";
+import {
+	findNoteFilesWrittenInUserTurn,
+	findStoryFileForUserTurn,
+	nextStoryFileName,
+	pruneOrphanedRoleplayStoryFiles,
+	parseBeatMarkdown,
+	rebuildHistoryFromStory,
+	restoreStashedFiles,
+	stashFilesForReroll,
+	upsertStoryBeatFile,
+	writeStoryGreetingFile,
+	type StashedRerollFile,
+} from "./story-beat.ts";
+import { agentHistory, promptTokensOfMessages } from "./discussion.ts";
+import { readFileSync } from "node:fs";
+import { createSandboxGate, sandboxGrantsFromBranch, sandboxScope, SANDBOX_GRANT_TYPE } from "../sandbox.ts";
+import {
+	fileChangeOf,
+	formatToolStartDetail,
+	formatToolStreamProgressDetail,
+	summarizeToolResultDetail,
+	toolStartDetail,
+} from "../activity-format.ts";
+import type { CardDeps } from "../tools/card.ts";
+import { formatPanelIndex, formatPanelSnapshot, loadPanels, loadWorkspacePanels } from "../panels.ts";
+import { chatDataPath, chatDirOfSessionDir, chatModeOfSessionDir, isGlobalSessionDir, readChatMemoryIndex, readChatSummary, resolveCardSpace, writeChatSummary } from "../cardspace.ts";
+import { globalWorkspaceDir } from "../paths.ts";
+import { isV3WorkspaceDir, readWorkspaceMeta } from "../workspace.ts";
+import { WS_STORY_DIR } from "../workspace-types.ts";
+import {
+	WorkspaceRepo,
+	filterRepoChangeSet,
+	hasRepoChanges,
+	repoCommitToStoryCheckpoint,
+} from "../workspace-store/repo.ts";
+import { resolveEffectiveWorldState, writeWorkspaceState } from "../workspace-store/state-store.ts";
+import { resolveEffectiveWorkspaceRecap, snapshotStoryFileHashes, writeWorkspaceRecap } from "../workspace-store/recap.ts";
 import { applySkinKeepingBody } from "../cardSkin.ts";
 import { classifyTag, cleanAssistantText, scanTaggedBlocks } from "../postprocess.ts";
+import { isBackstageText } from "../stance.ts";
 import { applyPatch, formatRosterIndex, formatState, saveState, type PatchResult } from "../state.ts";
-import type { LorebookEntry, WorldState } from "../types.ts";
+import type { WorldState } from "../types.ts";
 import {
-	applyHistoryInjections,
-	buildStageInjection,
-	buildStageSystemPrompt,
-	formatLoreIndex,
+	buildWorkspaceGuide,
 	rebuildHistory,
-	stateFromBranch,
 	type BranchEntryLike,
 	type PromptFragment,
 } from "./assemble.ts";
-import { extractPresetRelayMeta } from "./preset-relay-meta.ts";
-import { applyRelayHeaders, applyRelayPayload, CARRIER_TOOL_NAME, type RelayModelLike } from "./provider-relay.ts";
-import { wrapRelayStreamFn, wrapSideRelayStreamFn, type AttemptRelayOverlay } from "./provider-relay-stream.ts";
+import { CARRIER_TOOL_NAME, TOOL_DESC_EFFECTIVE_CONTEXT_WINDOW } from "./provider-relay.ts";
+import { wrapSideRelayStreamFn } from "./provider-relay-stream.ts";
 import {
 	constantLoreOf,
 	loadStageConfig,
 	loadStageMaterials,
+	partitionConstantLore,
 	readStageSkill,
+	type StageAgentRole,
 	type StageMaterials,
 } from "./materials.ts";
 import {
@@ -68,25 +137,22 @@ import {
 	type RpSummaryData,
 } from "./compact.ts";
 import { runScribeTurn, STATE_ENTRY_TYPE, type ScribeRunOutcome } from "./scribe-run.ts";
+import {
+	extractBranchFrontAddons,
+	FRONT_ADDON_ENTRY_TYPE,
+	runCardFrontAddonTurn,
+	type CardFrontAddonRecord,
+} from "./card-front-addon.ts";
+import { isSkinEnabled } from "../cardfront.ts";
 import { seedMvuIfNeeded, findMvuRules } from "../mvu.ts";
+import { compileStagePromptTemplates } from "../ejs-engine.ts";
 import {
-	compileStagePromptTemplates,
-	createEjsContext,
-	evalLoreEntryContent,
-	evaluateDecoratorIf,
-	hasPromptTemplateSyntax,
-	parseWorldInfoDecorators,
-} from "../ejs-engine.ts";
-import {
-	MAX_ROUNDS,
 	runStageTool,
 	stageTools,
-	writeTools,
 	skillReadTool,
 	type MemoryHitLike,
 	type StageTool,
 	type StageToolDeps,
-	type ToolRunResult,
 } from "./tools.ts";
 import { unifiedStageToolNames } from "../tools/adapters/stage.ts";
 import {
@@ -95,24 +161,14 @@ import {
 	runMcpStageTool,
 	type McpStageDeps,
 } from "./mcp-stage.ts";
-import {
-	mediaStageToolNames,
-	mediaStageTools,
-	runMediaStageTool,
-	type MediaStageResult,
-} from "./media-stage.ts";
-import type { MemoryChunkLike, MemoryDocument, MemorySearchResult } from "../tools/memory.ts";
+import type { MemorySearchResult } from "../tools/memory.ts";
 import type { WorldlineViewLite } from "../tools/worldline.ts";
-import { defaultSaveName } from "../worldline.ts";
 import {
+	clearDraftSegments,
 	createWorkspace,
 	commitWorkspace,
-	finalTimeline,
 	recordSegment,
-	reviseDraft,
 	restoreDraftVersion,
-	runWriteTool,
-	workspaceToolBlock,
 	type TurnWorkspace,
 	type WorkspaceDeps,
 } from "./workspace.ts";
@@ -121,6 +177,7 @@ import {
 
 interface StageSessionManager {
 	getBranch(): unknown[];
+	getEntries?(): unknown[];
 	getLeafId(): string | null;
 	appendMessage(message: unknown): string;
 	appendCustomMessageEntry(customType: string, content: string, display: boolean): string;
@@ -212,11 +269,17 @@ interface StageEvents {
 	onWorkspace?: (workspace: TurnWorkspace) => void;
 	/** Refresh the original reply after its revision receipt is durable. */
 	onReplyRevised?: (entryId: string) => void;
+	/** 旁路模型补全本拍角色卡前端标签后触发，通知宿主增量/全量刷新展示层 */
+	onFrontAddonUpdated?: (record: CardFrontAddonRecord) => void;
 	onTurnEnd?: (info: StageTurnEndInfo) => void;
 	/** 面向用户的告警（宏降级等）；每种只发一次 */
 	onNotify?: (level: "info" | "warning" | "error", text: string) => void;
 	/** 过程条短句（验收/修订进度；kind:"note" 形态，无需工具名） */
 	onActivity?: (detail: string) => void;
+	/** 原生内核工具起止与自动重试通知（agent 模式脱离 pi session.subscribe 后由引擎直推） */
+	onToolStart?: (name: string, args: Record<string, unknown>) => void;
+	onToolEnd?: (name: string, result: unknown, isError: boolean) => void;
+	onRetryStart?: (attempt: number, maxAttempts: number, delayMs: number, errorMessage: string) => void;
 	/**
 	 * 压缩起止（结构化，宿主转 compaction 帧）。文案由引擎给——前端不许解析 activity 字符串
 	 * 反推「是不是在压缩」（那是识别器）。kind：discussion＝讨论层（真上下文）、story＝前情/前情提要。
@@ -232,7 +295,7 @@ interface StageEvents {
  */
 interface SideTextStat {
 	/** 哪一路旁路 */
-	kind: "scribe" | "compact";
+	kind: "scribe" | "compact" | "front";
 	/** provider/id */
 	model: string;
 	/** 条目名；配了旁路条目才有 */
@@ -248,7 +311,7 @@ interface SideTextStat {
 /** 旁路回执的人话（活动条与服务端日志共用一份措辞） */
 function sideStatLine(s: SideTextStat): string {
 	const who = s.entry && s.entry !== s.model ? `${s.entry}（${s.model}）` : s.model;
-	const kindLabel = s.kind === "scribe" ? t("记账旁路") : t("压缩旁路");
+	const kindLabel = s.kind === "scribe" ? t("记账旁路") : s.kind === "front" ? t("卡前端旁路") : t("压缩旁路");
 	const thinkSlot = s.thinking ? t("档 {level}", { level: s.thinking }) : t("未发思考档");
 	return t("{kind} {who}｜{thinkSlot}｜思考 {chars} 字｜{sec}s", {
 		kind: kindLabel,
@@ -259,15 +322,22 @@ function sideStatLine(s: SideTextStat): string {
 	});
 }
 
-/** 由 pi 会话独占消息持久化与内存历史。 */
+export interface StageToolResult {
+	content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+	details?: unknown;
+	isError?: boolean;
+	terminate?: boolean;
+}
+
+/** `StageEngine` 对底层 `AgentSession` 的最小结构依赖（仅作消息持久化与内置工具容器，不再驱动对话循环）。 */
 interface StageAgentSession {
 	sessionManager: StageSessionManager;
-	prompt(text: string, options: { expandPromptTemplates: false; reuseUserMessage: boolean }): Promise<void>;
-	abort(): Promise<void>;
+	prompt?(text: string, options: { expandPromptTemplates: false; reuseUserMessage: boolean }): Promise<void>;
+	abort?(): Promise<void>;
 	appendMessage(message: unknown): string;
 	getAllTools(): Array<{ name: string; description?: string; parameters?: unknown }>;
 	setActiveToolsByName(names: string[]): void;
-	setTurnSystemPrompt(prompt: string): void;
+	setTurnSystemPrompt?(prompt: string): void;
 }
 
 export interface StageEngineDeps {
@@ -287,6 +357,10 @@ export interface StageEngineDeps {
 	 * 「模型是这条的、档是那条的」这种对不上的状态。见 RpConfig.sideModel。
 	 */
 	getSideEntry?: () => { model: StageModelLike; thinking?: string; label?: string } | undefined;
+	/** 写作模式 `story_compose` 脱壳执笔专用条目（见 RpConfig.writerModel）；缺省跟随剧情模型 */
+	getWriterEntry?: () => { model: StageModelLike; thinking?: string; label?: string } | undefined;
+	/** 扮演模式 `stage_perform` 脱壳执笔专用条目（见 RpConfig.actorModel）；缺省跟随剧情模型 */
+	getActorEntry?: () => { model: StageModelLike; thinking?: string; label?: string } | undefined;
 	/** 会话当前思考档（用户自由，引擎透传） */
 	getThinking?: () => string | undefined;
 	/** 账本磁盘缓存路径（.liyuan-state/<sessionId>.json）；给出则场记落盘（fs.watch → state 帧） */
@@ -297,24 +371,6 @@ export interface StageEngineDeps {
 	applyStatePatch?: (patch: Record<string, unknown>) => Promise<PatchResult> | PatchResult;
 	/** 剧情库检索（memory_search 工具用）；未注入 = 该工具恒返回无命中 */
 	searchMemory?: (sessionId: string, query: string) => Promise<MemoryHitLike[] | MemorySearchResult>;
-	readMemory?: (sessionId: string, ref: string) => MemoryDocument | undefined;
-	/**
-	 * 每拍被动召回（【剧情记忆】注入用）：宿主按「当前对话 + 当前卡」绑 MemoryScope 后
-	 * 调 memoryRecallForTurn，受设置里「每轮自动检索并注入模型」开关管辖。
-	 * 未注入 = 无【剧情记忆】块（该块的语义 system 里已说明，出不出块按有无数据）。
-	 */
-	recallMemory?: (sessionId: string, query: string) => Promise<MemoryHitLike[]>;
-	/**
-	 * 向量库写侧三件（M-D3）。均由宿主按「当前对话 + 当前卡」绑定 MemoryScope 后注入——
-	 * **作用域不经模型**（PLAN-RP-TOOLING M-D3：scope 全隐藏），引擎只透传 sessionId。
-	 * 未注入 = 台上无对应工具（依赖缺失的工具不上清单）。
-	 */
-	addMemory?: (
-		sessionId: string,
-		input: { text: string; title?: string },
-	) => Promise<{ added: number; total: number; chunks: number }>;
-	listMemory?: (sessionId: string, storeId: string) => MemoryChunkLike[];
-	deleteMemory?: (sessionId: string, storeId: string, id: string) => boolean;
 	/**
 	 * 面板读写（M-D5）。由宿主按当前会话绑定 artifacts 文件后注入。
 	 * 未注入 = 台上无面板工具（依赖缺失的工具不上清单）。
@@ -345,33 +401,6 @@ export interface StageEngineDeps {
 	/** 被压缩裁掉的早期正文归档进剧情库（供 memory_search 召回细节）；未注入 = 只落摘要不归档 */
 	archiveCompacted?: (sessionId: string, text: string) => Promise<void>;
 	/**
-	 * 世界书条目启停落盘（lorebook_toggle 工具用，M-D2）：写 config.disabledLore 并重装素材。
-	 * 由宿主注入——落盘与热重载归 server/ 侧（引擎不碰 server 的 writeJsonWithBackup）。
-	 * 未注入 = 台上无 lorebook_toggle 工具。
-	 */
-	setDisabledLore?: (fingerprints: string[], enabled: boolean) => number;
-	/**
-	 * 世界书宿主件：列书单、挂载，以及带来源标记的列举。
-	 * config 落盘与热重载都在 server/ 侧（引擎不碰 writeJsonWithBackup，与 setDisabledLore 同一条理由）。
-	 *
-	 * 未注入 = 列举不带来源标记、无书一级工具。
-	 */
-	loreHost?: {
-		write?: (input: { title: string; keys: string[]; content: string; constant?: boolean; book?: string }) => LorebookEntry | null;
-		update?: (
-			fingerprint: string,
-			patch: { title?: string; keys?: string[]; content?: string; constant?: boolean },
-		) => { entry: LorebookEntry; newFingerprint: string; path: string } | null;
-		remove?: (fingerprint: string) => { entry: LorebookEntry; path: string } | null;
-		listMarked: () => Array<LorebookEntry & { agentWritten?: boolean }>;
-		listBooks: () => { books: Array<{ path: string; name: string; entryCount: number }>; mounted: string[] };
-		createBook?: (
-			name: string,
-			first: { title: string; keys: string[]; content: string; constant?: boolean },
-		) => { path: string; mounted: string[] } | null;
-		mountBook: (path: string, mounted: boolean) => string[];
-	};
-	/**
 	 * MCP 外设（8/06 重新接线）：宿主注入 hub 的两个能力，台上据此挂 mcp__ 工具。
 	 * 未注入 = 台上无 MCP 工具（依赖缺失的工具不上清单）。
 	 * hub 单例由宿主持有——引擎不自建，避免第二个实例（见 src/mcp.ts 的 globalThis 槽）。
@@ -386,29 +415,33 @@ export interface StageEngineDeps {
 	/** TTS 环境是否就绪（未就绪则 tts 不上清单——依赖缺失的工具不上清单） */
 	ttsAvailable?: () => boolean;
 	/**
-	 * 剧情决策询问（ask 工具，P7 接回）：弹出选择卡等用户应答。
-	 * 应答 = 用户选择的选项原文（作为新输入回喂模型，计划据此重拟）；
-	 * undefined = 用户停止（笔还给用户，本拍收束）。
+	 * 剧情/协作决策询问（ask 工具，支持单题/多题与单/多选）：弹出选择卡等用户应答。
+	 * 返回应答字符串或结构化 AskReplyOutcome（作为新输入回喂模型）；
+	 * undefined 或 { stop: true } = 用户停止（本拍/本轮收束）。
 	 * 未注入 = 台上无 ask 工具（依赖缺失的工具不上清单）。
 	 */
-	askUser?: (question: string, options: string[], signal?: AbortSignal) => Promise<string | undefined>;
+	askUser?: (
+		question: string,
+		options: string[],
+		signal?: AbortSignal,
+		source?: "stage",
+		askRequest?: AskRequest,
+	) => Promise<string | AskReplyOutcome | undefined>;
 	/**
 	 * 截图（agent 模式）：请连接中的页面把当前稿子画面截成 PNG，返回 base64。
 	 * null = 没有连接的页面或超时。未注入 = 不上 screenshot 工具。
 	 */
-	screenshot?: (file: string | undefined, signal?: AbortSignal) => Promise<{ png: string; width: number; height: number } | null>;
+	screenshot?: (file: string | undefined, signal?: AbortSignal, target?: "story" | "chat") => Promise<{ png: string; width: number; height: number } | null>;
+	/**
+	 * 梨园全项目控制总线（仅挂载给 agent 写作/工程模式，扮演主模型绝不挂载）。
+	 */
+	projectControl?: ProjectControlDeps;
 	/** 仅供场记/压缩旁路使用；主模型由 pi 调用。 */
 	sideStreamFn: StageStreamFn;
 	events?: StageEvents;
 }
 
 // ---------------- 引擎 ----------------
-
-/**
- * 【剧情记忆】被动召回的超时上限。向量检索正常在秒内返回，但云端 embedding 抽风时
- * 单次可挂几百秒——这是串在扮演之前的旁路调用，超时即放弃，绝不让用户干等。
- */
-const RECALL_TIMEOUT_MS = 5000;
 
 const nowMsg = (text: string) => ({
 	role: "user",
@@ -448,6 +481,7 @@ export function prepareScribeAssistantText(
 
 /** 把数据块压在最后一条 user 消息的原话之前（不动树，只改这份送模副本） */
 export const prependToLastUser = (history: ContextMessage[], block: string): void => {
+	if (!block.trim()) return;
 	for (let i = history.length - 1; i >= 0; i--) {
 		const m = history[i]!;
 		if (m.role !== "user") continue;
@@ -635,6 +669,8 @@ export class StageEngine {
 	#warnedProtocolDrop = "";
 	#workspace?: { ws: TurnWorkspace; deps: WorkspaceDeps };
 	#pendingRuntimeInjections: PromptFragment[] = [];
+	/** 按会话与模式维护的只读指纹缓存（跨最近 2 轮拦截重复读未修改资源，写操作自动清零） */
+	#readCache = new Map<string, ReadFingerprintCache>();
 
 	/** 接收前端脚本通过 injectPrompts / setExtensionPrompt 注册的一拍有效运行期片段 */
 	setRuntimeInjections(
@@ -674,6 +710,8 @@ export class StageEngine {
 		this.#pendingRuntimeInjections = mapped;
 	}
 	#turnMode?: ConversationMode;
+	/** 进行中回合的实时时间线镜像（agent 新内核与扮演共用）：供 WS 重连或 hello 重放无损恢复思考与工具链 */
+	#liveTimeline: { sessionId: string; timeline: TurnWorkspace["timeline"] } | null = null;
 	/** 子项目形态缓存（对话.json 只在建项目时写，按会话目录记一次即可） */
 	#chatMode?: { sessionDir: string; mode: "agent" | undefined };
 	/**
@@ -753,6 +791,17 @@ export class StageEngine {
 		return latest;
 	}
 
+	/** 正在进行中的回合实时时间线（供 hello 重连/刷新无损恢复 agent 与扮演的思考/工具链） */
+	getLiveTimeline(): TurnWorkspace["timeline"] | undefined {
+		if (!this.#busy) return undefined;
+		const sid = this.#deps.getSession().sessionManager.getSessionId();
+		const live = this.#liveTimeline;
+		if (live && live.sessionId === sid && live.timeline.length > 0) return structuredClone(live.timeline);
+		const active = this.#workspace?.ws;
+		if (active && active.sessionId === sid && active.timeline.length > 0) return structuredClone(active.timeline);
+		return undefined;
+	}
+
 	/** Host-only undo. Ended replies get an append-only receipt; waiting replies continue on the new version. */
 	restoreDraft(id: string, version: number, expectedVersion: number): TurnWorkspace {
 		if (this.#busy) {
@@ -773,13 +822,10 @@ export class StageEngine {
 		this.#publishDraftRestore(current, store);
 		return current;
 	}
-	/**
-	 * 本拍模型请求的存档名（`worldline_store` 登记，封笔后由 #turn 兑现）。
-	 * 每拍开头清空——报错/空手/中断都会从 #turn 里提前 return，只有这里清才不会漏到下一拍。
-	 */
-	#pendingSave: string | null = null;
-	/** 本拍 panel_write 声明的面板数据（面板名→初始树）；封笔后并进状态树，见 performTurn */
-	#pendingPanelData: Record<string, Record<string, unknown>> = {};
+	/** 正文交付后异步执行的后台尾链（#scribe → #compact），独立生命周期不阻塞主拍交付 */
+	#pendingScribe: { promise: Promise<void>; abort: AbortController; sessionId: string } | null = null;
+	/** 暂存待于 onTurnEnd 之后立刻启动的后台尾链工厂，保证 onTurnEnd 严格先于一切旁路事件 */
+	#deferredPostTurn: (() => void) | null = null;
 
 	constructor(deps: StageEngineDeps) {
 		this.#deps = deps;
@@ -787,6 +833,72 @@ export class StageEngine {
 
 	get isStreaming(): boolean {
 		return this.#busy;
+	}
+
+	get hasPendingScribe(): boolean {
+		return this.#pendingScribe !== null;
+	}
+
+	/** 释放尚未触发的延迟后处理门闩，防止 onTurnEnd 抛错或重入 waitForScribe/cancelScribe 时永久死锁 */
+	#releaseDeferredPostTurn(): void {
+		const launch = this.#deferredPostTurn;
+		this.#deferredPostTurn = null;
+		launch?.();
+	}
+
+	/** 等待当前后台场记/收尾尾链自然落盘（可选超时毫秒或中止信号；中止时会联动取消上一拍场记） */
+	async waitForScribe(timeoutMs?: number, abortSignal?: AbortSignal): Promise<void> {
+		this.#releaseDeferredPostTurn();
+		const pending = this.#pendingScribe;
+		if (!pending) return;
+		if (abortSignal?.aborted) {
+			try {
+				pending.abort.abort();
+			} catch {
+				/* ignore */
+			}
+			return;
+		}
+		const racers: Array<Promise<void>> = [pending.promise.catch(() => {})];
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let onAbort: (() => void) | undefined;
+		if (typeof timeoutMs === "number" && timeoutMs > 0) {
+			racers.push(new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }));
+		}
+		if (abortSignal) {
+			racers.push(
+				new Promise<void>((resolve) => {
+					onAbort = () => {
+						try {
+							pending.abort.abort();
+						} catch {
+							/* ignore */
+						}
+						resolve();
+					};
+					abortSignal.addEventListener("abort", onAbort, { once: true });
+				}),
+			);
+		}
+		try {
+			await Promise.race(racers);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			if (abortSignal && onAbort) abortSignal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	/** 中止并等待当前后台场记/收尾尾链安全退出（用于回退 / 重生成 / 切换变体 / 破坏性编辑） */
+	async cancelScribe(): Promise<void> {
+		this.#releaseDeferredPostTurn();
+		const pending = this.#pendingScribe;
+		if (!pending) return;
+		try {
+			pending.abort.abort();
+		} catch {
+			/* ignore */
+		}
+		await pending.promise.catch(() => {});
 	}
 
 	/**
@@ -828,129 +940,116 @@ export class StageEngine {
 	}
 
 	/** 强制停止本拍：已流出的部分正文仍落树可见 */
-	abort(): void {
-		this.#abort?.abort();
-		void this.#deps.getSession().abort();
+	abort(reason?: string): void {
+		const why = reason?.trim() || "unspecified";
+		console.warn(
+			`[stage] abort requested reason=${why} busy=${this.#busy} mode=${this.#turnMode ?? this.mode} alreadyAborted=${this.#abort?.signal.aborted === true}`,
+		);
+		this.#abort?.abort(why);
+		void this.#deps.getSession().abort?.();
 	}
 
 	/**
-	 * 旁路助手（/btw）只读装配：从当前扮演主会话分支现算干净剧情视野与 system，
-	 * 不占 #busy、不改会话树；台前流式进行中也能安全读取已落树的历史拍。
+	 * 剧本上下文只读快照：供角色卡脚本 API（`runContextualGeneration`）从当前工作区与会话树现算
+	 * 静态角色设定、世界状态、前情提要与正文目录/历史，不占 `#busy`、不修改会话树。
 	 */
-	btwAssembly(): { systemPrompt: string; stageBlock: string; cardDir: string | null; chatDir: string | null; config: ReturnType<typeof loadStageConfig> } {
+	contextualSnapshot(): {
+		systemPrompt: string;
+		stageBlock: string;
+	} {
 		const cwd = this.#deps.cwd;
 		const sm = this.#deps.getSession().sessionManager;
-		const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
-		const materials = loadStageMaterials(cwd);
+		const sessionDir = sm.getSessionDir?.();
+		const standaloneGlobal = isGlobalSessionDir(sessionDir);
+		const chatDir = chatDirOfSessionDir(sessionDir);
+		const materials = loadStageMaterials(cwd, standaloneGlobal ? { standalone: true } : undefined);
 		const { config, card } = materials;
-		const cardDir = (chatDir ? cardDirOfChatDir(chatDir) : null) ?? resolveCardSpace(cwd, config.card)?.dir ?? null;
 		const branch = sm.getBranch() as BranchEntryLike[];
 		const state = this.#deps.getCurrentState
 			? this.#deps.getCurrentState()
 			: (seedMvuIfNeeded(
-					stateFromBranch(branch),
+					resolveEffectiveWorldState(chatDir, branch, this.#deps.getStateFile?.(sm.getSessionId())),
 					materials.allLoreEntries ?? materials.card.book,
 					config.userName,
 					card.name,
 					materials.cardAuthorScripts,
 				) as WorldState);
-		const { history, summary: branchSummary } = rebuildHistory(branch, materials.promptRules, {
-			charName: card.name,
-			userName: config.userName,
-		});
-		const summary = branchSummary || readChatSummary(chatDir);
-		const chatAppend = chatDir ? readUserRules(cardDir ?? "", chatDir).chat : undefined;
-		const userRules = chatAppend ? { ...materials.userRules, chat: chatAppend } : materials.userRules;
-		const chatMemoryIndex = readChatMemoryIndex(chatDir);
-		const systemPrompt = btwSystemPrompt({
-			cwd,
-			cardPath: config.card,
-			cardDir,
-			chatDir,
-			userRules,
-			chatMemoryIndex,
-			cardBrief: buildBtwCardBrief({
-				card,
-				userName: config.userName,
-				userPersona: config.userPersona,
-				macro: { charName: card.name, userName: config.userName },
-			}),
-			btwPersona: config.btwPersona,
-			macro: { charName: card.name, userName: config.userName },
-		});
-		const stageBlock = buildBtwStageBlock({
-			state,
-			rosterIndex: formatRosterIndex(state),
-			summary,
-			history,
-			charName: card.name,
-			userName: config.userName,
-		});
-		return { systemPrompt, stageBlock, cardDir, chatDir, config };
-	}
+		const isV3Ws = Boolean(chatDir && isV3WorkspaceDir(chatDir));
+		const allEntries = (sm.getEntries?.() ?? branch) as BranchEntryLike[];
+		const { history, summary: branchSummary } = isV3Ws
+			? {
+					history: [] as Array<{ role: "user" | "assistant"; text: string }>,
+					summary: resolveEffectiveWorkspaceRecap(chatDir, branch, allEntries).summary,
+				}
+			: rebuildHistory(branch, materials.promptRules, {
+					charName: card.name,
+					userName: config.userName,
+				});
+		const summary = isV3Ws ? branchSummary : (branchSummary || readChatSummary(chatDir));
+		const en = getUiLocale() === "en";
+		const isAgentSession = chatModeOfSessionDir(sm.getSessionDir?.()) === "agent";
+		const effectiveUserName =
+			isAgentSession && materials.explicitPersona?.name
+				? materials.explicitPersona.name
+				: config.userName;
+		const macro = { charName: card.name, userName: effectiveUserName };
+		const m = (s: string) => applyMacros(s, macro);
 
-	/**
-	 * 旁路助手（/btw）工具集与派发器：与写作模式（agentTurn）共用同一套工具定义与执行链
-	 * （去掉截章节稿的 screenshot 与绑台前树节点的 worldline_*）。
-	 */
-	btwToolkit(hooks?: { onActivity?: (detail: string) => void; onAskStop?: () => void }): {
-		tools: StageTool[];
-		nativeNames: string[];
-		askUser?: StageEngineDeps["askUser"];
-		afterTurn?: () => void | Promise<void>;
-		execute: (name: string, id: string, input: Record<string, unknown>, signal?: AbortSignal) => Promise<StageToolResult>;
-	} {
-		const cwd = this.#deps.cwd;
-		const materials = loadStageMaterials(cwd);
-		const { config } = materials;
-		const skillList = materials.skillFiles.filter((f) => f.mode !== "authoring").map((f) => ({ name: f.name, description: f.description }));
-		const readDeps = this.#toolDeps("collaborator");
-		const mcpTools = mcpStageTools(this.#deps.mcp);
-		const mediaOpts = { tts: this.#deps.ttsAvailable?.() === true };
-		const mediaTools = this.#deps.media ? mediaStageTools(config.language, mediaOpts) : [];
-		const askEnabled = !!this.#deps.askUser;
-		const cardDeps: CardDeps = { ...readDeps, ...this.#deps.authoring };
-		const tools: StageTool[] = [
-			...stageTools(config.language, readDeps).filter((t) => !t.name.startsWith("worldline_")),
-			...(skillList.length ? [skillReadTool(config.language, skillList)] : []),
-			...(askEnabled ? [AGENT_ASK_TOOL] : []),
-			...mediaTools,
-			...mcpTools,
-			...authoringTools(config.language, cardDeps),
+		const sysSections: string[] = [
+			en
+				? `# Current Story: ${card.name} (${isAgentSession ? "Protagonist" : "User plays"}: ${effectiveUserName})`
+				: `# 当前剧目：${card.name}（${isAgentSession ? "主角" : "用户扮演"}：${effectiveUserName}）`,
 		];
-		const nativeNames = config.backendControl === false && !config.turboMode ? [] : [...AUTHORING_NATIVE_TOOLS];
-		const readNames = new Set([
-			...unifiedStageToolNames(readDeps),
-			"world_state_get",
-			...(readDeps.updateState ? ["world_state_update"] : []),
-			"skill_read",
-		]);
-		const mcpNames = mcpStageToolNames(this.#deps.mcp);
-		const mediaNames = this.#deps.media ? mediaStageToolNames(mediaOpts) : new Set<string>();
+		if (!isAgentSession && config.userPersona?.trim()) {
+			sysSections.push(
+				`${en ? `## User Character (${effectiveUserName})` : `## 用户角色设定（${effectiveUserName}）`}\n${m(config.userPersona.trim())}`,
+			);
+		} else if (isAgentSession && materials.explicitPersona?.persona?.trim()) {
+			sysSections.push(
+				`${en ? `## Protagonist Persona (${effectiveUserName})` : `## 主角角色设定（${effectiveUserName}）`}\n${m(materials.explicitPersona.persona.trim())}`,
+			);
+		}
+		const cardParts: string[] = [];
+		if (card.description?.trim()) cardParts.push(m(card.description.trim()));
+		if (card.personality?.trim()) cardParts.push(`${en ? "### Personality" : "### 性格"}\n${m(card.personality.trim())}`);
+		if (card.scenario?.trim()) cardParts.push(`${en ? "### Scenario" : "### 场景"}\n${m(card.scenario.trim())}`);
+		if (cardParts.length > 0) {
+			sysSections.push(
+				`${en ? `## Character Card (${card.name})` : `## 角色卡设定（${card.name}）`}\n${cardParts.join("\n\n")}`,
+			);
+		}
+		if (isV3Ws && materials.workspaceDir) {
+			const guide = buildWorkspaceGuide(materials.workspaceDir);
+			if (guide.trim()) sysSections.push(guide.trim());
+		}
+		const chatMemoryIndex = readChatMemoryIndex(chatDir);
+		if (chatMemoryIndex?.trim()) sysSections.push(m(chatMemoryIndex.trim()));
+
+		const stageBlocks: string[] = [];
+		if (summary?.trim()) {
+			stageBlocks.push(
+				en
+					? `[Recap] Continuity summary of earlier story beats (established fact):\n\n${summary.trim()}`
+					: `【前情提要】以下是更早剧情的接力摘要，是既定事实：\n\n${summary.trim()}`,
+			);
+		}
+		stageBlocks.push(`${en ? "[World State]" : "【世界状态】"}\n${formatState(state)}`);
+		const roster = formatRosterIndex(state);
+		if (roster) stageBlocks.push(en ? `[Roster] ${roster}` : `【登场名录】${roster}`);
+		const storyIndex = isV3Ws && chatDir ? formatStoryIndex(listStoryFiles(storyDirectory(chatDir)), WS_STORY_DIR) : undefined;
+		if (storyIndex?.trim()) {
+			stageBlocks.push(storyIndex.trim());
+		} else if (history.length > 0) {
+			const userLabel = config.userName.trim() || (en ? "User" : "用户");
+			const charLabel = card.name.trim() || (en ? "Character" : "角色");
+			const transcript = history
+				.map((item) => `[${item.role === "user" ? userLabel : charLabel}]\n${item.text}`)
+				.join("\n\n---\n\n");
+			stageBlocks.push(`${en ? "[Current On-Stage Story]" : "【当前台前剧情】"}\n${transcript}`);
+		}
 		return {
-			tools,
-			nativeNames,
-			askUser: this.#deps.askUser,
-			afterTurn: this.#deps.afterAuthoringTurn,
-			execute: (name, id, input, signal) =>
-				this.#executeCollaboratorTool(
-					{
-						language: config.language,
-						readDeps,
-						readNames,
-						mcpNames,
-						mediaNames,
-						cardDeps,
-						allowScreenshot: false,
-						modeLabel: "旁路助手",
-						onActivity: hooks?.onActivity,
-						onAskStop: () => hooks?.onAskStop?.(),
-					},
-					name,
-					id,
-					input,
-					signal,
-				),
+			systemPrompt: sysSections.join("\n\n"),
+			stageBlock: stageBlocks.join("\n\n"),
 		};
 	}
 
@@ -969,12 +1068,16 @@ export class StageEngine {
 		this.#busy = true;
 		this.#turnMode = this.mode;
 		this.#abort = new AbortController();
-		this.#pendingSave = null; // 上一拍若中途 return，登记的存档请求不许漏到这一拍
-		this.#pendingPanelData = {};
 		ev.onTurnStart?.();
 		let endInfo: StageTurnEndInfo = { aborted: false };
 		try {
-			endInfo = await this.#turn(userText, directorNote);
+			// 开拍前等待上一拍后台场记自然落盘，确保本拍读到最新账本与面板变量；若用户点停止立即取消上一拍场记并结束本拍
+			await this.waitForScribe(undefined, this.#abort.signal);
+			if (this.#abort.signal.aborted) {
+				endInfo = { aborted: true };
+			} else {
+				endInfo = await this.#turn(userText, directorNote);
+			}
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			ev.onNotify?.("error", t("本拍开演失败：{msg}", { msg }));
@@ -982,9 +1085,14 @@ export class StageEngine {
 		} finally {
 			this.#busy = false;
 			this.#abort = null;
+			this.#liveTimeline = null;
 			if (this.#turnMode && this.#turnMode !== "roleplay") endInfo.mode = this.#turnMode;
 			this.#turnMode = undefined;
-			ev.onTurnEnd?.(endInfo);
+			try {
+				ev.onTurnEnd?.(endInfo);
+			} finally {
+				this.#releaseDeferredPostTurn();
+			}
 		}
 		return endInfo;
 	}
@@ -996,32 +1104,16 @@ export class StageEngine {
 		const mode = this.mode;
 		// agent 轮＝原始过程回放、沙箱内原生工具、稿子工具、项目状态块（docs/PLAN-AGENT-MODE.md §四）
 		const agentTurn = mode === "agent";
-		const connection = getStageConnection(sm.getSessionId());
-		if (!connection) throw new Error(t("RP 扩展尚未绑定当前 pi 会话。"));
-		const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
-		if (agentTurn && !chatDir) throw new Error(t("agent 模式只在 cards/ 的子项目里可用。"));
+		const sessionDir = sm.getSessionDir?.();
+		const standaloneGlobal = isGlobalSessionDir(sessionDir);
+		const standaloneAgentTurn = agentTurn && standaloneGlobal;
+		const chatDir = chatDirOfSessionDir(sessionDir);
+		if (agentTurn && !chatDir && !standaloneGlobal) throw new Error(t("agent 模式只在 cards/ 的子项目或独立会话里可用。"));
 
-		// ---- 全流程文字留档 ----
-		// 前端能看到的每一个字、每一次工具调用/回执、每一次注入，按时序全记。
-		const beatLog: Array<{ ts: number; ev: string; data: string }> = [];
-		const blog = (event: string, data: string) => beatLog.push({ ts: Date.now(), ev: event, data });
-		// 拦截所有发往前端的事件
-		const ev: typeof rawEv = {
-			...rawEv,
-			onDelta: (kind, delta, draft, reset) => {
-				blog(draft ? "draft_delta" : kind === "thinking" ? "thinking" : "text", delta);
-				rawEv.onDelta?.(kind, delta, draft, reset);
-			},
-			onStreamClear: () => { blog("stream_clear", ""); rawEv.onStreamClear?.(); },
-			onDraftResync: (segs) => { blog("draft_resync", segs.join("\n---\n")); rawEv.onDraftResync?.(segs); },
-			onActivity: (d) => { blog("activity", d); rawEv.onActivity?.(d); },
-			onNotify: (lv, t) => { blog("notify", `[${lv}] ${t}`); rawEv.onNotify?.(lv, t); },
-		};
-		// 工具调用/回执统一由 pi 的 tool_call/tool_result 钩子记录。
-		const _blog = blog;
+		const ev: typeof rawEv = rawEv;
 
-		// 素材现读：改卡/改预设/挂书即时生效
-		const materials = loadStageMaterials(cwd);
+		// 素材现读：改卡/改预设/挂书即时生效（无工作区独立会话不绑任何卡，直接吃全局默认写作预设）
+		const materials = loadStageMaterials(cwd, standaloneAgentTurn ? { standalone: true } : undefined);
 		const { config, card } = materials;
 
 		const model = this.#deps.getModel();
@@ -1036,76 +1128,101 @@ export class StageEngine {
 			...sm.getBranch(),
 			...(userText !== null ? [{ type: "message", message: nowMsg(userText) }] : []),
 		] as BranchEntryLike[];
-		const state = seedMvuIfNeeded(
-			stateFromBranch(branch),
-			materials.allLoreEntries ?? materials.card.book,
-			config.userName,
-			card.name,
-			materials.cardAuthorScripts,
-		) as WorldState;
-		const { history, summary: branchSummary } = rebuildHistory(branch, materials.promptRules, {
-			charName: card.name,
-			userName: config.userName,
-		});
-		const summary = branchSummary || readChatSummary(chatDir);
-		const chatCardDir = chatDir ? cardDirOfChatDir(chatDir) : null;
-		const chatAppend = chatDir ? readUserRules(chatCardDir ?? "", chatDir).chat : undefined;
-		const userRules = chatAppend ? { ...materials.userRules, chat: chatAppend } : materials.userRules;
-		const chatMemoryIndex = readChatMemoryIndex(chatDir);
+		const state = standaloneAgentTurn
+			? resolveEffectiveWorldState(null, [])
+			: (seedMvuIfNeeded(
+					resolveEffectiveWorldState(chatDir, branch, this.#deps.getStateFile?.(sm.getSessionId())),
+					materials.allLoreEntries ?? materials.card.book,
+					config.userName,
+					card.name,
+					materials.cardAuthorScripts,
+				) as WorldState);
 		const lastUserText = userText ?? contextText([...branch].reverse().find((e) => e.type === "message" && e.message?.role === "user")?.message?.content);
+		const isV3Chat = Boolean(chatDir && isV3WorkspaceDir(chatDir));
+		if (isV3Chat && chatDir) {
+			try {
+				new WorkspaceRepo(chatDir).ensureBaseline();
+			} catch {
+				/* 基线兜底失败不阻断回合 */
+			}
+		}
+		const allEntriesAtStart = (sm.getEntries?.() ?? sm.getBranch()) as BranchEntryLike[];
+		const v3Recap = isV3Chat ? resolveEffectiveWorkspaceRecap(chatDir, branch, allEntriesAtStart) : null;
+		const regenUserId =
+			!agentTurn && userText === null
+				? [...branch].reverse().find((e) => e.type === "message" && e.message?.role === "user")?.id
+				: undefined;
+		const regenStoryFile =
+			isV3Chat && regenUserId ? findStoryFileForUserTurn(allEntriesAtStart, regenUserId) : undefined;
+		const regenNoteRels =
+			isV3Chat && chatDir && regenUserId
+				? findNoteFilesWrittenInUserTurn(allEntriesAtStart, regenUserId, branch, chatDir)
+				: [];
+		const regenExcludeAbs = new Set<string>();
+		if (isV3Chat && chatDir) {
+			if (regenStoryFile) regenExcludeAbs.add(resolve(storyDirectory(chatDir), regenStoryFile));
+			for (const rel of regenNoteRels) regenExcludeAbs.add(resolve(chatDir, rel));
+		}
+		const hadV3StoryFiles = Boolean(!agentTurn && isV3Chat && chatDir && listStoryFiles(storyDirectory(chatDir)).length > 0);
+		// 重 roll 隔离：在主循环和工具看到工作区之前，先将旧变体落盘的 story 文件与演前笔记暂隐入内存；
+		// 本拍成功覆写新正文后丢弃备份，若中途报错或中止无产出则在 finally 中无损写回磁盘。
+		const regenStashed: StashedRerollFile[] =
+			!agentTurn && userText === null && regenExcludeAbs.size > 0
+				? stashFilesForReroll(regenExcludeAbs)
+				: [];
+		let regenCommittedNewStory = false;
+		try {
+		const isV3RoleplayStory = hadV3StoryFiles;
+		let history: Array<{ role: "user" | "assistant"; text: string }>;
+		let branchSummary: string | undefined;
+		if (isV3RoleplayStory && chatDir) {
+			const rebuilt = rebuildHistoryFromStory(storyDirectory(chatDir), {
+				coveredFiles: v3Recap ? [...v3Recap.coveredFiles] : undefined,
+				summary: v3Recap?.summary,
+				...(regenStoryFile ? { excludeFiles: new Set([regenStoryFile]) } : {}),
+				promptRules: materials.promptRules,
+				macros: { charName: card.name, userName: config.userName },
+				pendingUserText: lastUserText,
+			});
+			history = rebuilt.history;
+			branchSummary = rebuilt.summary;
+		} else {
+			const rebuilt = rebuildHistory(branch, materials.promptRules, {
+				charName: card.name,
+				userName: config.userName,
+			});
+			history = rebuilt.history;
+			branchSummary = isV3Chat ? v3Recap?.summary : rebuilt.summary;
+		}
+		const summary = isV3Chat ? branchSummary : (branchSummary || readChatSummary(chatDir));
+		const userRules = materials.userRules;
+		const chatMemoryIndex = readChatMemoryIndex(chatDir);
 		if (!lastUserText.trim()) {
 			ev.onNotify?.("error", t("没有可开演的用户输入。"));
 			return { aborted: false, error: "no-user-input" };
 		}
 
-		let systemPrompt = "";
-		let tools: StageTool[] = [];
-		let rpNames: string[] = [];
-		let agentNames: string[] = [];
 		let nativeNames: string[] = [];
 		let readDeps!: StageToolDeps;
 		let cardDeps!: CardDeps;
-		let mediaOpts = { tts: false };
 		let agentPrompt = "";
 		let storyDir: string | undefined;
-		let agentStateBlock = () => "";
-		let messages: unknown[] = [];
-		const samplers = config.samplers ?? materials.presetDoc?.samplers;
+		let guardSkillNames: string[] = [];
+		let frozenAgentStateBlock = "";
+		let agentRosterIndex = "";
+		let rpPrevBeats: Array<{ role: "user" | "assistant"; text: string }> = [];
+		const isRoleplay = !agentTurn;
+		const effectiveSamplers =
+			config.samplers && Object.keys(config.samplers).length > 0 ? { ...config.samplers } : undefined;
 
 		const ws = createWorkspace({ sessionId: sm.getSessionId(), parentId: sm.getLeafId(),
 			...(userText === null ? { userId: [...branch].reverse().find((e) => e.type === "message" && e.message?.role === "user")?.id } : {}) });
-		const draftStore = new DraftStore(draftDirectory(cwd, sm.getSessionDir?.(), sm.getSessionId()), ws.id);
-		const previousDraft = new PreviousDraftEditor(() => sm.getBranch() as BranchEntryLike[], draftDirectory(cwd, sm.getSessionDir?.(), sm.getSessionId()));
-		const wsDeps: WorkspaceDeps = {
-			rules: {},
-			userName: config.userName,
-			charName: card.name,
-			file: draftStore.file,
-			persist: (next) => draftStore.write(next),
-			reload: () => draftStore.read(),
-		};
-		this.#workspace = agentTurn ? undefined : { ws, deps: wsDeps };
-		if (!agentTurn) { draftStore.write(ws); ev.onWorkspace?.(ws); }
-
-		const asUser = (text: string, timestamp = 0) => ({ role: "user", content: [{ type: "text", text }], timestamp });
-		const asAssistant = (text: string, timestamp = 0) => ({
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "openai-completions",
-			provider: "history",
-			model: "history",
-			usage: {
-				input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp,
-		});
-		const nowTs = Date.now();
+		this.#workspace = undefined;
+		this.#liveTimeline = { sessionId: sm.getSessionId(), timeline: ws.timeline };
 
 		const tplCompiled = await compileStagePromptTemplates({
-				cardAgentsRaw: materials.cardAgentsRaw ?? materials.cardAgents,
-				cardAgentsRendered: materials.cardAgents,
+				cardAgentsRaw: "",
+				cardAgentsRendered: "",
 				entries: materials.entries,
 				allLoreEntries: materials.allLoreEntries ?? materials.entries,
 				state,
@@ -1115,37 +1232,23 @@ export class StageEngine {
 				messages: history.map((m) => ({ role: m.role, content: m.text })),
 			});
 			const effectiveEntries = tplCompiled.entries;
-			const effectiveCardAgents = tplCompiled.cardAgents;
 
-			const baseWindowText = history
-				.slice(-config.scanDepth)
-				.map((m) => m.text)
-				.join("\n");
-			const windowText = tplCompiled.preprocessedWindowText
-				? `${baseWindowText}\n${tplCompiled.preprocessedWindowText}`
-				: baseWindowText;
-			const rawActivated = scanEntries(effectiveEntries, windowText, config.maxLoreInjections);
-			const activated = await Promise.all(
-				rawActivated.map(async (e) =>
-					hasPromptTemplateSyntax(e.content)
-						? {
-								...e,
-								content: await evalLoreEntryContent(e, tplCompiled.ejsContext, {
-									charName: card.name,
-									userName: config.userName,
-								}),
-							}
-						: e,
-				),
-			);
-
+			const isV3Ws = Boolean(materials.workspaceDir);
 			let panelIndex: string | undefined;
-			try {
-				const panels = loadPanels(chatDataPath(cwd, sm.getSessionDir?.(), sm.getSessionId(), "panels"));
-				panelIndex =
-					formatPanelSnapshot(panels, { data: state.panelData }) ?? formatPanelIndex(panels) ?? undefined;
-			} catch {
-				panelIndex = undefined;
+			if (isRoleplay) {
+				try {
+					const legacyPanelsFile = chatDataPath(cwd, sm.getSessionDir?.(), sm.getSessionId(), "panels");
+					const panels =
+						isV3Ws && materials.workspaceDir
+							? loadWorkspacePanels(materials.workspaceDir, { legacyPanelsFile })
+							: loadPanels(legacyPanelsFile);
+					panelIndex =
+						formatPanelSnapshot(panels, { data: state.panelData, v3Compact: isV3Ws }) ??
+						formatPanelIndex(panels) ??
+						undefined;
+				} catch {
+					panelIndex = undefined;
+				}
 			}
 
 			if (materials.protocolDrops.length > 0) {
@@ -1160,13 +1263,27 @@ export class StageEngine {
 				}
 			}
 
-			const skillList = materials.skillFiles.filter((f) => f.mode !== "authoring").map((f) => ({ name: f.name, description: f.description }));
-			readDeps = this.#toolDeps(agentTurn ? "collaborator" : "stage");
+			const roleSkills = agentTurn
+				? (materials.skillFilesByRole?.agent ?? materials.skillFiles)
+				: (materials.skillFilesByRole?.roleplay ?? materials.skillFiles);
+			const visibleRoleSkills = agentTurn
+				? roleSkills.filter((f) => f.mode !== "roleplay")
+				: roleSkills.filter((f) => f.mode !== "authoring" && f.mode !== "agent");
+			guardSkillNames = agentTurn
+				? visibleRoleSkills.filter((f) => f.guard === "new-story").map((f) => f.name)
+				: visibleRoleSkills.filter((f) => f.guard === "rp-beat").map((f) => f.name);
+			const skillList = visibleRoleSkills.map((f) => ({
+				name: f.name,
+				description: f.description,
+				...(f.guard ? { guard: f.guard } : {}),
+			}));
+			readDeps = this.#toolDeps(
+				"collaborator",
+				agentTurn ? "agent" : "roleplay",
+				standaloneAgentTurn ? { standalone: true } : undefined,
+			);
 			const mcpTools = mcpStageTools(this.#deps.mcp);
-			mediaOpts = { tts: this.#deps.ttsAvailable?.() === true };
-			const mediaTools = this.#deps.media ? mediaStageTools(config.language, mediaOpts) : [];
 			const askEnabled = !!this.#deps.askUser;
-			const baseWriteTools = writeTools(config.language).filter((t) => t.name !== "ask" || askEnabled);
 			const en = getUiLocale() === "en";
 			const carrierTools: StageTool[] =
 				config.relayPolicy?.contextPackMode === "tool-desc"
@@ -1188,91 +1305,151 @@ export class StageEngine {
 							},
 						}]
 					: [];
-			const rpTools: StageTool[] = [
-				...carrierTools,
-				...stageTools(config.language, readDeps),
-				...(skillList.length > 0 ? [skillReadTool(config.language, skillList)] : []),
-				...baseWriteTools,
-				...mediaTools,
-				...mcpTools,
-			];
 			cardDeps = { ...readDeps, ...this.#deps.authoring };
-			nativeNames = config.backendControl === false && !config.turboMode ? [] : session.getAllTools().map((t) => t.name).filter((n) => AUTHORING_NATIVE_TOOLS.includes(n));
-			storyDir = agentTurn ? storyDirectory(chatDir!) : undefined;
-			const agentTools: StageTool[] = agentTurn ? [
-				...carrierTools,
-				...stageTools(config.language, readDeps).filter((t) => !t.name.startsWith("worldline_")),
-				...(skillList.length ? [skillReadTool(config.language, skillList)] : []),
-				...(askEnabled ? [AGENT_ASK_TOOL] : []),
-				...(this.#deps.screenshot ? [AGENT_SCREENSHOT_TOOL] : []),
-				...mediaTools, ...mcpTools,
-				...authoringTools(config.language, cardDeps),
-			] : [];
-			const rpReadNative = nativeNames.filter((n) => NATIVE_TOOL_ACCESS[n as keyof typeof NATIVE_TOOL_ACCESS] === "read");
-			rpNames = [...new Set([...rpTools.map((t) => t.name), ...rpReadNative])];
-			agentNames = [...new Set([...agentTools.map((t) => t.name), ...nativeNames])];
-			tools = [...new Map([...agentTools, ...rpTools].map((t) => [t.name, t])).values()];
-			agentPrompt = agentSystemPrompt({ cwd, cardPath: config.card, chatDir, storyDir: storyDir!, userRules, chatMemoryIndex, cardAgents: materials.cardAgents, macro: { charName: card.name, userName: config.userName } });
-
-			const memoryRecall = agentTurn ? undefined : await this.#recallForBeat(sm.getSessionId(), lastUserText);
-
-			const runtimeFragments = this.#pendingRuntimeInjections.splice(0);
-			const customFragments = [
-				...(this.#deps.getPromptFragments
-					? await this.#deps.getPromptFragments({ materials, state, lastUserText, history })
-					: []),
-				...runtimeFragments,
-			];
-			let fragments: PromptFragment[] = customFragments;
-			let presetRelayMeta = extractPresetRelayMeta(materials.presetDoc);
-			const turnShieldSeed = (Math.floor(Math.random() * 0x7fffffff) + 1) >>> 0;
-			let attemptRelayOverlay: AttemptRelayOverlay = { shieldSeed: turnShieldSeed };
-			const extraSystemFragments = fragments.filter((f) => f.placement === "system" && f.text.trim()).map((f) => f.text);
-
-			systemPrompt = buildStageSystemPrompt({
-				card,
-				config,
-				constantLore: constantLoreOf({ ...materials, entries: effectiveEntries }),
+			const allSessionToolNames = session.getAllTools().map((t) => t.name);
+			nativeNames =
+				config.backendControl === false && !config.turboMode
+					? []
+					: [...new Set([...allSessionToolNames.filter((n) => AUTHORING_NATIVE_TOOLS.includes(n)), "json_query"])];
+			storyDir = !standaloneAgentTurn && chatDir ? storyDirectory(chatDir) : undefined;
+			// 写作与扮演彻底统一为同一个 Agent：共享同一套工作区完整工具集，只在脱壳子代理出口（story_compose vs stage_perform）按模式分流
+			const unifiedTools: StageTool[] = standaloneAgentTurn
+				? [
+						...carrierTools,
+						...(skillList.length ? [skillReadTool(config.language, skillList)] : []),
+						AGENT_PLAN_TOOL,
+						...(askEnabled ? [AGENT_ASK_TOOL] : []),
+						...(this.#deps.projectControl ? [projectControlTool()] : []),
+						...mcpTools,
+					]
+				: [
+						...carrierTools,
+						...stageTools(config.language, readDeps).filter(
+							(t) => !t.name.startsWith("worldline_") && !t.name.startsWith("panel_"),
+						),
+						...(agentTurn && storyDir ? [STORY_COMPOSE_TOOL] : []),
+						...(isRoleplay ? [STAGE_PERFORM_TOOL] : []),
+						...(skillList.length ? [skillReadTool(config.language, skillList)] : []),
+						AGENT_PLAN_TOOL,
+						...(askEnabled ? [AGENT_ASK_TOOL] : []),
+						...(this.#deps.screenshot ? [AGENT_SCREENSHOT_TOOL] : []),
+						...(this.#deps.projectControl ? [projectControlTool()] : []),
+						...mcpTools,
+						...authoringTools(config.language, cardDeps),
+					];
+			const constantPartition = !standaloneAgentTurn
+				? partitionConstantLore(
+						constantLoreOf({ ...materials, entries: effectiveEntries }),
+						materials.constantLoreMode ?? "auto",
+					)
+				: undefined;
+			const sharedConstantLore = constantPartition?.inline;
+			const indexedConstantLore = constantPartition?.indexed;
+			const v3WorkspaceGuide =
+				!standaloneAgentTurn && isV3Ws && materials.workspaceDir
+					? buildWorkspaceGuide(materials.workspaceDir, {
+							constantLoreMode: constantPartition?.mode,
+							constantInlineCount: sharedConstantLore?.length ?? 0,
+							constantIndexedCount: indexedConstantLore?.length ?? 0,
+						})
+					: undefined;
+			const effectiveMacroUserName =
+				!isRoleplay && materials.explicitPersona?.name
+					? materials.explicitPersona.name
+					: config.userName;
+			const scratchDir = standaloneAgentTurn ? globalWorkspaceDir(cwd) : undefined;
+			agentPrompt = agentSystemPrompt({
+				cwd,
+				cardPath: standaloneAgentTurn ? "" : config.card,
+				chatDir,
+				mode: isRoleplay ? "roleplay" : "agent",
+				...(storyDir ? { storyDir } : {}),
+				...(standaloneAgentTurn ? { standalone: true, scratchDir } : {}),
 				userRules,
 				chatMemoryIndex,
-				cardAgents: effectiveCardAgents,
-				...(extraSystemFragments.length > 0 ? { extraSystemFragments } : {}),
-				tools: tools.length > 0,
-				mcpTools: mcpTools.map((t) => ({ name: t.name, description: t.description })),
+				userPersona: config.userPersona,
+				...(!isRoleplay && materials.explicitPersona ? { explicitPersona: materials.explicitPersona } : {}),
+				...(!standaloneAgentTurn
+					? {
+							card,
+							constantLore: sharedConstantLore,
+							...(indexedConstantLore?.length ? { indexedConstantLore } : {}),
+							workspaceGuide: v3WorkspaceGuide,
+						}
+					: {}),
+				macro: { charName: card.name, userName: effectiveMacroUserName },
 			});
+
 			const rosterIndex = formatRosterIndex(state);
-			const injection = buildStageInjection({
-				state,
-				activatedLore: activated,
-				card,
-				config,
-				cardAgentsActive: effectiveCardAgents.trim().length > 0,
-				panelIndex,
-				loreIndex: formatLoreIndex(effectiveEntries),
-				rosterIndex,
-				...(memoryRecall ? { memoryRecall } : {}),
-				passiveLore: (this.#deps.getThinking?.() ?? "off") === "off",
-				...(directorNote?.trim() ? { directorNote } : {}),
-			});
-
-			const residentSummary = undefined;
-			agentStateBlock = (): string => buildAgentStateBlock({ state, rosterIndex, summary, residentSummary, files: listStoryFiles(storyDir!) });
-
+			agentRosterIndex = rosterIndex;
+			// 整轮冻结一次轮前状态快照：双模式共用同一份数据块，保住同轮 Prefix Cache
+			const baseStateBlock = !standaloneAgentTurn
+				? buildAgentStateBlock({
+						state,
+						rosterIndex,
+						summary,
+						files: storyDir
+							? listStoryFiles(storyDir).filter((f) => !regenStoryFile || f.name !== regenStoryFile)
+							: [],
+						...(isV3Ws ? { storyDirName: WS_STORY_DIR } : {}),
+					})
+				: "";
+			const extraStateParts: string[] = [];
+			if (baseStateBlock) extraStateParts.push(baseStateBlock);
+			// 扮演子代理前文切片（自动剥离末尾本拍用户发言，避免重复）
 			const endsWithUser = history[history.length - 1]?.role === "user";
-			const past = endsWithUser ? history.slice(0, -1) : history;
-			const tailText = endsWithUser ? `${injection}\n\n${history[history.length - 1].text}` : injection;
-			const summaryCombined = [summary, residentSummary].filter(Boolean).join("\n\n");
-			const summaryText = summaryCombined
-				? en
-					? `[Recap] Continuity summary of earlier story beats (established fact):\n\n${summaryCombined}`
-					: `【前情提要】以下是更早剧情的接力摘要，是既定事实：\n\n${summaryCombined}`
-				: undefined;
+			rpPrevBeats = endsWithUser ? history.slice(0, -1) : history;
+			// 新扮演会话首拍兜底：若会话树与 story/ 均尚未播种开场白（例如 CLI --new / 无扩展直跑），
+			// 自动带入当前选中开场白原文，确保第一阶段【紧邻前文】与第二阶段 stage_perform 同步看到开场白。
+			let fallbackGreetingText = "";
+			if (isRoleplay && rpPrevBeats.length === 0 && !summary?.trim()) {
+				const wsMeta = isV3Ws && materials.workspaceDir ? readWorkspaceMeta(materials.workspaceDir) : null;
+				const picked = resolveGreetingSelection(
+					card,
+					{ ...config, userName: effectiveMacroUserName },
+					wsMeta,
+				);
+				if (picked) {
+					fallbackGreetingText = picked.text;
+					rpPrevBeats = [{ role: "assistant", text: fallbackGreetingText }];
+				}
+			}
 
-			const timeline = applyHistoryInjections(past, tailText, fragments, {
-				tailHasUserMessage: endsWithUser,
-				summaryText,
-			});
-			messages = timeline.map((m) => (m.role === "user" ? asUser(m.text, m.isTail ? nowTs : 0) : asAssistant(m.text, m.isTail ? nowTs : 0)));
+			// 扮演主 Agent 视角与写作前 2 章同口径：仅附紧邻最近 2 拍（最多 4 条 user/assistant）完整正文便于承接，
+			// 更早剧情可按需翻阅 story/；动笔那一跳（stage_perform）照旧接收全部未压缩前文至 recap 边界。
+			if (isRoleplay && rpPrevBeats.length > 0) {
+				const RECENT_BEAT_MSGS = 4;
+				const MAX_RECENT_CHARS = 16_000;
+				const recent = rpPrevBeats.slice(-RECENT_BEAT_MSGS);
+				const lines: string[] = [];
+				let budget = MAX_RECENT_CHARS;
+				for (let i = recent.length - 1; i >= 0 && budget > 0; i--) {
+					const b = recent[i]!;
+					const cleaned =
+						b.role === "assistant" ? stripMechanicalBlocksForComposerHistory(b.text) : b.text.trim();
+					if (!cleaned) continue;
+					const clipped = cleaned.length > budget ? `……（前略）……\n${cleaned.slice(-budget).trimStart()}` : cleaned;
+					budget -= clipped.length;
+					const speaker = b.role === "user" ? (config.userName || (en ? "Player" : "玩家")) : (card.name || (en ? "Story" : "正文"));
+					lines.unshift(`### ${speaker}\n${clipped}`);
+				}
+				if (lines.length > 0) {
+					extraStateParts.push(`${en ? "[Immediately Preceding Beats]" : "【紧邻前文】"}\n${lines.join("\n\n")}`);
+				}
+			}
+			if (isRoleplay && panelIndex?.trim()) {
+				extraStateParts.push(`${en ? "[Active Panels]" : "【活跃面板】"}\n${panelIndex.trim()}`);
+			}
+			if (isRoleplay && directorNote?.trim()) {
+				extraStateParts.push(`${en ? "[Director Note]" : "【导演备注】"}\n${directorNote.trim()}`);
+			}
+			const runtimeInjections = this.#pendingRuntimeInjections;
+			this.#pendingRuntimeInjections = [];
+			if (isRoleplay && runtimeInjections.length > 0) {
+				const rtText = runtimeInjections.map((f) => f.text.trim()).filter(Boolean).join("\n\n");
+				if (rtText) extraStateParts.push(`${en ? "[Runtime Script Injection]" : "【脚本运行期注入】"}\n${rtText}`);
+			}
+			frozenAgentStateBlock = extraStateParts.join("\n\n");
 
 		const { apiKey, headers } = await this.#deps.getAuth(model);
 		if (this.#abort?.signal.aborted) {
@@ -1282,16 +1459,10 @@ export class StageEngine {
 		}
 		let final: AssistantMsgLike | null = null;
 		let errored: string | undefined;
-		let text = "";
-		let loopText = "";
-		let loopTail = "";
-		let roundText = "";
-		let round = 0;
-		let tailStart = -1;
-		let contextStart: number | undefined;
 		let userStopped = false;
-		let finished = false;
-		let endInfo: StageTurnEndInfo | undefined;
+		let actorDeliveredProse = "";
+		let actorDeliveredFinalMsg: AssistantMsgLike | null = null;
+		let actorAbortedPartial = false;
 		const readNames = new Set([
 			...unifiedStageToolNames(readDeps),
 			"world_state_get",
@@ -1299,53 +1470,74 @@ export class StageEngine {
 			"skill_read",
 		]);
 		const mcpNames = mcpStageToolNames(this.#deps.mcp);
-		const mediaNames = this.#deps.media ? mediaStageToolNames(mediaOpts) : new Set<string>();
-		const publish = () => ev.onWorkspace?.(structuredClone(ws));
-		let lastCheckpoint = 0;
-		const checkpoint = (force = false) => {
-			if (agentTurn) return;
-			if (force || Date.now() - lastCheckpoint > 250) {
-				commitWorkspace(ws, wsDeps, structuredClone(ws)); lastCheckpoint = Date.now(); publish();
-			}
-		};
 		const exchanges: ContextMessage[] = [];
-		const agentMedia: Array<{ toolName: string; toolCallId: string; details: Record<string, unknown>; text: string }> = [];
-		let attemptSnap = {
-			text: "",
-			loopText: "",
-			timelineLen: ws.timeline.length,
-			exchangesLen: 0,
-			final: null as AssistantMsgLike | null,
+		const relayRecoveries: Array<{ ts: number; stage: "main" | "composer"; model: string; detail: string }> = [];
+		const recordRelayRecovery = (stage: "main" | "composer", modelTag: string, detail: string) => {
+			relayRecoveries.push({ ts: Date.now(), stage, model: modelTag, detail });
+			console.warn(`[stage-relay:${stage}] ${modelTag} ${detail}`);
+			ev.onActivity?.(detail);
 		};
 		const requestId = () => ws.userId ??= [...sm.getBranch() as BranchEntryLike[]].reverse().find((e) => e.type === "message" && e.message?.role === "user")?.id;
-		const finishAuthoring = (): StageTurnEndInfo => {
-			const aborted = this.#abort?.signal.aborted === true || final?.stopReason === "aborted";
-			const liyuanMode = "agent" as const;
+		const buildExchangesTimelineAndBody = (): { timeline: TurnWorkspace["timeline"]; body: string } => {
 			const timeline: TurnWorkspace["timeline"] = [];
+			const pushToolActivity = (
+				activity: { kind: string; name: string; detail?: string; isError?: boolean; change?: unknown },
+				ts?: number,
+			) => {
+				const prev = timeline[timeline.length - 1];
+				if (prev && prev.kind === "tool") {
+					prev.activities.push(activity);
+					if (ts !== undefined) prev.endedAt = ts;
+				} else {
+					timeline.push({
+						kind: "tool",
+						activities: [activity],
+						...(ts !== undefined ? { startedAt: ts, endedAt: ts } : {}),
+					});
+				}
+			};
 			let prevTimelinePartial = false;
 			for (const m of exchanges) {
 				const isPartial = Boolean((m.details as { liyuanPartialContinuation?: boolean } | undefined)?.liyuanPartialContinuation);
+				const msgTs = typeof m.timestamp === "number" ? m.timestamp : undefined;
 				if (m.role === "assistant" && Array.isArray(m.content)) {
 					for (const c of m.content) {
 						if (c.type === "text" && c.text) {
 							const prev = timeline[timeline.length - 1];
-							if (prevTimelinePartial && prev?.kind === "text") {
-								prev.text += c.text;
-							} else {
-								timeline.push({ kind: "text", text: c.text });
-							}
-						}
-						else if (c.type === "thinking" && c.thinking) timeline.push({ kind: "thinking", text: c.thinking });
-						else if (c.type === "toolCall") {
-							const change = fileChangeOf(c.name ?? "", c.arguments);
-							timeline.push({ kind: "tool", activities: [{ kind: "tool_start", name: c.name, detail: JSON.stringify(c.arguments).slice(0, 1200), ...(change ? { change } : {}) }] });
+							if (prevTimelinePartial && prev?.kind === "text") prev.text += c.text;
+							else timeline.push({ kind: "text", text: c.text });
+						} else if (c.type === "thinking" && c.thinking) {
+							timeline.push({
+								kind: "thinking",
+								text: c.thinking,
+								...(msgTs !== undefined ? { startedAt: msgTs, endedAt: msgTs } : {}),
+							});
+						} else if (c.type === "toolCall") {
+							const name = String(c.name ?? "");
+							const change = fileChangeOf(name, c.arguments);
+							const detail = toolStartDetail(name, c.arguments);
+							pushToolActivity(
+								{ kind: "tool_start", name, ...(detail ? { detail } : {}), ...(change ? { change } : {}) },
+								msgTs,
+							);
 						}
 					}
 					prevTimelinePartial = isPartial;
-				}
-				else if (m.role === "toolResult") {
+				} else if (m.role === "toolResult") {
 					prevTimelinePartial = false;
-					timeline.push({ kind: "tool", activities: [{ kind: "tool_end", name: String(m.toolName), detail: contextText(m.content).slice(0, 1200), isError: m.isError === true }] });
+					const summaryTxt = summarizeToolResultDetail(contextText(m.content), 240);
+					const det = m.details && typeof m.details === "object" ? (m.details as { askChoice?: unknown; planSteps?: unknown }) : undefined;
+					pushToolActivity(
+						{
+							kind: "tool_end",
+							name: String(m.toolName ?? ""),
+							...(summaryTxt ? { detail: summaryTxt } : {}),
+							isError: m.isError === true,
+							...(det?.askChoice ? { choice: det.askChoice } : {}),
+							...(Array.isArray(det?.planSteps) ? { plan: det.planSteps } : {}),
+						},
+						msgTs,
+					);
 				}
 			}
 			const bodyParts: string[] = [];
@@ -1356,29 +1548,31 @@ export class StageEngine {
 					continue;
 				}
 				if (m.role !== "assistant") continue;
-				const t = contextText(m.content);
+				const txt = contextText(m.content);
 				const isPartial = Boolean((m.details as { liyuanPartialContinuation?: boolean } | undefined)?.liyuanPartialContinuation);
-				if (t) {
-					if (prevBodyPartial && bodyParts.length > 0) {
-						bodyParts[bodyParts.length - 1] += t;
-					} else {
-						bodyParts.push(t);
-					}
+				if (txt) {
+					if (prevBodyPartial && bodyParts.length > 0) bodyParts[bodyParts.length - 1] += txt;
+					else bodyParts.push(txt);
 				}
 				prevBodyPartial = isPartial;
 			}
-			const body = bodyParts.filter(Boolean).join("\n\n");
+			return { timeline, body: bodyParts.filter(Boolean).join("\n\n") };
+		};
+		const finishAuthoring = (): StageTurnEndInfo => {
+			const aborted = this.#abort?.signal.aborted === true || final?.stopReason === "aborted";
+			const liyuanMode = "agent" as const;
+			const { timeline, body } = buildExchangesTimelineAndBody();
 			const entryId = final && (body || timeline.length) ? session.appendMessage({ ...final,
-				...(final.stopReason === "error" ? { stopReason: "stop", errorMessage: undefined } : {}),
+				...(final.stopReason === "error" || (errored && final.stopReason === "length") ? { stopReason: "stop", errorMessage: undefined } : {}),
 				content: [{ type: "text", text: body }],
-				details: { liyuanMode, liyuanAuthoringReply: true, rpTimeline: timeline },
+				details: {
+					liyuanMode,
+					liyuanAuthoringReply: true,
+					rpTimeline: timeline,
+					...(relayRecoveries.length ? { relayRecoveries } : {}),
+				},
 			}) : undefined;
 			sm.flush();
-			// 媒体交付落树（与扮演同一条：wire 只认树上的 toolResult 出媒体帧）
-			if (!aborted && agentMedia.length) {
-				for (const d of agentMedia) session.appendMessage({ role: "toolResult", toolName: d.toolName, toolCallId: d.toolCallId, content: [{ type: "text", text: d.text }], details: d.details, isError: false, timestamp: Date.now() });
-				sm.flush();
-			}
 			if (errored && !aborted) ev.onNotify?.("error", t("本轮失败：{error}", { error: errored }));
 			return { mode: liyuanMode, aborted, entryId, ...(errored ? { error: errored } : {}) };
 		};
@@ -1388,126 +1582,315 @@ export class StageEngine {
 			this.#ctxOverride = null;
 			if (agentTurn) {
 				const info = finishAuthoring();
-				// 轮末落检查点（docs/PLAN-AGENT-CODING.md §4.2）：正文/ 有改动才落；纯讨论一轮什么都不发生。
+				// 1:1 同构：写作模式上下文超限时同样自动压缩主循环工作记忆并提示重试
+				if (errored && !info.aborted) {
+					const cw = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+					if (final && isContextOverflow(final as never, cw > 0 ? cw : undefined)) {
+						const dc = await this.#compactDiscussion(model, { apiKey, headers }, sm, ev, { force: true });
+						if (dc.kind === "compacted") {
+							ev.onNotify?.(
+								"warning",
+								t("上下文已超限，已自动压缩主循环工作记忆（{turns} 轮 → 摘要 {summaryChars} 字），请重试发送。", {
+									turns: dc.turns,
+									summaryChars: dc.summary.length,
+								}),
+							);
+							return info;
+						}
+					}
+				}
+				// 轮末落检查点（无工作区独立会话无正文与版本仓，跳过；V3 走唯一 WorkspaceRepo 零双写；老布局沿用 StoryHistory）
 				const turnId = requestId();
 				const message = `${lastUserText.replace(/\s+/g, " ").trim().slice(0, 60)}${info.aborted ? t("（已中止）") : ""}`;
 				let checkpoint: ReturnType<StoryHistory["commit"]>;
-				try { checkpoint = new StoryHistory(chatDir!).commit({ author: "agent", message, ...(turnId ? { turnId } : {}), ...(info.aborted ? { aborted: true } : {}) }); }
-				catch (err) { ev.onNotify?.("warning", t("稿子检查点未落下：{msg}", { msg: err instanceof Error ? err.message : String(err) })); }
+				if (!standaloneAgentTurn && chatDir) {
+					if (isV3WorkspaceDir(chatDir)) {
+						try {
+							const repoCommit = new WorkspaceRepo(chatDir).commit({
+								actor: "agent",
+								message: message || t("Agent 修改工作区"),
+								...(turnId ? { turnId } : {}),
+								sessionId: sm.getSessionId(),
+								...(info.aborted ? { aborted: true } : {}),
+							});
+							if (repoCommit && hasRepoChanges(filterRepoChangeSet(repoCommit.changed, "story"))) {
+								checkpoint = repoCommitToStoryCheckpoint(repoCommit);
+							} else if (repoCommit) {
+								ev.onActivity?.(t("已保存工作区版本快照"));
+							}
+						} catch (err) {
+							ev.onNotify?.("warning", t("工作区快照未落下：{msg}", { msg: err instanceof Error ? err.message : String(err) }));
+						}
+					} else {
+						try { checkpoint = new StoryHistory(chatDir).commit({ author: "agent", message, ...(turnId ? { turnId } : {}), ...(info.aborted ? { aborted: true } : {}) }); }
+						catch (err) { ev.onNotify?.("warning", t("稿子检查点未落下：{msg}", { msg: err instanceof Error ? err.message : String(err) })); }
+					}
+				}
+				let addedForPostTurn: Array<{ name: string; text: string }> = [];
 				if (checkpoint) {
 					const { files: _files, ...lite } = checkpoint;
 					sm.appendCustomEntry(STORY_CHECKPOINT_TYPE, lite);
 					sm.flush();
 					const added = checkpoint.changed.added.map((name) => { try { return { name, text: readFileSync(join(storyDir!, name), "utf8") }; } catch { return { name, text: "" }; } }).filter((f) => f.text.trim());
+					addedForPostTurn = added;
 					info.checkpoint = { id: checkpoint.id, changed: checkpoint.changed, added };
 					ev.onActivity?.(t("已保存检查点：{detail}", { detail: describeChange(checkpoint.changed) }));
-					// 旁路链挂在检查点上（§七）：场记只对新增文件跑；前情压缩按文件、按字数到期。
-					await this.#afterCheckpoint({ model, auth: { apiKey, headers }, materials, sm, ev, added, aborted: info.aborted, storyDir: storyDir! });
 				}
-				// 讨论层压缩（§六.3）：估算超过窗口才压，与正文无关；失败只记日志。
-				if (!info.aborted) await this.#compactDiscussion(model, { apiKey, headers }, sm, ev);
-				return info;
-			}
-			const aborted = userStopped || this.#abort?.signal.aborted === true || final?.stopReason === "aborted";
-			if (ws.revision) {
-				this.#publishDraftRestore(ws, draftStore);
-				delete ws.preview;
-				checkpoint(true);
-				ev.onStreamClear?.();
-				sm.appendCustomEntry("rp-text-debug", { beatLog, revision: ws.revision, draft: ws.draft });
-				sm.flush();
-				return { aborted, revisedEntryId: ws.revision.targetId };
-			}
-			if (!text) text = textOfAssistant(final);
-			if ((aborted || errored) && ws.mode === "write") {
-				if (ws.preview?.content && ws.preview.version === ws.version) {
-					const preview = ws.preview;
-					const partial = preview.name === "draft_append" ? ws.draft + (ws.draft ? preview.separator ?? "\n\n" : "") + preview.content : preview.content;
-					runWriteTool(ws, wsDeps, "draft_write", { content: partial }, true);
-				} else if (!ws.draft.trim() && text.trim()) {
-					runWriteTool(ws, wsDeps, "draft_write", { content: text }, true);
-				}
-			}
-
-			// 定稿 = 工作区稿（工件）；工作区空（中断半拍/循环认栽）退回直出正文
-			// **但**模型常把格式栈尾巴（状态栏/catsay 等）走 text 通道而非 draft_write 参数：
-			// 二选一会把那部分连内容一起扔掉（8/05 实锤：模型宣告要出「正文+状态栏+咪咪点评」，
-			// draft_write 只交了正文，屏上流式见过三样、落树只剩一样）。故此处**合并**：
-			// 稿件为主体，text 里**格式特征**的尾巴补回（纯文本闲聊不进正文）。
-			const merged = mergeFinalText(ws.draft, ws.draft.trim() ? loopTail : ws.mode === "write" ? text : "");
-			// The existing format-tail compatibility path may add material, but never rewrites the artifact itself.
-			const finalText = ws.draft
-				? ws.draft + (merged.startsWith(ws.draft.trim()) ? merged.slice(ws.draft.trim().length) : "")
-				: merged;
-			const finalSegments = finalTimeline(ws, finalText).map((s) => s.kind === "text" ? { ...s, draft: true } : s);
-			if (finalText !== ws.draft) reviseDraft(ws, finalText, "finalize");
-			ws.timeline = finalSegments;
-			ws.phase = aborted ? "stopped" : errored ? "error" : ws.sealed ? "sealed" : "stopped";
-			ws.sealed = ws.phase === "sealed";
-			delete ws.preview;
-
-			// 全流程文字留档：beatLog 时序 + merge 四件全部落进 session JSONL
-			_blog("merge_input_draft", ws.draft);
-			_blog("merge_input_tail", loopTail);
-			_blog("merge_output", finalText);
-
-			// 落树：正文以定稿为准（保留思考块，剥离工具调用轨迹）；纯错误/空拍不落
-			let entryId: string | undefined;
-			if (final && finalText) {
-				const keep = (final.content ?? []).filter((c) => c.type === "thinking");
-				// 时间线随 details 持久化：定稿只留最后一稿正文，但用户要看的
-				// 「思考→工具→正文」全链在此保住——resyncAll 全量重放与刷新后仍在。
-				// 稿段以定稿为准（工作区空时退回直出正文，时间线里也可能没有稿段）。
-				const timeline = ws.timeline;
-				const prevDetails =
-					final.details && typeof final.details === "object" && !Array.isArray(final.details)
-						? (final.details as Record<string, unknown>)
-						: undefined;
-				// 导演备注（PLAN-DIRECTOR-NOTE）：随这一拍生成出的回复记一份**只作显示**的记录
-				// （与 rpChoices 同一条 details 通道）——模型看不见、不进装配/历史，仅供前端在
-				// 用户气泡下渲染备注小气泡；切变体时跟着变（记在变体上）。
-				const noteLines = directorNote?.split("\n").map((s) => s.trim()).filter(Boolean) ?? [];
-				const details = { ...prevDetails, rpTimeline: timeline, rpDraft: { id: ws.id, version: ws.version, phase: ws.phase },
-					...(ws.choices?.length ? { rpChoices: ws.choices } : {}),
-					...(noteLines.length ? { rpNotes: noteLines } : {}) };
-				entryId = session.appendMessage({
-					...final,
-					...(ws.sealed || final.stopReason === "error" ? { stopReason: "stop", errorMessage: undefined } : {}),
-					content: [...keep, { type: "text", text: finalText }],
-					...(details ? { details } : {}),
-				});
-				ws.entryId = entryId;
-				sm.flush();
-			}
-			checkpoint(true);
-
-			// 聚合诊断放在正文之后，保持展示顺序；原始过程已逐条持久化在正文之前。
-			// swipe 会穿过这些元数据节点寻找定稿，仍以 user 的直接子树区分变体。
-			// 空拍（无 final/finalText）照样保留诊断。
-			sm.appendCustomEntry("rp-text-debug", { beatLog, draft: ws.draft, loopTail, finalText });
-			sm.flush();
-
-			// 媒体交付落树（8/06 重接）：wire 只认树上的 toolResult 出 image/audio/video/html 帧。
-			// 落在正文**之后**——屏上顺序与演出顺序一致（先看正文，再看图）。
-			// 正文空拍时也要落：用户可能只让「把刚才那张图再给我看看」，没有正文照样得交付。
-			if (!aborted && ws.mediaDeliveries?.length) {
-				for (const d of ws.mediaDeliveries) {
-					session.appendMessage({
-						role: "toolResult",
-						toolName: d.toolName,
-						toolCallId: d.toolCallId,
-						content: [{ type: "text", text: d.text }],
-						details: d.details,
-						isError: false,
-						timestamp: Date.now(),
+				// 双模式共享同一套异步后台尾链：检查点落盘后即刻解锁 UI，后台串行跑场记 → 旁路补卡前端 → 正文前情压缩 → 讨论压缩
+				if (!info.aborted) {
+					const hasAddedStory = addedForPostTurn.length > 0 && Boolean(storyDir);
+					this.#schedulePostTurnTail({
+						mode: "agent",
+						model,
+						auth: { apiKey, headers },
+						materials,
+						sm,
+						ev,
+						scribeItems: hasAddedStory
+							? addedForPostTurn.map((f) => ({ userText: "", assistantText: f.text }))
+							: [],
+						frontAddonItems: hasAddedStory
+							? addedForPostTurn.map((f) => ({ storyFile: f.name, userText: "", assistantText: f.text }))
+							: [],
+						runStoryCompact: hasAddedStory,
 					});
 				}
+				return info;
+			}
+			// 扮演模式收尾：与写作模式共享同一套 exchanges → timeline 提取；
+			// 若本拍由纯净子代理 stage_perform 交稿，则将主 Agent 全部执行步骤折进上方折叠区、下方干净展正文；
+			// 若未调用 stage_perform（如戏外问答/改设定任务或纯文本直出），直接展示主 Agent 回复。
+			const aborted = userStopped || this.#abort?.signal.aborted === true || final?.stopReason === "aborted";
+			const { timeline: builtTimeline, body: rawAgentBody } = buildExchangesTimelineAndBody();
+			const agentBody = rawAgentBody.trim();
+
+			const composedByActor = Boolean(actorDeliveredProse.trim());
+			const explicitOoc =
+				isBackstageText(lastUserText) ||
+				/^(?:ooc|戏外)\s*[:：]|^(?:\[ooc\]|【ooc】|【戏外】)/i.test(lastUserText.trim());
+			const isV3Chat = Boolean(chatDir && isV3WorkspaceDir(chatDir));
+			const calledTools: Array<{ name: string; args: Record<string, unknown> }> = [];
+			for (const ex of exchanges) {
+				if (ex.role !== "assistant" || !Array.isArray(ex.content)) continue;
+				for (const part of ex.content) {
+					if (part.type === "toolCall" && typeof part.name === "string") {
+						const args =
+							part.arguments && typeof part.arguments === "object" && !Array.isArray(part.arguments)
+								? (part.arguments as Record<string, unknown>)
+								: {};
+						calledTools.push({ name: part.name, args });
+					}
+				}
+			}
+			const attemptedStagePerform = calledTools.some((c) => c.name === STAGE_PERFORM_TOOL_NAME);
+			const failedStagePerform = attemptedStagePerform && !composedByActor;
+			const ALWAYS_OOC_TOOLS = new Set([
+				"project_control",
+				"edit",
+				"bash",
+				"update_plan",
+				"json_query",
+				"world_state_update",
+				"card_create",
+				"card_overview",
+				"card_check",
+				"card_preview",
+				"screenshot",
+			]);
+			const V3_LOOKUP_OOC_TOOLS = new Set(["read", "ls", "find", "grep"]);
+			const wroteStagePrepNote = calledTools.some(({ name, args }) => {
+				if (name !== "write") return false;
+				const p = String(args.path ?? args.file_path ?? "")
+					.trim()
+					.replace(/\\/g, "/")
+					.replace(/^\.?\//, "")
+					.toLowerCase();
+				if (!p) return false;
+				return isV3Chat ? p.startsWith("memory/notes/") || p.startsWith("memory/rp-notes/") : p.startsWith("memory/");
+			});
+			const usedAgentToolsWithoutPerform =
+				!attemptedStagePerform &&
+				calledTools.some(({ name, args }) => {
+					if (ALWAYS_OOC_TOOLS.has(name) || name.startsWith("mcp__")) return true;
+					if (name === "write") {
+						const p = String(args.path ?? args.file_path ?? "")
+							.trim()
+							.replace(/\\/g, "/")
+							.replace(/^\.?\//, "")
+							.toLowerCase();
+						if (!p) return false;
+						if (isV3Chat) return !p.startsWith("memory/notes/") && !p.startsWith("memory/rp-notes/");
+						return !p.startsWith("memory/");
+					}
+					// 已落演前心理推演笔记的轮次属于戏内备演轮，不因前置读过档案而误判为戏外 OOC
+					if (isV3Chat && !wroteStagePrepNote && V3_LOOKUP_OOC_TOOLS.has(name)) return true;
+					return false;
+				});
+			// 未调 stage_perform 且（用户显式发出 OOC 标记，或主 Agent 实际调用了工程/控制/V3 查档工具完成通用杂活而未开演）时视为戏外协作轮；
+			// 若尝试调用 stage_perform 但全部失败（failedStagePerform），主模型输出的错误/道歉同样绝不归档为 story/*.md、不触发场记。
+			const isOocTurn = !composedByActor && (explicitOoc || usedAgentToolsWithoutPerform);
+			const skipStoryArchive = isOocTurn || failedStagePerform;
+			// 若已进入 stage_perform 但在吐出任何正文前即中止，严禁把主循环「幕后备忘」冒充正式回复落树，
+			// 否则会污染会话历史并阻断重 roll / swipe 无损回退旧变体与暂隐原章。
+			const abortedBeforeActorProse = failedStagePerform && aborted;
+			const finalText = composedByActor
+				? actorDeliveredProse.trim()
+				: abortedBeforeActorProse
+					? ""
+					: (agentBody || textOfAssistant(final).trim());
+			const roleplayTimeline: TurnWorkspace["timeline"] = composedByActor
+				? [
+						...builtTimeline,
+						...(finalText ? [{ kind: "text" as const, text: finalText, draft: true }] : []),
+					]
+				: isOocTurn
+					? builtTimeline
+					: builtTimeline.length > 0
+						? builtTimeline.map((s) => (s.kind === "text" ? { ...s, draft: true } : s))
+						: finalText
+							? [{ kind: "text" as const, text: finalText, draft: true }]
+							: [];
+
+			let entryId: string | undefined;
+			let archivedStoryFile: string | undefined;
+			const persistBase: AssistantMsgLike | null =
+				final ??
+				(aborted && finalText
+					? {
+							role: "assistant",
+							api: (model.api as string | undefined) ?? "openai-completions",
+							provider: model.provider ?? "unknown",
+							model: model.id,
+							content: [],
+							stopReason: "aborted",
+							timestamp: Date.now(),
+						}
+					: null);
+			if (persistBase && finalText) {
+				const keep = (persistBase.content ?? []).filter((c) => c.type === "thinking");
+				const prevDetails =
+					persistBase.details && typeof persistBase.details === "object" && !Array.isArray(persistBase.details)
+						? (persistBase.details as Record<string, unknown>)
+						: undefined;
+				const noteLines = directorNote?.split("\n").map((s) => s.trim()).filter(Boolean) ?? [];
+				let storyFile: string | undefined;
+				if (!skipStoryArchive && chatDir && isV3WorkspaceDir(chatDir)) {
+					try {
+						const allEntries = (sm.getEntries?.() ?? sm.getBranch()) as BranchEntryLike[];
+						storyFile = findStoryFileForUserTurn(allEntries, requestId()) ?? nextStoryFileName(storyDirectory(chatDir));
+						archivedStoryFile = storyFile;
+					} catch {
+						storyFile = undefined;
+					}
+				}
+				const details = {
+					...prevDetails,
+					rpTimeline: roleplayTimeline,
+					...(composedByActor ? { liyuanComposedReply: true } : {}),
+					...(isOocTurn ? { liyuanOocReply: true } : {}),
+					...(storyFile ? { storyFile } : {}),
+					...(noteLines.length ? { rpNotes: noteLines } : {}),
+					...(relayRecoveries.length ? { relayRecoveries } : {}),
+				};
+				const normalizeToStop =
+					!aborted &&
+					(composedByActor ||
+						persistBase.stopReason === "error" ||
+						(Boolean(errored) && persistBase.stopReason === "length"));
+				entryId = session.appendMessage({
+					...persistBase,
+					...(aborted
+						? { stopReason: "aborted", errorMessage: undefined }
+						: normalizeToStop
+							? { stopReason: "stop", errorMessage: undefined }
+							: {}),
+					content: [...keep, { type: "text", text: finalText }],
+					details,
+				});
 				sm.flush();
+				let archivedStoryBeat = false;
+				if (!skipStoryArchive && storyFile && chatDir && isV3WorkspaceDir(chatDir)) {
+					try {
+						if (fallbackGreetingText) {
+							writeStoryGreetingFile(chatDir, fallbackGreetingText);
+						}
+						pruneOrphanedRoleplayStoryFiles(
+							chatDir,
+							(sm.getEntries?.() ?? sm.getBranch()) as BranchEntryLike[],
+							sm.getBranch() as BranchEntryLike[],
+						);
+						const clipMsg = lastUserText.replace(/\s+/g, " ").trim().slice(0, 60);
+						upsertStoryBeatFile(chatDir, {
+							fileName: storyFile,
+							userText: lastUserText,
+							userName: config.userName,
+							aiText: finalText,
+							author: "roleplay",
+							turnId: requestId(),
+							commitMessage: clipMsg ? `${clipMsg}${aborted ? t("（已中止）") : ""}` : `写入 ${storyFile}`,
+						});
+						archivedStoryBeat = true;
+						regenCommittedNewStory = true;
+					} catch (err) {
+						console.error("[stage] 扮演定稿同步写入 story/*.md 失败", err);
+					}
+				}
+				// 若本轮是重 roll 且未成功产出新正文（报错/中止/空回），须在拍工作区快照前先无损还原暂隐原章与旧笔记，
+				// 避免 WorkspaceRepo.commit 把暂隐文件误记为「已删除」写入版本库
+				if (!regenCommittedNewStory && regenStashed.length > 0) {
+					restoreStashedFiles(regenStashed);
+					regenStashed.length = 0;
+				}
+				// 废除扮演只读限制后，若本轮未通过 upsertStoryBeatFile 记账（如 OOC / 失败回退），再补拍一次工作区快照，避免正常拍次重复扫盘
+				if (!archivedStoryBeat && chatDir && isV3WorkspaceDir(chatDir)) {
+					try {
+						const turnId = requestId();
+						const msg = `${lastUserText.replace(/\s+/g, " ").trim().slice(0, 60)}${aborted ? t("（已中止）") : ""}`;
+						new WorkspaceRepo(chatDir).commit({
+							actor: "roleplay",
+							message: msg || t("扮演模式更新工作区"),
+							...(turnId ? { turnId } : {}),
+							sessionId: sm.getSessionId(),
+							...(aborted ? { aborted: true } : {}),
+						});
+					} catch {
+						/* 工作区快照失败不阻断本拍收尾 */
+					}
+				}
+			} else if (chatDir && isV3WorkspaceDir(chatDir)) {
+				if (!regenCommittedNewStory && regenStashed.length > 0) {
+					restoreStashedFiles(regenStashed);
+					regenStashed.length = 0;
+				}
+				// 重 roll / swipe 再生成无任何正式产出时，宿主将在 onTurnEnd 还原暂隐原章并回退旧叶；
+				// 此处跳过兜底快照提交，避免把宿主暂隐中的旧章误记为「已删除」写入版本库。
+				const skipBogusRegenDeleteCommit = userText === null && !entryId;
+				if (!skipBogusRegenDeleteCommit) {
+					try {
+						const turnId = requestId();
+						const msg = `${lastUserText.replace(/\s+/g, " ").trim().slice(0, 60)}${aborted ? t("（已中止）") : ""}`;
+						new WorkspaceRepo(chatDir).commit({
+							actor: "roleplay",
+							message: msg || t("扮演模式更新工作区"),
+							...(turnId ? { turnId } : {}),
+							sessionId: sm.getSessionId(),
+							...(aborted ? { aborted: true } : {}),
+						});
+					} catch {
+						/* 工作区快照失败不阻断本拍收尾 */
+					}
+				}
 			}
 
 			if (errored && !aborted) {
 				const cw = typeof model.contextWindow === "number" ? model.contextWindow : 0;
 				if (final && isContextOverflow(final as never, cw > 0 ? cw : undefined)) {
+					// 扮演主循环实际跑在 agentHistory 讨论层上，超限时优先压讨论记忆，无讨论可压再兜底压早期剧情
+					const dc = await this.#compactDiscussion(model, { apiKey, headers }, sm, ev, { force: true });
+					if (dc.kind === "compacted") {
+						ev.onNotify?.("warning", t("上下文已超限，已自动压缩主循环工作记忆（{turns} 轮 → 摘要 {summaryChars} 字），请重试发送。", { turns: dc.turns, summaryChars: dc.summary.length }));
+						return { aborted: false, error: errored, entryId };
+					}
 					const c = await this.#compact(model, { apiKey, headers }, 0, MANUAL_MIN_COMPACT_CHARS, undefined, true);
 					if (c.kind === "compacted") {
 						ev.onNotify?.("warning", t("上下文已超限，已自动压缩早期剧情（{turns} 拍 → 摘要 {summaryChars} 字），请重试发送。", { turns: c.turns, summaryChars: c.summary.length }));
@@ -1518,416 +1901,566 @@ export class StageEngine {
 				return { aborted: false, error: errored, entryId };
 			}
 
-			// 模型停手但无正文：如实通知，保持今天的空拍行为。
 			if (!errored && !aborted && !finalText) {
 				ev.onNotify?.("warning", t("本拍模型未交出任何正文——请重试或更换模型。"));
 				return { aborted: false, error: "no-draft" };
 			}
-			if (!aborted && !errored && finalText && !ws.sealed) {
-				ev.onNotify?.("warning", t("稿件已保存，本拍尚未收笔。"));
-				return { aborted: false, error: "unsealed-draft", entryId };
-			}
 
-			// 定稿后的 RP 旁路工作，统一归 agent_end。
-			// 记账（第三步）：world_state_update 已撤出模型视野，账本整体归封笔后的场记旁路。
-			// 触发是结构信号（本拍有正文＝封笔），扮演者无感；场记读「已写出的正文＋当前账本」
-			// 出 patch，判断在模型、落账由 harness 死板执行（叶守卫在 runScribeTurn 内）。
+			// 双模式共享同一套异步后台尾链：场记记账 → 旁路补卡前端 → 正文前情压缩（若到期）→ 讨论记忆压缩（若到期）
 			if (entryId && !aborted && finalText) {
 				const cleanForScribe = prepareScribeAssistantText(finalText, materials.promptRules, {
 					charName: card.name,
 					userName: config.userName,
 				});
-				await this.#scribe({ model, auth: { apiKey, headers }, materials, sm, ev, state, userText: lastUserText, assistantText: cleanForScribe });
-			}
-			this.#pendingPanelData = {};
-
-			// 世界线存档（M-D7）：模型本拍调过 worldline_store 才有值。
-			// **必须排在场记之后**——rp-state 刚落在叶上，回退到此点账本才对得齐
-			// （面板快照在 panel_write 时已自落，无需再补）。分线与否由宿主按此刻树形算。
-			if (this.#pendingSave && this.#deps.storeSave && entryId && !aborted && finalText) {
-				const want = this.#pendingSave;
-				try {
-					const saved = this.#deps.storeSave(sm.getSessionId(), want);
-					if (saved) {
-						ev.onActivity?.(t("已钉档「{name}」（{worldline}）", { name: saved.name, worldline: saved.worldlineName }));
-						sm.flush();
-					} else {
-						ev.onNotify?.("warning", t("存档「{name}」未能钉下（无当前叶位）。", { name: want }));
-					}
-				} catch (err) {
-					// 存档失败不该动摇已经写好的一拍
-					console.error("[stage] 钉档失败", err);
-					ev.onNotify?.("warning", t("存档「{name}」失败：{msg}", { name: want, msg: err instanceof Error ? err.message : String(err) }));
-				}
-			}
-			this.#pendingSave = null;
-
-			// M4 长局压缩：攒够拍数就把早期剧情摘要成 rp-summary（装配时回读为【前情提要】）。
-			// 放在谢幕前的最后一步——记账已落，摘要能读到最新账本；叶守卫在 runCompaction 内。
-			// 压缩失败/未到期都只是跳过，下一拍会再判一次。
-			if (entryId && !aborted && finalText) {
-				await this.#compact(model, { apiKey, headers }, config.compactEveryNTurns ?? 30);
+				this.#schedulePostTurnTail({
+					mode: "roleplay",
+					model,
+					auth: { apiKey, headers },
+					materials,
+					sm,
+					ev,
+					scribeItems: !skipStoryArchive
+						? [{ userText: lastUserText, assistantText: cleanForScribe, state }]
+						: [],
+					frontAddonItems: !skipStoryArchive
+						? [
+								{
+									entryId,
+									...(archivedStoryFile ? { storyFile: archivedStoryFile } : {}),
+									userText: lastUserText,
+									assistantText: finalText,
+								},
+							]
+						: [],
+					runStoryCompact: !skipStoryArchive,
+				});
 			}
 			return { aborted, entryId };
 		};
 
-		// 工作模式沙箱（docs/PLAN-SANDBOX.md）：原生文件工具以卡目录为界，卡外停在 tool_call 钩子里等用户批准。
-		// 允许集按本拍的卡算一次；授权现读——本会话的在树上，永久的在 卡.json。
+		// 统一沙箱（废除扮演只读限制）：扮演与写作共享同一套工作区读写与越界询问边界
+		const turnSandboxScope = sandboxScope(
+			cwd,
+			config,
+			chatDir ?? undefined,
+			standaloneAgentTurn ? { standalone: true } : undefined,
+		);
 		const sandboxGate = createSandboxGate({
-			cwd, config,
+			cwd,
+			config,
 			chatDir: chatDir ?? undefined,
+			standalone: standaloneAgentTurn,
 			sessionGrants: () => sandboxGrantsFromBranch(sm.getBranch() as BranchEntryLike[]),
 			rememberSession: (grant) => { sm.appendCustomEntry(SANDBOX_GRANT_TYPE, grant); sm.flush(); },
-			ask: this.#deps.askUser ? (question, options) => this.#deps.askUser!(question, options, this.#abort?.signal) : undefined,
-			onStop: () => { userStopped = true; void session.abort(); },
-			log: (line) => blog("sandbox", line),
+			ask: this.#deps.askUser
+				? async (question, options) => {
+						const raw = await this.#deps.askUser!(question, options, this.#abort?.signal);
+						const resolved = normalizeAskReply(raw, getUiLocale() === "en");
+						return resolved?.value;
+					}
+				: undefined,
+			onStop: () => { userStopped = true; this.#abort?.abort("sandbox:user-stop"); },
 		});
 
-		const hooks: StageHooks = {
-			get systemPrompt() { return agentTurn ? agentPrompt : systemPrompt; },
-			get toolNames() { return mode === "agent" ? agentNames : rpNames; },
-			context: (piMessages) => {
-				// 历史/状态/预设/记忆只有这一份出口；本拍新增的工具过程仍由 pi 持有。
-				contextStart ??= piMessages.length;
-				ws.userId ??= [...sm.getBranch() as Array<{ id: string; type: string; message?: { role?: string } }>].reverse().find((e) => e.type === "message" && e.message?.role === "user")?.id;
-				if (agentTurn) {
-					// agent：讨论历史认讨论摘要（docs/PLAN-AGENT-CODING.md §六.3）；项目状态块压在本轮用户原话之前（同扮演「数据块之后才是提问」的装配锚点）
-					const history = agentTurn ? agentHistory(sm.getBranch() as BranchEntryLike[]) : authoringHistory(applyDraftRevisions(sm.getBranch() as BranchEntryLike[]));
-					if (agentTurn) prependToLastUser(history, agentStateBlock());
-					const tailMsg = piMessages[piMessages.length - 1] as ContextMessage | undefined;
-					if ((tailMsg?.details as { liyuanContinueRetry?: boolean } | undefined)?.liyuanContinueRetry) {
-						history.push(structuredClone(tailMsg));
-					}
-					return history;
+		// ---------------- 统一梨园会话循环内核（agent 与 roleplay 共用 src/kernel/loop.ts） ----------------
+		if (userText !== null) {
+			const uid = session.appendMessage({
+				...nowMsg(userText),
+				...(agentTurn ? { details: { liyuanMode: "agent" } } : {}),
+			});
+			sm.flush();
+			ws.userId = uid;
+		}
+
+		const sessionAny = session as unknown as {
+			_baseSystemPrompt?: string;
+			systemPrompt?: string;
+			resourceLoader?: { getSystemPrompt?: () => string | undefined };
+			settingsManager?: { getRetrySettings?: () => { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number } };
+			agent?: {
+				streamFunction?: StageStreamFn;
+				state?: { tools?: RuntimeToolLike[] };
+			};
+		};
+
+		const resolveBaseSystemSkeleton = (): string => {
+			const custom = sessionAny.resourceLoader?.getSystemPrompt?.();
+			if (typeof custom === "string" && custom.trim()) {
+				if (isShippedSlotDefault("SYSTEM.md", custom)) {
+					const target = shippedSlotPrompt("SYSTEM.md", getUiLocale()).trim();
+					if (target) return target;
 				}
-				const projected = projectToolContext([...messages, ...piMessages.slice(contextStart)]);
-				ws.context = projected.stats; checkpoint(true);
-				return projected.messages;
-			},
-			providerHeaders: (requestHeaders) => {
-				applyRelayHeaders(requestHeaders, config.relayPolicy);
-			},
-			providerPayload: (payload, requestModel = model) => {
-				if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-				let next = payload as Record<string, unknown>;
-				let mutated = false;
-				if (samplers && Object.keys(samplers).length > 0) {
-					next = applyProjectedSamplers(next, samplers, {
-						provider: requestModel.provider,
-						modelId: requestModel.id,
-						baseUrl: requestModel.baseUrl,
-						api: typeof requestModel.api === "string" ? requestModel.api : undefined,
-					});
-					mutated = true;
-				}
-				const relayed = applyRelayPayload(next, requestModel as RelayModelLike, {
-					policy: config.relayPolicy,
-					presetMeta: agentTurn ? undefined : presetRelayMeta,
-					forcedToolChoice: attemptRelayOverlay.forcedToolChoice,
-					overrideShieldMode: attemptRelayOverlay.overrideShieldMode,
-					overrideContextPackMode: attemptRelayOverlay.overrideContextPackMode,
-					disableOpenAiSafetyField: attemptRelayOverlay.disableOpenAiSafetyField,
-					currentTurnUserText: lastUserText,
-					shieldSeed: attemptRelayOverlay.shieldSeed,
-				});
-				if (relayed !== undefined) {
-					next = relayed;
-					mutated = true;
-				}
-				return mutated ? next : undefined;
-			},
-			update: (event) => {
-				if (agentTurn) {
-					if ((event.type === "text_delta" || event.type === "thinking_delta") && event.delta) ev.onDelta?.(event.type === "text_delta" ? "text" : "thinking", event.delta);
-					return;
-				}
-				if (ws.revision) return; // A completed edit cannot grow another narrative or mutate its saved timeline.
-				if (event.type === "text_delta" && event.delta) {
-						text += event.delta;
-						roundText += event.delta;
-						if (round > 0) loopText += event.delta;
-						if (ws.sealed) recordSegment(ws, { kind: "text", text: event.delta });
-						ev.onDelta?.("text", event.delta);
-						if (ws.mode === "write" && !ws.sealed) ws.preview = { name: ws.draft ? "draft_append" : "direct", content: ws.draft ? roundText : text, version: ws.version };
-					checkpoint();
-				} else if (event.type === "thinking_delta" && event.delta) {
-					recordSegment(ws, { kind: "thinking", text: event.delta });
-					ev.onDelta?.("thinking", event.delta);
-				} else if (event.type.startsWith("toolcall_") && event.partial && event.contentIndex !== undefined) {
-					const call = event.partial.content[event.contentIndex];
-					if ((call?.name === "draft_write" || call?.name === "draft_append") && typeof call.arguments?.content === "string" &&
-						call.arguments.version === ws.version && !workspaceToolBlock(ws, call.name, "write")) {
-						ws.preview = { name: call.name, content: call.arguments.content, version: ws.version, ...(typeof call.arguments.separator === "string" ? { separator: call.arguments.separator } : {}) };
-						checkpoint();
-					}
-				}
-			},
-			messageEnd: (message) => {
-				if ((message.details as { liyuanContinueRetry?: boolean } | undefined)?.liyuanContinueRetry) {
-					return { persist: false };
-				}
-				if (message.role === "user" && agentTurn) message.details = { ...(message.details as object ?? {}), liyuanMode: "agent" };
-				if (message.role !== "assistant" && message.role !== "toolResult") return undefined;
-				if (message.role === "assistant" && (message as AssistantMsgLike).stopReason === "error") {
-					final = message as AssistantMsgLike;
-					errored = final.errorMessage || "provider error";
-					const partial = !agentTurn && roundText ? roundText : textOfAssistant(final);
-					if (!partial.trim()) {
-						return { persist: false };
-					}
-					if (!agentTurn && !roundText && partial) {
-						roundText = partial;
-						text += roundText;
-						if (round > 0) loopText += roundText;
-						if (ws.draft) recordSegment(ws, { kind: "text", text: roundText });
-					}
-					const raw = structuredClone(message) as ContextMessage;
-					const keepBlocks = Array.isArray(raw.content)
-						? (raw.content as Array<{ type?: string; text?: string; thinking?: string }>).filter(
-								(c) => c.type === "thinking" || c.type === "text",
-							)
-						: [{ type: "text", text: partial }];
-					const cleanPartial: ContextMessage = {
-						...raw,
-						stopReason: "length",
-						errorMessage: undefined,
-						content: keepBlocks.some((c) => c.type === "text")
-							? keepBlocks
-							: [...keepBlocks, { type: "text", text: partial }],
-						details: { ...(raw.details ?? {}), liyuanPartialContinuation: true },
-					};
-					exchanges.push(cleanPartial);
-					const userId = requestId();
-					if (userId) {
-						sm.appendCustomEntry(CONVERSATION_PROCESS_TYPE, { requestId: userId, mode, message: cleanPartial });
-						sm.flush();
-					}
-					if (!agentTurn) {
-						loopTail = tailStart >= 0 ? loopText.slice(tailStart) : loopText;
-						roundText = "";
-					}
-					attemptSnap = { text, loopText, timelineLen: ws.timeline.length, exchangesLen: exchanges.length, final };
-					return { persist: false };
-				}
-				if (message.role === "assistant") {
-					errored = undefined;
-				}
-				const raw = structuredClone(message) as ContextMessage;
-				exchanges.push(raw);
-				const userId = requestId();
-				if (userId) { sm.appendCustomEntry(CONVERSATION_PROCESS_TYPE, { requestId: userId, mode, message: raw }); sm.flush(); }
-				if (message.role === "assistant") {
-					final = message as AssistantMsgLike;
-					if (agentTurn) {
-						return { persist: false };
-					}
-					if (ws.revision) {
-						if (round >= MAX_ROUNDS && final.content.some((block) => block.type === "toolCall")) void session.abort();
-						return { persist: false };
-					}
-					if (!roundText && textOfAssistant(final)) {
-						roundText = textOfAssistant(final); text += roundText;
-						if (round > 0) loopText += roundText;
-						if (ws.draft) recordSegment(ws, { kind: "text", text: roundText });
-					}
-					const calls = final.content.filter((block) => block.type === "toolCall");
-					if (!errored && final.stopReason !== "aborted") {
-						if (round >= MAX_ROUNDS && calls.length) {
-							// 撤工具后的最后一发仍幻觉调用：停在本次回应，不再执行或续轮。
-							void session.abort();
-						} else if (!calls.length) {
-							if (ws.draft && !ws.sealed && ws.mode === "write") {
-								const continuation = textOfAssistant(final);
-								if (continuation) {
-									runWriteTool(ws, wsDeps, "draft_append", { content: continuation }, "capture");
-									tailStart = loopText.length;
-								}
-								if (!ws.explicitWrites) runWriteTool(ws, wsDeps, "draft_seal", {}, true);
-							}
-							if (!ws.draft.trim() && text.trim() && ws.mode === "write") {
-								const result = runWriteTool(ws, wsDeps, "draft_write", { content: text }, true);
-								ws.strayText = "";
-								ev.onActivity?.(result.ok ? t("直出正文已代收为 draft_write") : t("直出正文代收失败"));
+				return custom.trim();
+			}
+			const targetSkeleton = shippedSlotPrompt("SYSTEM.md", getUiLocale()).trim();
+			const fromDisk = readLocalizedGlobalSlot(systemPromptPath(), "SYSTEM.md", {
+		fallbackToShipped: true,
+		fallbackOnEmpty: true,
+	}).trim();
+			if (fromDisk) return fromDisk;
+			const baseFromSession = (sessionAny._baseSystemPrompt ?? sessionAny.systemPrompt ?? "").trim();
+			if (baseFromSession) {
+				if (targetSkeleton && isShippedSlotDefault("SYSTEM.md", baseFromSession)) return targetSkeleton;
+				return baseFromSession;
+			}
+			return targetSkeleton;
+		};
+
+		const defaultNativeDir = standaloneAgentTurn
+			? globalWorkspaceDir(cwd)
+			: (chatDir ?? resolveCardSpace(cwd, config.card)?.dir);
+
+		const cacheKey = `${sm.getSessionId()}:${mode}`;
+		let readCache = this.#readCache.get(cacheKey);
+		if (!readCache) {
+			readCache = new ReadFingerprintCache(2);
+			this.#readCache.set(cacheKey, readCache);
+		}
+		readCache.beginTurn();
+
+		const appendTurnAborted = (rec: { requestId: string; executedTools: string[]; hadPartialText: boolean; timestamp: number }) => {
+			sm.appendCustomEntry(KERNEL_TURN_ABORTED_TYPE, rec);
+			sm.flush();
+		};
+		const prevAborted = hasPrevTurnAborted(sm.getBranch() as BranchEntryLike[], ws.userId);
+		const thinkingLevel = this.#deps.getThinking?.() ?? "off";
+		const rawStreamFn = sessionAny.agent?.streamFunction ?? this.#deps.sideStreamFn;
+
+		const summarizeLiveToolResult = (res: unknown): string => summarizeToolResultDetail(res, 220);
+
+		const formatRetryDetail = (attempt: number, maxAttempts: number, errMsg: string): string => {
+			const rawReason = typeof errMsg === "string" ? errMsg.replace(/\s+/g, " ").trim() : "";
+			const briefReason = rawReason.length > 140 ? `${rawReason.slice(0, 140)}…` : rawReason;
+			return briefReason
+				? t("模型请求失败（{reason}），自动重试 {attempt}/{max}…", { reason: briefReason, attempt, max: maxAttempts })
+				: t("模型请求失败，自动重试 {attempt}/{max}…", { attempt, max: maxAttempts });
+		};
+
+		const baseSysRaw = resolveBaseSystemSkeleton();
+		const baseSys = renderForModel(baseSysRaw).trim();
+		const customGlobalRules = readCustomGlobalRulesForMode(agentTurn ? "agent" : "roleplay", baseSysRaw);
+		const writerRules = readWriterRulesForMode(agentTurn ? "agent" : "roleplay");
+		const turnShieldSeed = (Math.floor(Math.random() * 0x7fffffff) + 1) >>> 0;
+
+		// ---------------- 单一统一 Agent 主循环（写作与扮演 100% 共享同一套内核、沙箱、记忆与工具） ----------------
+		const piNativeNames = nativeNames.filter((n) => PI_NATIVE_TOOL_NAMES.has(n));
+		if (piNativeNames.length > 0) session.setActiveToolsByName(piNativeNames);
+		const liveNativeTools = piNativeNames.length > 0 ? (sessionAny.agent?.state?.tools ?? []) : [];
+		const nativeToolNameSet = new Set(nativeNames);
+
+		const kernelTools: KernelToolDef[] = buildNativeCodingKernelTools({
+			cwd,
+			defaultDir: defaultNativeDir ?? undefined,
+			allowedNames: nativeNames,
+			sessionTools: liveNativeTools,
+		});
+		const seenToolNames = new Set(kernelTools.map((t) => t.name));
+
+		for (const ct of unifiedTools) {
+			if (seenToolNames.has(ct.name)) continue;
+			seenToolNames.add(ct.name);
+			if (ct.name === CARRIER_TOOL_NAME) {
+				kernelTools.push(createCarrierKernelTool());
+				continue;
+			}
+			if (ct.name === STORY_COMPOSE_TOOL_NAME && storyDir) {
+				const activeStoryDir = storyDir;
+				const activeWorkspaceDir = defaultNativeDir ?? chatDir ?? cwd;
+				kernelTools.push({
+					name: ct.name,
+					description: ct.description,
+					parameters: ct.parameters,
+					access: "write",
+					execute: async (_id, input, signal): Promise<KernelToolResult> => {
+						let writerModel = model;
+						let writerAuth: { apiKey?: string; headers?: Record<string, string | null> } = { apiKey, headers };
+						let writerThinking = thinkingLevel;
+						let writerLabel: string | undefined;
+						const customWriter = this.#deps.getWriterEntry?.();
+						if (customWriter) {
+							try {
+								writerAuth = await this.#deps.getAuth(customWriter.model);
+								writerModel = customWriter.model;
+								writerThinking = customWriter.thinking ?? "off";
+								writerLabel = customWriter.label ?? customWriter.model.id;
+							} catch (err) {
+								console.error(
+									`[stage-writer] 执笔模型 ${customWriter.model.provider}/${customWriter.model.id} 鉴权失败，回落跟随主模型：${err instanceof Error ? err.message : String(err)}`,
+								);
 							}
 						}
-					}
-				}
-				// Raw exchanges are durable in the shared tree. pi's temporary copy is
-				// discarded; each mode rebuilds its own view of that same tree.
-				return { persist: false };
-			},
-			toolCall: async (name, input) => {
-				blog("tool_call", `${name}: ${JSON.stringify(input)}`);
-				let blockReason = name === CARRIER_TOOL_NAME
-					? undefined
-					: !hooks.toolNames.includes(name)
-						? (getUiLocale() === "en" ? "This tool is not available in the current session mode." : "此工具在当前会话模式不可用。")
-						: agentTurn
-							? undefined
-							: workspaceToolBlock(
-									ws,
-									name,
-									tools.find((t) => t.name === name)?.mode ??
-										(NATIVE_TOOL_ACCESS[name as keyof typeof NATIVE_TOOL_ACCESS] === "read" ? "read" : undefined),
+						const res = await runChapterWriter({
+							input,
+							storyDir: activeStoryDir,
+							workspaceDir: activeWorkspaceDir,
+							model: writerModel,
+							...(writerLabel ? { writerLabel } : {}),
+							auth: writerAuth,
+							thinkingLevel: writerThinking,
+							rawStreamFn,
+							relayPolicy: config.relayPolicy,
+							turnShieldSeed,
+							...(effectiveSamplers ? { samplers: effectiveSamplers } : {}),
+							card,
+							constantLore: sharedConstantLore,
+							userRules,
+							...(customGlobalRules ? { customGlobalRules } : {}),
+							...(writerRules ? { writerRules } : {}),
+							macro: { charName: card.name, userName: effectiveMacroUserName },
+							...(config.userPersona?.trim() ? { userPersona: config.userPersona } : {}),
+							...(materials.explicitPersona ? { explicitPersona: materials.explicitPersona } : {}),
+							state,
+							rosterIndex: agentRosterIndex,
+							summary,
+							branch: sm.getBranch() as BranchEntryLike[],
+							lastUserText,
+							getSkill: readDeps.getSkill ? (name, file) => readDeps.getSkill?.(name, file) : undefined,
+							onActivity: (detail) => ev.onActivity?.(detail),
+							onRecoveryActivity: (detail) =>
+								recordRelayRecovery("composer", `${writerModel.provider ? `${writerModel.provider}/` : ""}${writerModel.id}`, detail),
+							signal,
+						});
+						return {
+							content: [{ type: "text", text: res.text }],
+							...(res.isError ? { isError: true } : {}),
+							...(res.writtenPath ? { details: { path: res.writtenPath, chars: res.chars, bytes: res.bytes } } : {}),
+						};
+					},
+				});
+				continue;
+			}
+			if (ct.name === STAGE_PERFORM_TOOL_NAME && isRoleplay) {
+				const activeWorkspaceDir = defaultNativeDir ?? materials.workspaceDir ?? chatDir ?? cwd;
+				kernelTools.push({
+					name: ct.name,
+					description: ct.description,
+					parameters: ct.parameters,
+					access: "write",
+					execute: async (_id, input, signal): Promise<KernelToolResult> => {
+						// 保留主循环步骤一/二/三的幕后备忘（非 draft 轨），由 stage_perform 正式正文以 draft=true 启动正文轨并在前端自动收拢幕后筹备区
+						let firstActorTextChunk = true;
+						let actorModel = model;
+						let actorAuth: { apiKey?: string; headers?: Record<string, string | null> } = { apiKey, headers };
+						let actorThinking = thinkingLevel;
+						let actorLabel: string | undefined;
+						const customActor = this.#deps.getActorEntry?.();
+						if (customActor) {
+							try {
+								actorAuth = await this.#deps.getAuth(customActor.model);
+								actorModel = customActor.model;
+								actorThinking = customActor.thinking ?? "off";
+								actorLabel = customActor.label ?? customActor.model.id;
+							} catch (err) {
+								console.error(
+									`[stage-actor] 演员模型 ${customActor.model.provider}/${customActor.model.id} 鉴权失败，回落跟随主模型：${err instanceof Error ? err.message : String(err)}`,
 								);
-				if (!blockReason && nativeNames.includes(name)) {
-					if (
-						(name === "ls" || name === "find" || name === "grep") &&
-						(input.path === undefined || (typeof input.path === "string" && input.path.trim() === ""))
-					) {
-						const defaultDir = chatDir ?? (chatDir ? cardDirOfChatDir(chatDir) : resolveCardSpace(cwd, config.card)?.dir);
-						if (defaultDir) input.path = defaultDir;
-					}
-					blockReason = await sandboxGate(name, input);
-				}
-				const curCfg = loadStageConfig(cwd);
-				return { toolName: name, lastUserText, creationMode: curCfg.turboMode ? "silent" : curCfg.creationMode, ...(blockReason ? { blockReason } : {}) };
-			},
-			toolResult: (name, content, input) => {
-				const nextContent = filterSandboxToolContent(name, input ?? {}, content, sandboxScope(cwd, config, chatDir ?? undefined));
-				const effective = nextContent ?? content;
-				blog("tool_result", `${name}: ${effective.filter((part) => part.type === "text").map((part) => part.text ?? "").join("")}`);
-				return nextContent;
-			},
-			turnEnd: (withdrawTools) => {
-				if (final?.stopReason === "error") return;
-				if (agentTurn) {
-					attemptSnap = { text, loopText, timelineLen: ws.timeline.length, exchangesLen: exchanges.length, final };
-					return;
-				}
-				const calls = final?.content.filter((block) => block.type === "toolCall") ?? [];
-				if (calls.length && final?.stopReason !== "aborted" && !userStopped && !this.#abort?.signal.aborted) {
-					delete ws.preview;
-					if (!ws.sealed) ws.timeline = ws.timeline.filter((s) => s.kind !== "text" || s.draft);
-					checkpoint(true);
-				}
-				if (!userStopped && !errored && final?.stopReason !== "aborted" && calls.length && round < MAX_ROUNDS) {
-					if (tailStart < 0) {
-						if (roundText.trim()) ev.onStreamClear?.();
-						if (ws.draft.trim()) tailStart = loopText.length;
-					}
-					if (ws.draft.trim()) {
-						ws.strayText = text.slice(0, text.length - loopText.length + (tailStart >= 0 ? tailStart : loopText.length)).trim();
-					}
-				}
-				loopTail = tailStart >= 0 ? loopText.slice(tailStart) : loopText;
-				roundText = "";
-				round++;
-				if (round >= MAX_ROUNDS) withdrawTools();
-				attemptSnap = { text, loopText, timelineLen: ws.timeline.length, exchangesLen: exchanges.length, final };
-			},
-			end: async (willRetry) => {
-				if (willRetry) {
-					const hadUnarchivedRoundText = Boolean(roundText.trim());
-					text = attemptSnap.text;
-					loopText = attemptSnap.loopText;
-					ws.timeline.length = attemptSnap.timelineLen;
-					exchanges.length = attemptSnap.exchangesLen;
-					final = attemptSnap.final;
-					roundText = "";
-					errored = undefined;
-					if (!text && !exchanges.length && !ws.preview?.content) {
-						delete ws.preview;
-						if (hadUnarchivedRoundText) ev.onStreamClear?.();
-					}
-					checkpoint(true);
-					return;
-				}
-				if (finished) return;
-				finished = true;
-				try {
-					endInfo = await finish();
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					ev.onNotify?.("error", t("本拍收尾失败：{msg}", { msg: message }));
-					endInfo = { aborted: this.#abort?.signal.aborted === true, error: message };
-				}
-			},
-			execute: async (name, id, input, signal) => {
-				if (name === CARRIER_TOOL_NAME) {
-					return {
-						content: [
-							{
-								type: "text",
-								text: getUiLocale() === "en"
-									? "The reference material above is already included in this request's tool description; no need to call this tool again — please continue with the current turn."
-									: "上述资料已完整附在当前请求工具说明中，无需重复调用，请继续执行当前轮任务。",
+							}
+						}
+						const res = await runStagePerform({
+							input,
+							workspaceDir: activeWorkspaceDir,
+							model: actorModel,
+							...(actorLabel ? { actorLabel } : {}),
+							auth: actorAuth,
+							thinkingLevel: actorThinking,
+							rawStreamFn,
+							relayPolicy: config.relayPolicy,
+							turnShieldSeed,
+							...(effectiveSamplers ? { samplers: effectiveSamplers } : {}),
+							card,
+							constantLore: sharedConstantLore,
+							userRules,
+							...(customGlobalRules ? { customGlobalRules } : {}),
+							...(writerRules ? { writerRules } : {}),
+							macro: { charName: card.name, userName: effectiveMacroUserName },
+							userPersona: config.userPersona,
+							state,
+							panelIndex,
+							rosterIndex: agentRosterIndex,
+							summary,
+							...(directorNote?.trim() ? { directorNote } : {}),
+							lastUserText,
+							prevBeats: rpPrevBeats,
+							branch: sm.getBranch() as BranchEntryLike[],
+							...(regenExcludeAbs.size > 0 ? { excludeAbsFiles: regenExcludeAbs } : {}),
+							getSkill: readDeps.getSkill ? (name, file) => readDeps.getSkill?.(name, file) : undefined,
+							onTextDelta: (delta) => {
+								const reset = firstActorTextChunk;
+								firstActorTextChunk = false;
+								recordSegment(ws, { kind: "text", text: delta, draft: true, ...(reset ? { reset: true } : {}) });
+								ev.onDelta?.("text", delta, true, reset);
 							},
-						],
-					};
-				}
-				if (agentTurn) {
-					return this.#executeCollaboratorTool(
+							onThinkingDelta: (delta) => {
+								recordSegment(ws, { kind: "thinking", text: delta });
+								ev.onDelta?.("thinking", delta);
+							},
+							onStreamReset: () => {
+								firstActorTextChunk = true;
+								clearDraftSegments(ws);
+								ev.onDraftResync?.([]);
+							},
+							onActivity: (detail) => ev.onActivity?.(detail),
+							onRecoveryActivity: (detail) =>
+								recordRelayRecovery("composer", `${actorModel.provider ? `${actorModel.provider}/` : ""}${actorModel.id}`, detail),
+							signal,
+						});
+						if (res.aborted) {
+							userStopped = true;
+							actorAbortedPartial = true;
+							if (res.prose?.trim()) actorDeliveredProse = res.prose.trim();
+							actorDeliveredFinalMsg = res.finalMessage ?? null;
+							return {
+								content: [{ type: "text", text: res.text }],
+								isError: true,
+								concludesTurn: true,
+								...(res.abortReason ? { details: { abortReason: res.abortReason } } : {}),
+							};
+						}
+						if (res.isError || !res.prose?.trim()) {
+							return {
+								content: [{ type: "text", text: res.text }],
+								isError: true,
+							};
+						}
+						actorDeliveredProse = res.prose.trim();
+						actorDeliveredFinalMsg = res.finalMessage ?? null;
+						return {
+							content: [{ type: "text", text: res.text }],
+							concludesTurn: true,
+						};
+					},
+				});
+				continue;
+			}
+			const access = ct.name === "ask" ? "interactive" : ct.mode === "read" ? "read" : "write";
+			kernelTools.push({
+				name: ct.name,
+				description: ct.description,
+				parameters: ct.parameters,
+				access,
+				execute: async (id, input, signal): Promise<KernelToolResult> => {
+					const res = await this.#executeCollaboratorTool(
 						{
 							language: config.language,
 							readDeps,
 							readNames,
 							mcpNames,
-							mediaNames,
 							cardDeps,
-							allowScreenshot: true,
-							modeLabel: "agent",
+							allowScreenshot: !standaloneAgentTurn && Boolean(this.#deps.screenshot),
+							modeLabel: mode,
+							source: "stage",
 							onActivity: (d) => ev.onActivity?.(d),
-							onAskStop: () => { userStopped = true; void session.abort(); },
-							onMedia: (m) => agentMedia.push(m),
+							onAskStop: () => { userStopped = true; this.#abort?.abort("ask:user-stop"); },
 						},
-						name,
+						ct.name,
 						id,
 						input,
 						signal,
 					);
-				}
-				if (name === "ask" && roundText.trim() && ws.mode === "write") {
-					runWriteTool(ws, wsDeps, ws.draft ? "draft_append" : "draft_write", { content: roundText, version: ws.version }, "capture");
-					tailStart = loopText.length; roundText = "";
-				}
-				const result = await this.#executeTool({
-					ws, wsDeps, previousDraft, language: config.language, readDeps, readNames, mcpNames, mediaNames, ev,
-					stop: () => { userStopped = true; void session.abort(); },
-				}, name, id, input, signal);
-				delete ws.preview;
-				checkpoint(true);
-				if (ws.revision && ws.restorePending) {
-					try {
-						this.#publishDraftRestore(ws, draftStore);
-						ev.onReplyRevised?.(ws.revision.targetId);
-					} catch (error) {
-						return { content: [{ type: "text", text: `修订稿已保存，回复同步待恢复：${error instanceof Error ? error.message : String(error)}` }], isError: true };
-					}
-				}
-				return result;
-			},
-		};
-		const agentHolder = session as unknown as { agent?: { streamFunction?: StageStreamFn } };
-		const origStreamFn = agentHolder.agent?.streamFunction;
-		const wrappedRelay = Boolean(agentHolder.agent && origStreamFn);
-		if (wrappedRelay && agentHolder.agent && origStreamFn) {
-			agentHolder.agent.streamFunction = wrapRelayStreamFn(origStreamFn, {
-				policy: config.relayPolicy,
-				presetMeta: agentTurn ? undefined : presetRelayMeta,
-				hasActivePreset: agentTurn ? false : Boolean(materials.presetDoc),
-				isAgentTurn: agentTurn,
-				turnShieldSeed,
-				setAttemptOverlay: (overlay) => {
-					attemptRelayOverlay = overlay;
+					return {
+						content: normalizeKernelContent(res.content),
+						...(res.details !== undefined ? { details: res.details } : {}),
+						...(res.isError ? { isError: true } : {}),
+						...(res.terminate ? { concludesTurn: true } : {}),
+					};
 				},
-				onRecoveryActivity: (detail) => ev.onActivity?.(detail),
 			});
 		}
-		const release = connection.activate(hooks, tools);
+
+		const extraFragments: PromptFragment[] = this.#deps.getPromptFragments
+			? await this.#deps.getPromptFragments({
+					materials,
+					state,
+					lastUserText,
+					history,
+				})
+			: [];
+		const sysFragTexts = extraFragments
+			.filter((f) => f.placement === "system" && f.text.trim())
+			.map((f) => f.text.trim());
+		const depthFrags = extraFragments
+			.filter((f) => f.placement === "depth" && f.text.trim())
+			.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+		const afterFrags = extraFragments
+			.filter((f) => f.placement === "after" && f.role !== "assistant" && f.text.trim())
+			.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+		const fullAgentSystemPrompt = [...sysFragTexts, baseSys, agentPrompt].filter(Boolean).join("\n\n");
+		const sandboxAndGatePlugin = createSandboxAndGatePlugin({
+			nativeToolNames: nativeToolNameSet,
+			defaultNativeDir: defaultNativeDir ?? undefined,
+			sandboxScope: turnSandboxScope,
+			sandboxGate,
+		});
+
+		// 主循环稳健采样统一：有工作区的写作与扮演主循环均不吃创作预设激进采样，各自模式预设采样仅留给动笔那一跳（story_compose / stage_perform）独享；
+		// 无工作区独立会话无 story_compose 出口，沿用全局默认写作预设采样。
+		const relay = createKernelRelayTransport({
+			rawStreamFn,
+			model,
+			policy: config.relayPolicy,
+			isAgentTurn: true,
+			turnShieldSeed,
+			...(standaloneAgentTurn && effectiveSamplers ? { samplers: effectiveSamplers } : {}),
+			currentTurnUserText: lastUserText,
+			onRecoveryActivity: (detail) =>
+				recordRelayRecovery("main", `${model.provider ? `${model.provider}/` : ""}${model.id}`, detail),
+		});
+
+		const turnIdVal = requestId() ?? sm.getSessionId();
+		const delayGuardEnabled = isRoleplay ? config.rpDelayGuard !== false : config.novelDelayGuard !== false;
+		const delayGuardPlugins =
+			!standaloneAgentTurn && storyDir && defaultNativeDir && delayGuardEnabled
+				? [
+						createNovelDelayGuardPlugin({
+							mode: isRoleplay ? "roleplay" : "writing",
+							storyDir,
+							memoryDir: join(defaultNativeDir, "memory"),
+							defaultDir: defaultNativeDir,
+							guardSkillNames,
+							preloadedSkills: extractActiveLoadedSkillsFromBranch(
+								sm.getBranch() as BranchEntryLike[],
+								{ toolDescPackActive: config.relayPolicy?.contextPackMode === "tool-desc" },
+							),
+							userText: lastUserText,
+						}),
+					]
+				: [];
+
 		try {
-			await session.prompt(userText ?? lastUserText, { expandPromptTemplates: false, reuseUserMessage: userText === null });
-			if (!finished) {
-				await hooks.end(false);
-			}
-			if (!finished || !endInfo) throw new Error("pi 未完成本拍的 RP 收尾。");
-			return endInfo;
+			const kernelOutcome = await runLiyuanKernelTurn({
+				turnId: turnIdVal,
+				userText: lastUserText,
+				systemPrompt: fullAgentSystemPrompt,
+				model,
+				auth: { apiKey, headers },
+				thinkingLevel,
+				streamFn: relay.streamFn,
+				tools: kernelTools,
+				plugins: [
+					sandboxAndGatePlugin,
+					...delayGuardPlugins,
+					createRepeatGuardPlugin({
+						readCache,
+						getResourceStamp: createWorkspaceResourceStamp({
+							cwd,
+							defaultDir: defaultNativeDir ?? undefined,
+							workspaceDir: materials.workspaceDir,
+							extraStamp: (call) => {
+								if (call.name === "skill_read") return `turn:${turnIdVal}`;
+								if (call.name === "world_state_get") return `state:${sm.getLeafId() ?? ""}`;
+								return undefined;
+							},
+						}),
+					}),
+					createAbortRecoveryPlugin({ appendTurnAborted }),
+					createReadBudgetPlugin({ maxConsecutiveReadSteps: 10 }),
+				],
+				prevTurnAborted: prevAborted,
+				limits: resolveKernelRetryLimits(sessionAny.settingsManager, { maxTotalSteps: 50 }),
+				deriveHistory: () => {
+					const h = agentHistory(sm.getBranch() as BranchEntryLike[], { excludeLegacyAuthoring: isRoleplay });
+					prependToLastUser(h, frozenAgentStateBlock);
+					if (depthFrags.length > 0) {
+						for (const frag of depthFrags) {
+							const d = Math.max(0, Math.trunc(frag.depth ?? 0));
+							let insertAt = Math.max(0, h.length - d);
+							// 不插断 assistant(toolCall) → toolResult 配对链，防止上游协议报 400
+							while (insertAt > 0 && h[insertAt]?.role === "toolResult") {
+								insertAt -= 1;
+							}
+							h.splice(insertAt, 0, {
+								role: frag.role === "assistant" ? "assistant" : "user",
+								content: [{ type: "text", text: frag.text.trim() }],
+								timestamp: 0,
+							});
+						}
+					}
+					if (afterFrags.length > 0) {
+						const tailExtra = afterFrags.map((f) => f.text.trim()).join("\n\n");
+						for (let i = h.length - 1; i >= 0; i--) {
+							if (h[i]!.role !== "user") continue;
+							const cur = contextText(h[i]!.content);
+							h[i] = { ...h[i]!, content: [{ type: "text", text: cur ? `${cur}\n\n${tailExtra}` : tailExtra }] };
+							break;
+						}
+					}
+					return h;
+				},
+				appendProcess: (msg) => {
+					const uid = requestId();
+					if (uid) {
+						sm.appendCustomEntry(CONVERSATION_PROCESS_TYPE, { requestId: uid, mode, message: msg });
+						sm.flush();
+					}
+				},
+				appendAttempt: (rec) => {
+					sm.appendCustomEntry(KERNEL_ATTEMPT_TYPE, rec);
+					sm.flush();
+				},
+				appendTurnAborted,
+				onProviderHeaders: relay.onProviderHeaders,
+				onProviderPayload: relay.onProviderPayload,
+				events: {
+					onDelta: (kind, delta) => {
+						recordSegment(ws, { kind: kind === "thinking" ? "thinking" : "text", text: delta });
+						ev.onDelta?.(kind, delta);
+					},
+					onToolStreamProgress: (name, chars) => {
+						ev.onActivity?.(formatToolStreamProgressDetail(name, chars));
+					},
+					onToolStart: (name, args) => {
+						const detail = formatToolStartDetail(name, args);
+						const change = fileChangeOf(name, args);
+						recordSegment(ws, {
+							kind: "tool",
+							activity: { kind: "tool_start", name, detail, ...(change ? { change } : {}) },
+						});
+						ev.onToolStart?.(name, args);
+					},
+					onToolEnd: (name, res, isErr) => {
+						const det =
+							res && typeof res === "object"
+								? (res as { details?: { askChoice?: unknown; planSteps?: unknown } }).details
+								: undefined;
+						const askChoice = det?.askChoice ?? undefined;
+						const planSteps = Array.isArray(det?.planSteps) ? det.planSteps : undefined;
+						recordSegment(ws, {
+							kind: "tool",
+							activity: {
+								kind: "tool_end",
+								name,
+								detail: summarizeLiveToolResult(res),
+								...(isErr ? { isError: true } : {}),
+								...(askChoice ? { choice: askChoice } : {}),
+								...(planSteps ? { plan: planSteps } : {}),
+							},
+						});
+						ev.onToolEnd?.(name, res, isErr);
+					},
+					onRetryStart: (attempt, maxAttempts, delayMs, errMsg) => {
+						recordSegment(ws, { kind: "tool", activity: { kind: "note", name: "retry", detail: formatRetryDetail(attempt, maxAttempts, errMsg) } });
+						ev.onRetryStart?.(attempt, maxAttempts, delayMs, errMsg);
+					},
+					onActivity: (detail) => {
+						recordSegment(ws, { kind: "tool", activity: { kind: "note", name: "stage", detail } });
+						ev.onActivity?.(detail);
+					},
+				},
+				signal: this.#abort!.signal,
+			});
+
+			final = actorDeliveredFinalMsg ?? kernelOutcome.finalMessage;
+			errored = actorAbortedPartial ? undefined : kernelOutcome.error;
+			exchanges.push(...kernelOutcome.exchanges);
+			if (kernelOutcome.reason.kind === "aborted" || actorAbortedPartial) userStopped = true;
+			return await finish();
 		} finally {
-			if (wrappedRelay && agentHolder.agent && origStreamFn) {
-				agentHolder.agent.streamFunction = origStreamFn;
-			}
-			release();
 			if (agentTurn) await this.#deps.afterAuthoringTurn?.();
+		}
+		} finally {
+			if (!regenCommittedNewStory && regenStashed.length > 0) {
+				restoreStashedFiles(regenStashed);
+			}
 		}
 	}
 
@@ -1951,18 +2484,20 @@ export class StageEngine {
 	 * 正文侧的【前情提要】由检查点自动刷新，不走这个按钮。扮演/工作模式照旧压拍（rp-summary）。
 	 * 流式中拒绝——压缩要改上下文，不能与正在装配的一拍打架。
 	 */
-	async compactNow(): Promise<CompactOutcome> {
+	async compactNow(target: "auto" | "story" | "discussion" = "auto"): Promise<CompactOutcome> {
 		if (this.#busy) return { kind: "skipped", reason: "busy" };
-		const model = this.#deps.getModel();
-		if (!model) return { kind: "failed", error: "尚未配置剧情模型" };
 		this.#busy = true;
 		try {
+			await this.waitForScribe();
+			const model = this.#deps.getModel();
+			if (!model) return { kind: "failed", error: "尚未配置剧情模型" };
 			const { apiKey, headers } = await this.#deps.getAuth(model);
 			const sm = this.#deps.getSession().sessionManager;
-			if (chatModeOfSessionDir(sm.getSessionDir?.()) === "agent") {
+			const isAgent = chatModeOfSessionDir(sm.getSessionDir?.()) === "agent";
+			if (target === "discussion" || (target === "auto" && isAgent)) {
 				return await this.#compactDiscussion(model, { apiKey, headers }, sm, this.#deps.events ?? {}, { force: true });
 			}
-			return await this.#compact(model, { apiKey, headers }, 1, MANUAL_MIN_COMPACT_CHARS);
+			return await this.#compact(model, { apiKey, headers }, 1, MANUAL_MIN_COMPACT_CHARS, undefined, false, undefined, sm, sm.getSessionId(), false);
 		} catch (err) {
 			return { kind: "failed", error: err instanceof Error ? err.message : String(err) };
 		} finally {
@@ -1976,26 +2511,41 @@ export class StageEngine {
 	 */
 	async rescribeNow(): Promise<ScribeRunOutcome> {
 		if (this.#busy) return { kind: "skipped", reason: "busy" };
-		const model = this.#deps.getModel();
-		if (!model) return { kind: "failed", error: "尚未配置剧情模型" };
 		this.#busy = true;
 		try {
+			await this.waitForScribe();
+			const model = this.#deps.getModel();
+			if (!model) return { kind: "failed", error: "尚未配置剧情模型" };
 			const { apiKey, headers } = await this.#deps.getAuth(model);
 			const sm = this.#deps.getSession().sessionManager;
+			if (isGlobalSessionDir(sm.getSessionDir?.())) {
+				return { kind: "skipped", reason: "standalone" };
+			}
 			const ev = this.#deps.events ?? {};
 			const materials = loadStageMaterials(this.#deps.cwd);
 			const branch = sm.getBranch() as BranchEntryLike[];
-			const state = stateFromBranch(branch);
 			const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
+			const state = resolveEffectiveWorldState(chatDir, branch, this.#deps.getStateFile?.(sm.getSessionId()));
 			const isAgent = Boolean(chatDir && chatModeOfSessionDir(sm.getSessionDir?.()) === "agent");
+			const isV3Ws = Boolean(chatDir && isV3WorkspaceDir(chatDir));
 			let userText = "";
 			let assistantText = "";
-			if (isAgent && chatDir) {
+			if ((isAgent || isV3Ws) && chatDir && listStoryFiles(storyDirectory(chatDir)).length > 0) {
 				const files = listStoryFiles(storyDirectory(chatDir));
 				const latest = files[files.length - 1];
 				if (latest) {
 					try {
-						assistantText = readFileSync(join(storyDirectory(chatDir), latest.name), "utf8").trim();
+						const rawStory = readFileSync(join(storyDirectory(chatDir), latest.name), "utf8").trim();
+						if (isAgent) {
+							assistantText = rawStory;
+						} else {
+							const parsed = parseBeatMarkdown(rawStory);
+							userText = parsed.userText ?? "";
+							assistantText = prepareScribeAssistantText(parsed.body, materials.promptRules, {
+								charName: materials.card.name,
+								userName: materials.config.userName,
+							});
+						}
 					} catch {
 						assistantText = "";
 					}
@@ -2046,24 +2596,40 @@ export class StageEngine {
 	async #scribe(o: {
 		model: StageModelLike; auth: { apiKey?: string; headers?: Record<string, string | null> }; materials: StageMaterials;
 		sm: StageSessionManager; ev: StageEvents; state: WorldState; userText: string; assistantText: string;
+		panelData?: Record<string, Record<string, unknown>>;
+		signal?: AbortSignal;
 	}): Promise<ScribeRunOutcome> {
 		const { model, auth, materials, sm, ev, state } = o;
-		// MVU 卡：开演前若树还没建（首拍/老会话），从卡的初值声明懒建——世界书 [initvar] 优先，
+		const expectedSm = sm;
+		const expectedSessionId = sm.getSessionId();
+		const leafBefore = sm.getLeafId();
+		const stillOnTargetLeaf = (): boolean => {
+			if (o.signal?.aborted) return false;
+			const curSm = this.#deps.getSession?.()?.sessionManager;
+			if (curSm !== expectedSm) return false;
+			if (expectedSm.getSessionId() !== expectedSessionId) return false;
+			return expectedSm.getLeafId() === leafBefore;
+		};
+		if (!stillOnTargetLeaf()) return { kind: "stale" };
+
+		// MVU 卡：开演前若树还没建（首拍/老会话），从卡与全部挂载世界书的初值声明懒建——世界书 [initvar] 优先，
 		// 没有就退到卡自带脚本里 Zod schema 的 prefault（见 seedMvuIfNeeded）。规则喂给场记当参考。
+		const scribeBook = materials.allLoreEntries ?? materials.card.book;
 		const seededState = seedMvuIfNeeded(
 			state,
-			materials.card.book,
+			scribeBook,
 			materials.config.userName,
 			materials.card.name,
 			materials.cardAuthorScripts,
 		) as WorldState;
-		const mvuRules = seededState.mvu ? findMvuRules(materials.card.book) : undefined;
+		const mvuRules = seededState.mvu ? findMvuRules(scribeBook) : undefined;
 		/**
 		 * 本拍新声明的面板数据并进账本，赶在场记之前——这样场记这一拍就能看见新面板的树、
 		 * 顺手把它推到本拍剧情的状态。**已有的树不覆盖**：agent 重写外观时可能连 data 一起再给
 		 * 一遍（那是它写模板时的初值），拿它盖掉推进过的值就等于每次重画都把面板打回开局。
 		 */
-		const declared = Object.entries(this.#pendingPanelData);
+		const panelSource = o.panelData ?? {};
+		const declared = Object.entries(panelSource);
 		const scribeState = declared.length
 			? {
 					...seededState,
@@ -2073,13 +2639,30 @@ export class StageEngine {
 					),
 				}
 			: seededState;
+		let leafCheckCount = 0;
+		const scribeChatDir = chatDirOfSessionDir(expectedSm.getSessionDir?.());
+		const isV3Scribe = Boolean(scribeChatDir && isV3WorkspaceDir(scribeChatDir));
+		const isAgentScribe = chatModeOfSessionDir(expectedSm.getSessionDir?.()) === "agent";
 		const r = await runScribeTurn(
 			{
 				// 不传硬编码上限，优先遵循连接配置中模型条目的 maxTokens（未配则回落 8192），避免思考模型或长账本被 2048 截断
-				sideText: (sp, ut) => this.#sideText(model, sp, ut, auth, undefined, "scribe"),
-				appendStateEntry: (s) => sm.appendCustomEntry(STATE_ENTRY_TYPE, s),
-				getLeafId: () => sm.getLeafId(),
-				stateFile: this.#deps.getStateFile?.(sm.getSessionId()),
+				sideText: (sp, ut) => this.#sideText(model, sp, ut, auth, undefined, "scribe", "off", o.signal),
+				appendStateEntry: (s) => {
+					if (isV3Scribe && scribeChatDir) {
+						writeWorkspaceState(scribeChatDir, s);
+						// 扮演轨道仍落 rp-state 作为分支回退锚点；写作轨道不再向私有讨论树写冗余 rp-state
+						if (!isAgentScribe) expectedSm.appendCustomEntry(STATE_ENTRY_TYPE, s);
+						return;
+					}
+					expectedSm.appendCustomEntry(STATE_ENTRY_TYPE, s);
+				},
+				// 首次读取返回 leafBefore；调用完 sideText 后复核三重守卫（sm/sessionId/leafId/abort），任一失配返回哨兵判 stale
+				getLeafId: () => {
+					leafCheckCount += 1;
+					if (leafCheckCount === 1) return leafBefore;
+					return stillOnTargetLeaf() ? expectedSm.getLeafId() : "__STALE_SESSION__";
+				},
+				stateFile: isV3Scribe ? undefined : this.#deps.getStateFile?.(expectedSessionId),
 				onActivity: (d) => ev.onActivity?.(d),
 			},
 			{
@@ -2091,47 +2674,184 @@ export class StageEngine {
 				mvuRules,
 			},
 		);
+		if (o.signal?.aborted) {
+			return { kind: "stale" };
+		}
 		if (r.kind === "failed") {
 			console.error(`[stage-scribe] 记账跳过：${r.error}`);
 			ev.onActivity?.(t("记账跳过：{error}", { error: r.error.length > 120 ? `${r.error.slice(0, 120)}…` : r.error }));
 		}
 		/**
-		 * 场记这拍没落账（无变化/解析失败/切了分支），新声明的面板数据就没人写下来——
-		 * 而 panel_write 不会再调一次，那棵树会永久丢失、面板永远显示不出值。所以补一笔。
-		 * r.kind === "applied" 时不必补：scribeState 已经带着声明进去、随账本一起落了。
+		 * 场记这拍没落账（无变化/解析失败），且仍在原分支原叶上时，把新声明的面板初始数据补落一笔；
+		 * 若期间已切换分支/会话或被取消（r.kind === "stale" 或 !stillOnTargetLeaf()），绝不污染新分支。
 		 */
-		if (declared.length && r.kind !== "applied") {
+		if (declared.length && r.kind !== "applied" && r.kind !== "stale" && stillOnTargetLeaf()) {
 			try {
-				sm.appendCustomEntry(STATE_ENTRY_TYPE, scribeState);
-				const f = this.#deps.getStateFile?.(sm.getSessionId());
-				if (f) saveState(f, scribeState);
+				if (isV3Scribe && scribeChatDir) {
+					writeWorkspaceState(scribeChatDir, scribeState);
+					if (!isAgentScribe) expectedSm.appendCustomEntry(STATE_ENTRY_TYPE, scribeState);
+				} else {
+					expectedSm.appendCustomEntry(STATE_ENTRY_TYPE, scribeState);
+					const f = this.#deps.getStateFile?.(expectedSessionId);
+					if (f) saveState(f, scribeState);
+				}
 			} catch {
 				// 补写失败只是这拍面板没值，不影响正文
 			}
 		}
-		sm.flush();
+		if (this.#deps.getSession?.()?.sessionManager === expectedSm && expectedSm.getSessionId() === expectedSessionId) {
+			expectedSm.flush();
+		}
 		return r;
 	}
 
 	/**
-	 * agent 模式的旁路链挂在检查点上（docs/PLAN-AGENT-CODING.md §七）：场记只对新增文件跑（一文件一遍，账本随新章推进）；
-	 * 修改/改名/删除不触发；然后按文件、按字数到期压缩前情。世界线钉档不在 agent 模式里。
-	 * 用户中途停止时旁路调用会因 abort 信号立即失败——只记日志。
+	 * 双模式统一的异步后台尾链调度：回合结束即刻解锁前端，随后在后台串行执行
+	 * 场记记账（按新增章或本拍正文）→ 正文前情压缩 → 讨论层压缩；
+	 * 独立 AbortController + 三重会话守卫防竞态，下一轮开跑或切会话/回退前由 waitForScribe/cancelScribe 收口。
 	 */
-	async #afterCheckpoint(o: {
-		model: StageModelLike; auth: { apiKey?: string; headers?: Record<string, string | null> }; materials: StageMaterials;
-		sm: StageSessionManager; ev: StageEvents; added: Array<{ name: string; text: string }>; aborted: boolean; storyDir: string;
-	}): Promise<void> {
-		const { model, auth, materials, sm, ev } = o;
-		for (const { text } of o.added) {
-			const state = stateFromBranch(sm.getBranch() as BranchEntryLike[]);
-			await this.#scribe({ model, auth, materials, sm, ev, state, userText: "", assistantText: text });
-			this.#pendingPanelData = {};
-		}
-		this.#pendingSave = null;
-		// 前情压缩按文件：保留按文件名序最后 N 个（N 复用 compactEveryNTurns，<=0 关闭），其余未覆盖的攒够字数就压。
-		const keep = materials.config.compactEveryNTurns ?? 30;
-		if (!o.aborted && keep > 0) await this.#compact(model, auth, keep, undefined, keep);
+	#schedulePostTurnTail(o: {
+		mode: "agent" | "roleplay";
+		model: StageModelLike;
+		auth: { apiKey?: string; headers?: Record<string, string | null> };
+		materials: StageMaterials;
+		sm: StageSessionManager;
+		ev: StageEvents;
+		scribeItems: ReadonlyArray<{ userText: string; assistantText: string; state?: WorldState }>;
+		frontAddonItems?: ReadonlyArray<{ entryId?: string; storyFile?: string; userText: string; assistantText: string }>;
+		runStoryCompact: boolean;
+	}): void {
+		const { mode, model, auth, materials, sm: expectedSm, ev, scribeItems, frontAddonItems = [], runStoryCompact } = o;
+		const expectedSessionId = expectedSm.getSessionId();
+		const scribeAbort = new AbortController();
+		const isSameSession = (): boolean =>
+			!scribeAbort.signal.aborted &&
+			this.#deps.getSession?.()?.sessionManager === expectedSm &&
+			expectedSm.getSessionId() === expectedSessionId;
+
+		const job: { promise: Promise<void>; abort: AbortController; sessionId: string } = {
+			abort: scribeAbort,
+			sessionId: expectedSessionId,
+			promise: Promise.resolve(),
+		};
+		let resolveReady!: () => void;
+		const ready = new Promise<void>((r) => {
+			resolveReady = r;
+		});
+		const chatDir = chatDirOfSessionDir(expectedSm.getSessionDir?.());
+
+		job.promise = (async () => {
+			await ready;
+			try {
+				if (!isSameSession()) return;
+				for (const item of scribeItems) {
+					if (!isSameSession()) return;
+					const itemState =
+						item.state ??
+						resolveEffectiveWorldState(
+							chatDir,
+							expectedSm.getBranch() as BranchEntryLike[],
+							this.#deps.getStateFile?.(expectedSessionId),
+						);
+					await this.#scribe({
+						model,
+						auth,
+						materials,
+						sm: expectedSm,
+						ev,
+						state: itemState,
+						userText: item.userText,
+						assistantText: item.assistantText,
+						signal: scribeAbort.signal,
+					});
+				}
+				if (
+					frontAddonItems.length > 0 &&
+					isSameSession() &&
+					materials.config.cardFrontSidecar !== false &&
+					materials.cardDisplayRules.length > 0 &&
+					isSkinEnabled(materials.config, materials.config.card)
+				) {
+					const greetings = [
+						materials.card.firstMes,
+						...(materials.card.alternateGreetings ?? []),
+					].filter((g): g is string => typeof g === "string" && g.trim().length > 0);
+					for (const item of frontAddonItems) {
+						if (!isSameSession()) return;
+						const leafBefore = expectedSm.getLeafId();
+						let leafChecks = 0;
+						const latestState = resolveEffectiveWorldState(
+							chatDir,
+							expectedSm.getBranch() as BranchEntryLike[],
+							this.#deps.getStateFile?.(expectedSessionId),
+						);
+						const prevAddons = extractBranchFrontAddons(
+							expectedSm.getBranch() as Array<{ type?: string; customType?: string; data?: unknown }>,
+						);
+						const out = await runCardFrontAddonTurn(
+							{
+								sideText: (sp, ut) => this.#sideText(model, sp, ut, auth, undefined, "front", "off", scribeAbort.signal),
+								appendAddonEntry: (rec) => {
+									expectedSm.appendCustomEntry(FRONT_ADDON_ENTRY_TYPE, rec);
+									expectedSm.flush();
+								},
+								getLeafId: () => {
+									leafChecks += 1;
+									if (leafChecks === 1) return leafBefore;
+									return isSameSession() && expectedSm.getLeafId() === leafBefore
+										? expectedSm.getLeafId()
+										: "__STALE_SESSION__";
+								},
+								onActivity: (d) => ev.onActivity?.(d),
+							},
+							{
+								...(item.entryId ? { entryId: item.entryId } : {}),
+								...(item.storyFile ? { storyFile: item.storyFile } : {}),
+								rules: materials.cardDisplayRules,
+								greetings,
+								allLoreEntries: materials.allLoreEntries,
+								card: materials.card,
+								previousAddon: prevAddons.latest?.addon,
+								state: latestState,
+								userText: item.userText,
+								assistantText: item.assistantText,
+								macros: { charName: materials.card.name, userName: materials.config.userName },
+							},
+						);
+						if (out.kind === "applied" && isSameSession()) {
+							ev.onFrontAddonUpdated?.(out.record);
+						} else if (out.kind === "failed") {
+							console.error(`[stage-front] 卡前端旁路跳过：${out.error}`);
+						}
+					}
+				}
+				if (runStoryCompact && isSameSession()) {
+					const keep = materials.config.compactEveryNTurns ?? 30;
+					if (mode === "agent") {
+						if (keep > 0) {
+							await this.#compact(model, auth, keep, undefined, keep, undefined, scribeAbort.signal, expectedSm, expectedSessionId);
+						}
+					} else {
+						await this.#compact(model, auth, keep, undefined, undefined, undefined, scribeAbort.signal, expectedSm, expectedSessionId, true);
+					}
+				}
+				if (isSameSession()) {
+					await this.#compactDiscussion(model, auth, expectedSm, ev, {
+						signal: scribeAbort.signal,
+					});
+				}
+			} catch (err) {
+				if (!scribeAbort.signal.aborted) {
+					console.error(`[stage] ${mode === "agent" ? "写作" : "扮演"}模式后台尾链异常`, err);
+				}
+			} finally {
+				if (this.#pendingScribe === job) {
+					this.#pendingScribe = null;
+				}
+			}
+		})();
+		this.#pendingScribe = job;
+		this.#deferredPostTurn = resolveReady;
 	}
 
 	/**
@@ -2139,55 +2859,38 @@ export class StageEngine {
 	 * 落 liyuan-discussion-summary 条目，agentHistory 从 firstKeptEntryId 起回放。叶守卫同前情压缩。
 	 * force = 手动 /compact：不等阈值，有可压轮次就压（仍守最近一轮原文）。
 	 */
-	async #compactDiscussion(model: StageModelLike, auth: { apiKey?: string; headers?: Record<string, string | null> }, sm: StageSessionManager, ev: StageEvents, opts?: { force?: boolean }): Promise<CompactOutcome> {
-		const contextWindow = typeof model.contextWindow === "number" ? model.contextWindow : 0;
-		if (!(contextWindow > 0)) return { kind: "skipped", reason: "no-window" };
-		try {
-			const branch = sm.getBranch() as BranchEntryLike[];
-			const plan = planDiscussionCompaction(branch, {
-				contextWindow,
-				...(opts?.force ? { force: true, minCoveredTokens: MANUAL_MIN_DISCUSSION_TOKENS } : {}),
-			});
-			if (!plan) return { kind: "skipped", reason: opts?.force ? "nothing-to-compact" : "not-due" };
-			const leafBefore = sm.getLeafId();
-			const startDetail = t("正在压缩讨论（{turns} 轮 · 约 {tokens} token）…", { turns: plan.turns, tokens: plan.tokensBefore });
-			ev.onActivity?.(startDetail);
-			ev.onCompaction?.({ state: "start", kind: "discussion", detail: startDetail });
-			const prompt = buildDiscussionSummaryPrompt({ conversationText: plan.conversationText, ...(plan.previousSummary ? { previousSummary: plan.previousSummary } : {}) });
-			const resp = await this.#sideText(model, prompt.systemPrompt, prompt.userText, auth, undefined, "compact");
-			if (typeof resp !== "string" || !resp.trim()) {
-				const error = typeof resp === "string" ? t("摘要为空") : resp.error;
-				console.error(`[stage-discussion] 压缩跳过：${error}`);
-				ev.onCompaction?.({ state: "end", kind: "discussion", ok: false, detail: t("讨论压缩失败：{error}", { error }) });
-				return { kind: "failed", error };
-			}
-			if (sm.getLeafId() !== leafBefore) {
-				const staleMsg = t("讨论压缩已丢弃（期间切换了分支）");
-				ev.onActivity?.(staleMsg);
-				ev.onCompaction?.({ state: "end", kind: "discussion", ok: false, detail: staleMsg });
-				return { kind: "stale" };
-			}
-			const summary = resp.trim();
-			sm.appendCustomEntry(DISCUSSION_SUMMARY_TYPE, { summary, firstKeptEntryId: plan.firstKeptEntryId, tokensBefore: plan.tokensBefore, turns: plan.turns, chars: plan.conversationText.length });
-			sm.flush();
-			// 指示器折算：压缩前/后的估算份额 × 最近一次真实占用 = 压缩后的上下文占用。
-			// 压缩改的是回放，不改 pi 的消息列表——不算这一笔，右下角的数字会一直停在压缩前。
-			const after = sm.getBranch() as BranchEntryLike[];
-			const estAfter = discussionTokens(after);
-			const real = livePromptTokens(after);
-			if (real && plan.estimatedTokens > 0 && estAfter < plan.estimatedTokens) {
-				this.#ctxOverride = { sessionId: sm.getSessionId(), tokens: Math.max(1, Math.round(real * (estAfter / plan.estimatedTokens))) };
-			}
-			const doneDetail = t("讨论已压缩：{turns} 轮 → 摘要 {summaryChars} 字", { turns: plan.turns, summaryChars: summary.length });
-			ev.onActivity?.(doneDetail);
-			ev.onCompaction?.({ state: "end", kind: "discussion", ok: true, detail: doneDetail });
-			return { kind: "compacted", summary, turns: plan.turns, chars: plan.conversationText.length };
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			console.error(`[stage-discussion] 压缩异常：${msg}`);
-			ev.onCompaction?.({ state: "end", kind: "discussion", ok: false, detail: t("讨论压缩异常：{msg}", { msg }) });
-			return { kind: "failed", error: msg };
+	async #compactDiscussion(
+		model: StageModelLike,
+		auth: { apiKey?: string; headers?: Record<string, string | null> },
+		sm: StageSessionManager,
+		ev: StageEvents,
+		opts?: { force?: boolean; signal?: AbortSignal },
+	): Promise<CompactOutcome> {
+		if (opts?.signal?.aborted) return { kind: "stale" };
+		let contextWindow = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+		// tool-desc 打包模式下钳制有效压缩阈值至 120k，防止 1M 窗口模型长期不压缩撞 180k 载体硬顶静默截断
+		const relayPackMode = loadStageConfig(this.#deps.cwd).relayPolicy?.contextPackMode;
+		if (relayPackMode === "tool-desc" && (contextWindow === 0 || contextWindow > TOOL_DESC_EFFECTIVE_CONTEXT_WINDOW)) {
+			contextWindow = TOOL_DESC_EFFECTIVE_CONTEXT_WINDOW;
 		}
+		const isRoleplaySession = chatModeOfSessionDir(sm.getSessionDir?.()) !== "agent";
+		const out = await runDiscussionCompaction({
+			contextWindow,
+			sm,
+			force: opts?.force,
+			excludeLegacyAuthoring: isRoleplaySession,
+			summarize: (sys, usr) => this.#sideText(model, sys, usr, auth, undefined, "compact", undefined, opts?.signal),
+			onActivity: (detail) => ev.onActivity?.(detail),
+			onCompaction: (c) => ev.onCompaction?.(c),
+			logPrefix: "[stage-discussion]",
+		});
+		if (out.kind === "compacted") {
+			if (out.overrideTokens !== undefined) {
+				this.#ctxOverride = { sessionId: sm.getSessionId(), tokens: out.overrideTokens };
+			}
+			return { kind: "compacted", summary: out.summary, turns: out.turns, chars: out.chars };
+		}
+		return out;
 	}
 
 	/** 压缩一次（自动/手动共用）。失败只记日志不抛——压缩从不影响正文。 */
@@ -2198,18 +2901,46 @@ export class StageEngine {
 		minChars?: number,
 		keepRecentBeats?: number,
 		forcePressure?: boolean,
+		signal?: AbortSignal,
+		expectedSm?: StageSessionManager,
+		expectedSessionId?: string,
+		requireCadence = false,
 	): Promise<CompactOutcome> {
 		const ev = this.#deps.events ?? {};
-		const sm = this.#deps.getSession().sessionManager;
-		const { config, card } = loadStageMaterials(this.#deps.cwd);
+		const sm = expectedSm ?? this.#deps.getSession().sessionManager;
+		const sid = expectedSessionId ?? sm.getSessionId();
+		const stillSameSession = (): boolean =>
+			!signal?.aborted &&
+			this.#deps.getSession?.()?.sessionManager === sm &&
+			sm.getSessionId() === sid;
+		if (!stillSameSession()) return { kind: "stale" };
 		try {
+			const { config, card } = loadStageMaterials(this.#deps.cwd);
 			const branch = sm.getBranch() as BranchEntryLike[];
-			// agent 子项目：planCompaction 按稿子文件计划（docs/PLAN-AGENT-CODING.md §七）
 			const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
-			const agentStoryDir = chatDir && chatModeOfSessionDir(sm.getSessionDir?.()) === "agent" ? storyDirectory(chatDir) : undefined;
-			// 扮演模式被动吃紧判定：仅取最新一份摘要条目之后的真实 prompt usage，避免刚压完被旧 usage 连续误触发
+			const isAgentMode = chatModeOfSessionDir(sm.getSessionDir?.()) === "agent";
+			const isV3Ws = Boolean(chatDir && isV3WorkspaceDir(chatDir));
+			const wsStoryDir = chatDir ? storyDirectory(chatDir) : undefined;
+			// V3 工作区双模式统一按 story/*.md 文件压缩；老布局仅 agent 子项目按文件压缩
+			const useFileCompaction = Boolean(
+				wsStoryDir && (isAgentMode || (isV3Ws && listStoryFiles(wsStoryDir).length > 0)),
+			);
+			const fileStoryDir = useFileCompaction ? wsStoryDir : undefined;
+			const allEntriesForRecap = (sm.getEntries?.() ?? branch) as BranchEntryLike[];
+			const effectiveRecap = isV3Ws && chatDir ? resolveEffectiveWorkspaceRecap(chatDir, branch, allEntriesForRecap) : null;
+			const estStoryBefore =
+				!isAgentMode && isV3Ws && fileStoryDir
+					? (() => {
+							const r = rebuildHistoryFromStory(fileStoryDir, {
+								coveredFiles: effectiveRecap ? [...effectiveRecap.coveredFiles] : undefined,
+								summary: effectiveRecap?.summary,
+							});
+							return r.history.reduce((n, m) => n + Math.ceil(m.text.length / 4), 0) + Math.ceil((r.summary?.length ?? 0) / 4);
+						})()
+					: 0;
+			// 扮演模式被动吃紧判定：仅取最新一份摘要条目之后的正文真实占用（V3 取未压缩 story/ 估算或最近 liyuanComposedReply usage，避免误把 Stage 1 讨论层当正文压力）
 			let contextPressure: { usedTokens: number; contextWindow: number } | undefined;
-			if (agentStoryDir === undefined) {
+			if (!isAgentMode) {
 				const contextWindow = typeof model.contextWindow === "number" && model.contextWindow > 0 ? model.contextWindow : 0;
 				if (forcePressure) {
 					const win = contextWindow > 0 ? contextWindow : 128000;
@@ -2224,18 +2955,40 @@ export class StageEngine {
 						}
 					}
 					const sinceSummary = lastSumIdx >= 0 ? branch.slice(lastSumIdx + 1) : branch;
-					const usedTokens = promptTokensOfMessages(authoringHistory(sinceSummary));
+					let composedTokens: number | undefined;
+					for (let i = sinceSummary.length - 1; i >= 0; i--) {
+						const e = sinceSummary[i];
+						if (e?.type !== "message") continue;
+						const m = e.message as { role?: string; details?: { liyuanComposedReply?: boolean }; usage?: unknown } | undefined;
+						if (m?.role === "assistant" && m.details?.liyuanComposedReply) {
+							const tks = promptTokensOfMessages([m as never]);
+							if (tks && tks > 0) {
+								composedTokens = tks;
+								break;
+							}
+						}
+					}
+					const usedTokens =
+						composedTokens ??
+						(isV3Ws && fileStoryDir ? estStoryBefore : promptTokensOfMessages(authoringHistory(sinceSummary)));
 					if (usedTokens && usedTokens > 0) {
 						contextPressure = { usedTokens, contextWindow };
 					}
 				}
 			}
+			let compactLeafChecks = 0;
+			const compactLeafBefore = sm.getLeafId();
+			const effectiveState = resolveEffectiveWorldState(chatDir, branch, this.#deps.getStateFile?.(sid));
 			const c = await runCompaction(
 				{
 					// 优先遵循连接配置中模型条目的 maxTokens（未配则回落 8192）
-					sideText: (sp, ut) => this.#sideText(model, sp, ut, auth, undefined, "compact"),
+					sideText: (sp, ut) => this.#sideText(model, sp, ut, auth, undefined, "compact", "off", signal),
 					appendSummaryEntry: (data: RpSummaryData) => sm.appendCustomEntry(SUMMARY_ENTRY_TYPE, data),
-					getLeafId: () => sm.getLeafId(),
+					getLeafId: () => {
+						compactLeafChecks += 1;
+						if (compactLeafChecks === 1) return compactLeafBefore;
+						return stillSameSession() ? sm.getLeafId() : "__STALE_SESSION__";
+					},
 					archive: this.#deps.archiveCompacted
 						? (text) => this.#deps.archiveCompacted!(sm.getSessionId(), text)
 						: undefined,
@@ -2244,33 +2997,53 @@ export class StageEngine {
 				},
 				{
 					branch,
-					state: stateFromBranch(branch),
+					state: effectiveState,
 					language: config.language,
 					userName: config.userName,
 					charName: card.name,
 					everyNTurns,
 					...(minChars !== undefined ? { minChars } : {}),
 					...(keepRecentBeats !== undefined ? { keepRecentBeats } : {}),
-					...(agentStoryDir ? { storyDir: agentStoryDir } : {}),
-					...(chatDir ? { previousSummaryFallback: readChatSummary(chatDir) } : {}),
+					...(fileStoryDir ? { storyDir: fileStoryDir } : {}),
+					...(effectiveRecap ? { alreadyCoveredFiles: effectiveRecap.coveredFiles } : {}),
+					...(fileStoryDir && requireCadence ? { requireCadence: true } : {}),
+					...(effectiveRecap?.summary
+						? { previousSummaryFallback: effectiveRecap.summary }
+						: chatDir
+							? { previousSummaryFallback: readChatSummary(chatDir) }
+							: {}),
 					...(contextPressure ? { contextPressure } : {}),
 				},
 			);
 			if (c.kind === "failed") console.error(`[stage-compact] 压缩跳过：${c.error}`);
 			if (c.kind === "compacted") {
 				sm.flush();
-				if (chatDir) writeChatSummary(chatDir, c.summary);
+				if (isV3Ws && chatDir && fileStoryDir) {
+					const coveredHashes = snapshotStoryFileHashes(fileStoryDir, c.coveredFiles ?? []);
+					writeWorkspaceRecap(chatDir, {
+						version: 1,
+						summary: c.summary,
+						coveredFiles: coveredHashes,
+						coveredCount: Object.keys(coveredHashes).length,
+						coveredChars: c.chars,
+						updatedAt: Date.now(),
+						updatedBy: isAgentMode ? "agent" : "roleplay",
+					});
+				} else if (chatDir) {
+					writeChatSummary(chatDir, c.summary);
+				}
 			}
-			// 指示器折算（扮演拍压缩）：压缩改的是装配，不改 pi 的消息列表——不算这一笔，
-			// 右下角会一直停在压缩前，直到下一拍真实 usage 落地。与讨论压缩同法（#compactDiscussion）。
-			// agent 文件压缩压的是正文文件、不动上下文；工作/agent 轮的装配不吃 rp-summary——两者都不折算。
-			if (c.kind === "compacted" && agentStoryDir === undefined && lastUserMode(branch) === undefined) {
+			// 指示器折算（旧非 V3 扮演压缩）：V3 扮演主循环吃 agentHistory 讨论层，压缩 story/ 不应篡改主循环上下文指示器
+			if (c.kind === "compacted" && !isAgentMode && !isV3Ws && lastUserMode(branch) === undefined) {
+				const real = promptTokensOfMessages(authoringHistory(branch));
 				const after = sm.getBranch() as BranchEntryLike[];
 				const estBefore = historyTokens(branch);
 				const estAfter = historyTokens(after);
-				const real = promptTokensOfMessages(authoringHistory(branch));
 				if (real && estBefore > 0 && estAfter < estBefore) {
-					this.#ctxOverride = { sessionId: sm.getSessionId(), tokens: Math.max(1, Math.round(real * (estAfter / estBefore))) };
+					this.#ctxOverride = {
+						sessionId: sm.getSessionId(),
+						tokens: Math.max(1, Math.round(real * (estAfter / estBefore))),
+					};
 				}
 			}
 			return c;
@@ -2281,120 +3054,56 @@ export class StageEngine {
 		}
 	}
 
-		/** pi 负责校验、顺序执行与中断；这里仅派发一件 RP 工具及记录领域结果。 */
-	async #executeTool(
-		o: {
-			ws: TurnWorkspace; wsDeps: WorkspaceDeps; previousDraft: PreviousDraftEditor; language: string; readDeps: StageToolDeps;
-			readNames: Set<string>; mcpNames: Set<string>; mediaNames: Set<string>; ev: StageEvents; stop: () => void;
-		},
-		name: string,
-		id: string,
-		args: Record<string, unknown>,
-		signal?: AbortSignal,
-	): Promise<StageToolResult> {
-		if (name === CARRIER_TOOL_NAME) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: getUiLocale() === "en"
-							? "The reference material above is already included in this request's tool description; no need to call this tool again — please continue with the current turn."
-							: "上述资料已完整附在当前请求工具说明中，无需重复调用，请继续执行当前轮任务。",
-					},
-				],
-			};
-		}
-		const { ws, ev } = o;
-		let result: ToolRunResult | MediaStageResult;
-		if (name === "ask" && this.#deps.askUser) {
-			const question = String(args.question ?? "").trim() || t("请你定夺");
-			const options = Array.isArray(args.options) ? args.options.map((value) => String(value).trim()).filter(Boolean) : [];
-			recordSegment(ws, { kind: "tool", activity: { kind: "tool_start", name, detail: question } });
-			commitWorkspace(ws, o.wsDeps, { ...structuredClone(ws), phase: "waiting" });
-			ev.onWorkspace?.(structuredClone(ws));
-			const answer = await this.#deps.askUser(question, options, signal);
-			ws.lookups++;
-			if (answer === undefined) {
-				ev.onActivity?.(t("ask「{q}」· 用户停止", { q: question.slice(0, 24) }));
-				recordSegment(ws, { kind: "tool", activity: { kind: "tool_end", name, detail: t("用户停止——笔还给用户") } });
-				o.stop();
-				return { content: [] };
-			}
-			commitWorkspace(ws, o.wsDeps, { ...structuredClone(ws), phase: ws.mode === "explore" ? "exploring" : "writing",
-				choices: [...(ws.choices ?? []), { question, answer }] });
-			const en = getUiLocale() === "en";
-			result = {
-				text: en ? `User answered: "${answer}". Current draft version v${ws.version}.` : `用户已作答：「${answer}」。当前稿件版本 v${ws.version}。`,
-				activity: t("ask「{q}」· 用户作答", { q: question.slice(0, 24) }),
-			};
-		} else {
-			if (name === "panel_write" || name === "panel_close") ws.panelWrites++;
-			const en = getUiLocale() === "en";
-			const unknown = { text: en ? `Unknown tool "${name}".` : `未知工具「${name}」。`, isError: true };
-			result = name === "previous_draft_read" || name === "previous_draft_edit"
-				? o.previousDraft.run(ws, o.wsDeps, name, args)
-				: o.mcpNames.has(name)
-					? ((await runMcpStageTool(this.#deps.mcp!, name, args, signal)) ?? unknown)
-					: o.mediaNames.has(name)
-						? ((await runMediaStageTool(this.#deps.cwd, name, args)) ?? unknown)
-						: o.readNames.has(name)
-							? await this.#runReadTool(o, o.readDeps, name, args)
-							: runWriteTool(ws, o.wsDeps, name, args);
-		}
-		const media = result as MediaStageResult;
-		if (o.mediaNames.has(name) && media.details && media.isError !== true) {
-			ws.mediaDeliveries ??= [];
-			ws.mediaDeliveries.push({ toolName: name, toolCallId: id, details: media.details, text: result.text });
-		}
-		if (!ws.revision || ws.restorePending) {
-			if (name !== "ask") recordSegment(ws, { kind: "tool", activity: { kind: "tool_start", name, detail: result.activity ?? "" } });
-			recordSegment(ws, { kind: "tool", activity: { kind: "tool_end", name, detail: media.isError ? result.text : result.activity ?? "", ...(media.isError ? { isError: true } : {}) } });
-		}
-		if (result.activity) ev.onActivity?.(result.activity);
-		return {
-			content: [{ type: "text", text: result.text }],
-			...(media.details ? { details: media.details } : {}),
-			...(media.isError ? { isError: true } : {}),
-			...((name === "draft_seal" && ws.sealed || name === "previous_draft_edit" && ws.revision) && !media.isError ? { terminate: true } : {}),
-		};
-	}
-
-
 	async #executeCollaboratorTool(
 		o: {
 			language: string;
 			readDeps: StageToolDeps;
 			readNames: Set<string>;
 			mcpNames: Set<string>;
-			mediaNames: Set<string>;
 			cardDeps: CardDeps;
 			allowScreenshot: boolean;
 			modeLabel: string;
+			source: "stage";
 			onActivity?: (detail: string) => void;
 			onAskStop: () => void;
-			onMedia?: (item: { toolName: string; toolCallId: string; details: Record<string, unknown>; text: string }) => void;
 		},
 		name: string,
-		id: string,
+		_id: string,
 		input: Record<string, unknown>,
 		signal?: AbortSignal,
 	): Promise<StageToolResult> {
+		if (name === "update_plan") {
+			const steps = normalizePlanSteps(input);
+			return {
+				content: [{ type: "text", text: steps.length > 0 ? "Plan updated" : "Plan cleared" }],
+				details: { planSteps: steps },
+			};
+		}
 		if (name === "ask" && this.#deps.askUser) {
-			const question = String(input.question ?? "").trim() || t("请你定夺");
-			const options = Array.isArray(input.options) ? input.options.map((v) => String(v).trim()).filter(Boolean) : [];
-			const answer = await this.#deps.askUser(question, options, signal);
-			if (answer === undefined) {
-				o.onActivity?.(t("ask「{q}」· 用户停止", { q: question.slice(0, 24) }));
+			const en = getUiLocale() === "en";
+			const askReq = normalizeAskInput(input, t("请你定夺"));
+			const summaryQ = askSummaryTitle(askReq, en) || t("请你定夺");
+			const firstOpts = (askReq.questions[0]?.options ?? []).map((opt) => opt.label);
+			const rawReply = await this.#deps.askUser(askReq.questions[0]?.question ?? summaryQ, firstOpts, signal, o.source, askReq);
+			const resolved = normalizeAskReply(rawReply, en);
+			if (!resolved) {
+				const stoppedChoice = buildChoiceRecord(askReq, { stopped: true });
+				o.onActivity?.(t("ask「{q}」· 用户停止", { q: summaryQ.slice(0, 24) }));
 				o.onAskStop();
-				return { content: [] };
+				return { content: [], details: { askChoice: stoppedChoice } };
 			}
-			o.onActivity?.(t("ask「{q}」· 用户作答", { q: question.slice(0, 24) }));
-			return { content: [{ type: "text", text: getUiLocale() === "en" ? `User answered: "${answer}".` : `用户已作答：「${answer}」。` }] };
+			const choiceRecord = buildChoiceRecord(askReq, { value: resolved.value, answers: resolved.answers });
+			o.onActivity?.(t("ask「{q}」· 用户作答", { q: summaryQ.slice(0, 24) }));
+			return {
+				content: [{ type: "text", text: formatAskToolResultText(askReq, resolved, { en }) }],
+				details: { askChoice: choiceRecord },
+			};
 		}
 		if (o.allowScreenshot && name === "screenshot" && this.#deps.screenshot) {
 			const en = getUiLocale() === "en";
 			const file = typeof input.file === "string" && input.file.trim() ? input.file.trim() : undefined;
-			const shot = await this.#deps.screenshot(file, signal);
+			const target = input.target === "chat" ? "chat" : undefined;
+			const shot = await this.#deps.screenshot(file, signal, target);
 			if (!shot) {
 				return {
 					content: [
@@ -2425,68 +3134,60 @@ export class StageEngine {
 				],
 			};
 		}
+		if (name === "project_control" && this.#deps.projectControl) {
+			const res = await runProjectControlTool(this.#deps.projectControl, input, o.source, signal);
+			if (res.activity) o.onActivity?.(res.activity);
+			return { content: [{ type: "text", text: res.text }], ...(res.isError ? { isError: true } : {}) };
+		}
 		if (o.mcpNames.has(name)) {
 			const result = await runMcpStageTool(this.#deps.mcp!, name, input, signal);
 			return { content: [{ type: "text", text: result?.text ?? (getUiLocale() === "en" ? "MCP tool unavailable." : "MCP 工具不可用。") }], isError: result?.isError ?? !result };
 		}
 		if (name === "skill_read" || o.readNames.has(name)) {
 			const result = await runStageTool(o.readDeps, name, input, o.language);
-			if (result.activity) o.onActivity?.(result.activity);
+			// skill_read 与 world_state_get 已由 onToolStart 精确展示中文标签与对象名，不再重复广播冗余 note
+			if (result.activity && name !== "skill_read" && name !== "world_state_get") {
+				o.onActivity?.(result.activity);
+			}
 			return { content: [{ type: "text", text: result.text }], isError: result.isError };
-		}
-		if (o.mediaNames.has(name)) {
-			const result = (await runMediaStageTool(this.#deps.cwd, name, input)) ?? {
-				text: getUiLocale() === "en" ? `Unknown tool "${name}".` : `未知工具「${name}」。`,
-				isError: true,
-			};
-			if (result.details && result.isError !== true) o.onMedia?.({ toolName: name, toolCallId: id, details: result.details, text: result.text });
-			if (result.activity) o.onActivity?.(result.activity);
-			return { content: [{ type: "text", text: result.text }], ...(result.details ? { details: result.details } : {}), ...(result.isError ? { isError: true } : {}) };
 		}
 		const result = await runAuthoringTool(name, input, o.language, o.cardDeps);
 		if (result?.activity) o.onActivity?.(result.activity);
-		return result
-			? { content: [{ type: "text", text: result.text }], details: result.details, isError: result.isError }
-			: {
-					content: [
-						{
-							type: "text",
-							text: getUiLocale() === "en" ? `This tool is not available in ${o.modeLabel} mode.` : `当前${o.modeLabel}模式没有此工具。`,
-						},
-					],
-					isError: true,
-				};
+		if (result) {
+			const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+				{ type: "text", text: result.text },
+				...(result.images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })) ?? []),
+			];
+			return { content, details: result.details, isError: result.isError };
+		}
+		return {
+			content: [
+				{
+					type: "text",
+					text: getUiLocale() === "en" ? `This tool is not available in ${o.modeLabel} mode.` : `当前${o.modeLabel}模式没有此工具。`,
+				},
+			],
+			isError: true,
+		};
 	}
-
-	/**
-	 * 台上读侧工具，并把「查过世界」记进工作区。
-	 *
-	 * lookups 只用于观测，不参与收笔或查库次数门禁。skill_read 不计入事实读取。
-	 */
-	async #runReadTool(
-		o: { ws: TurnWorkspace; language: string },
-		readDeps: StageToolDeps,
-		name: string,
-		args: Record<string, unknown>,
-	): Promise<ToolRunResult> {
-		if (name !== "skill_read") o.ws.lookups++;
-		return runStageTool(readDeps, name, args, o.language);
-	}
-
-
 
 	/**
 	 * 台上工具的执行依赖（每次取用现读素材/账本——工具看到的世界与装配同源）。
-	 * 写入许可统一由 RP 扩展的 tool_call 钩子判断。
+	 * 写入许可统一由统一沙箱与门禁插件判断。
 	 */
-	#toolDeps(side: "stage" | "collaborator" = "stage"): StageToolDeps {
+	#toolDeps(
+		side: "stage" | "collaborator" = "stage",
+		presetRole: StageAgentRole = "roleplay",
+		opts?: { standalone?: boolean; allowStateUpdate?: boolean },
+	): StageToolDeps {
 		const cwd = this.#deps.cwd;
 		const sm = this.#deps.getSession().sessionManager;
-		const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
-		const lh = this.#deps.loreHost;
+		const standalone = opts?.standalone === true;
 		const readCurrentState = (): WorldState => {
+			if (standalone) return resolveEffectiveWorldState(null, []);
 			if (this.#deps.getCurrentState) return this.#deps.getCurrentState();
-			const raw = stateFromBranch(sm.getBranch() as BranchEntryLike[]);
+			const chatDir = chatDirOfSessionDir(sm.getSessionDir?.());
+			const raw = resolveEffectiveWorldState(chatDir, sm.getBranch() as BranchEntryLike[], this.#deps.getStateFile?.(sm.getSessionId()));
 			try {
 				const m = loadStageMaterials(cwd);
 				return seedMvuIfNeeded(
@@ -2501,177 +3202,21 @@ export class StageEngine {
 			}
 		};
 		return {
-			searchLore: async (query, limit) => {
-				const m = loadStageMaterials(cwd);
-				// 语料 = 世界书（已挂载的独立书）+ 补充设定集；materials 已剥离外部插件协议条目。
-				const hits = searchEntries(m.entries, query, limit);
-				const marked = lh?.listMarked() as Array<LorebookEntry & { source?: string }> | undefined;
-				const branch = sm.getBranch() as BranchEntryLike[];
-				const curState = seedMvuIfNeeded(
-					stateFromBranch(branch),
-					m.allLoreEntries ?? m.card.book,
-					m.config.userName,
-					m.card.name,
-					m.cardAuthorScripts,
-				) as WorldState;
-				const ejsCtx = createEjsContext({
-					state: curState,
-					allLoreEntries: m.allLoreEntries ?? m.entries,
-					charName: m.card.name,
-					userName: m.config.userName,
-					chatId: sm.getSessionId(),
-				});
-				const results = [];
-				for (const h of hits) {
-					const dec = parseWorldInfoDecorators(h.entry);
-					if (!(await evaluateDecoratorIf(dec.ifConditions, ejsCtx))) continue;
-					const content = hasPromptTemplateSyntax(h.entry.content)
-						? await evalLoreEntryContent(h.entry, ejsCtx, {
-								charName: m.card.name,
-								userName: m.config.userName,
-							})
-						: h.entry.content;
-					results.push({
-						...h,
-						entry: {
-							...h.entry,
-							content,
-							source: marked?.find((e) => loreFingerprint(e.content) === loreFingerprint(h.entry.content))?.source,
-						},
-					});
-				}
-				return results;
-			},
-			// ---- 世界书读侧与书一级（列举/挂载/启停）：两视图都可用 ----
-			listLore: lh ? lh.listMarked : () => loadStageMaterials(cwd).entries,
-			...(lh ? { listBooks: lh.listBooks, mountBook: lh.mountBook } : {}),
-			fingerprint: loreFingerprint,
-			...(this.#deps.setDisabledLore ? { toggleLore: this.#deps.setDisabledLore } : {}),
-			...(side === "collaborator" && lh
-				? {
-						...(lh.write ? { writeLore: lh.write } : {}),
-						...(lh.update ? { updateLore: lh.update } : {}),
-						...(lh.remove ? { deleteLore: lh.remove } : {}),
-						...(lh.createBook ? { createBook: lh.createBook } : {}),
-					}
-				: {}),
 			searchMemory: async (query) => {
 				const search = this.#deps.searchMemory;
-				let result: MemorySearchResult;
 				try {
 					const r = search ? await search(sm.getSessionId(), query) : { hits: [], sources: [{ scope: "session", status: "unavailable" as const }] };
-					result = Array.isArray(r) ? { hits: r, sources: [{ scope: "session", status: "ok" }] } : r;
-				} catch (e) { result = { hits: [], sources: [{ scope: "session", status: "error", error: e instanceof Error ? e.message : String(e) }] }; }
-				if (chatDir) {
-					try { result.hits.push(...searchChatMemory(chatDir, query, 6)); result.sources.push({ scope: "chat", status: "ok" }); }
-					catch (e) { result.sources.push({ scope: "chat", status: "error", error: String(e) }); }
-				} else {
-					result.sources.push({ scope: "chat", status: "unavailable" });
+					return Array.isArray(r) ? { hits: r, sources: [{ scope: "session", status: "ok" }] } : r;
+				} catch (e) {
+					return { hits: [], sources: [{ scope: "session", status: "error", error: e instanceof Error ? e.message : String(e) }] };
 				}
-				return result;
 			},
-			...(this.#deps.readMemory || chatDir ? { readMemory: (ref: string) => {
-				if (chatDir && (ref.startsWith("chat:") || !ref.includes(":"))) {
-					const chatDoc = readChatMemory(chatDir, ref);
-					if (chatDoc) return chatDoc;
-				}
-				return this.#deps.readMemory?.(sm.getSessionId(), ref);
-			} } : {}),
-			...(this.#deps.listMemory || chatDir
-				? { listMemory: (storeId: string) => {
-					if (storeId === "card") {
-						return chatDir ? listChatMemory(chatDir).map((d) => ({ ...d, id: d.ref })) : [];
-					}
-					const sessionList = this.#deps.listMemory?.(sm.getSessionId(), storeId) ?? [];
-					if (chatDir && storeId === "external") {
-						return [...listChatMemory(chatDir).map((d) => ({ ...d, id: d.ref })), ...sessionList];
-					}
-					return sessionList;
-				} }
-				: {}),
-			// ---- 记忆写族（add / update / delete）：落入当前项目的 记忆/*.md ----
-			...(chatDir ? {
-				updateMemory: (ref: string, version: string, content: string) => {
-					return changeChatMemory(chatDir, ref, version, content)!;
-				},
-			} : {}),
-			...(chatDir || this.#deps.addMemory
-				? { addMemory: async (input: { text: string; title?: string }) => {
-					if (chatDir) {
-						writeChatMemoryDoc(chatDir, input);
-						if (this.#deps.addMemory) {
-							try { await this.#deps.addMemory(sm.getSessionId(), input); } catch { /* 向量库未启用时不影响项目 .md 记忆落盘 */ }
-						}
-						const total = listChatMemory(chatDir).length;
-						return { added: 1, total, chunks: 1 };
-					}
-					return this.#deps.addMemory!(sm.getSessionId(), input);
-				} }
-				: {}),
-			...(chatDir || this.#deps.deleteMemory
-				? { deleteMemory: (storeId: string, id: string, version?: string) => {
-					if (chatDir && (id.startsWith("chat:") || storeId === "card" || !id.includes(":"))) {
-						const existed = readChatMemory(chatDir, id);
-						if (existed) {
-							changeChatMemory(chatDir, id, version);
-							return true;
-						}
-					}
-					return this.#deps.deleteMemory?.(sm.getSessionId(), storeId, id) ?? false;
-				} }
-				: {}),
-			// ---- M-D4 角色库：读卡面 / M-D7 改卡（改的是用户的卡文件，宿主负责热重载） ----
-			readCard: () => {
-				const m = loadStageMaterials(cwd);
-				const c = m.card;
-				if (!c) return null;
-				return {
-					name: c.name,
-					description: c.description,
-					personality: c.personality,
-					scenario: c.scenario,
-					firstMes: c.firstMes,
-					mesExample: c.mesExample,
-					systemPrompt: c.systemPrompt,
-					creatorNotes: c.creatorNotes,
-					tags: c.tags,
-					alternateGreetings: c.alternateGreetings,
-				};
-			},
-			// ---- M-D5 面板：读/写/关（依赖由宿主按 session 注入） ----
-			...(this.#deps.loadPanels
-				? {
-						loadPanels: () => this.#deps.loadPanels!(sm.getSessionId()),
-						writePanel: (input: { name: string; kind: string; content: string; data?: Record<string, unknown> }) => {
-								// 数据与外观分家：外观交给宿主落盘，数据攒着，封笔后随账本一起进状态树
-								// （那儿才有分支/快照；同 storeSave 的「本拍内只登记意图」）。
-								if (input.data && Object.keys(input.data).length > 0) {
-									this.#pendingPanelData[input.name] = input.data;
-								}
-								return this.#deps.writePanel!(sm.getSessionId(), input);
-							},
-						closePanel: (name: string) => this.#deps.closePanel!(sm.getSessionId(), name),
-					}
-				: {}),
-			// ---- M-D5 世界线：读存档表；store 推迟到封笔后（见 src/tools/worldline.ts 文件头） ----
-			...(this.#deps.loadWorldline
-				? { loadWorldline: () => this.#deps.loadWorldline!(sm.getSessionId()) }
-				: {}),
-			...(this.#deps.storeSave
-				? {
-						storeSave: (name: string) => {
-							// 本拍内只登记意图：此刻叶位还是用户那条输入，钉在这儿的存档回退过去
-							// 只有输入没有回复。真正钉档在 performTurn 的场记之后。
-							this.#pendingSave = name.trim() || defaultSaveName();
-							return { id: "", name: this.#pendingSave, worldlineName: "", deferred: true };
-						},
-					}
-				: {}),
 			getState: () => readCurrentState(),
 			formatState,
-			...(side === "collaborator" && (this.#deps.applyStatePatch || this.#deps.getStateFile)
+			...( (side === "collaborator" || opts?.allowStateUpdate) && (this.#deps.applyStatePatch || this.#deps.getStateFile)
 				? {
 						updateState: async (patch: Record<string, unknown>): Promise<PatchResult> => {
+							await this.waitForScribe();
 							if (this.#deps.applyStatePatch) {
 								return await this.#deps.applyStatePatch(patch);
 							}
@@ -2687,40 +3232,9 @@ export class StageEngine {
 			getSkill: (name, file, start, end) => {
 				// {{可用skill}} 动态表格随「skill指导」（8/19 拆循环时删除）一并退役——
 				// 标准形态下这张表就是 skill_read 的工具描述本身，不再由某条 skill 正文转发。
-				return readStageSkill(cwd, name, file, start, end);
+				return readStageSkill(cwd, name, file, start, end, presetRole, standalone ? { standalone: true } : undefined);
 			},
 		};
-	}
-
-	/**
-	 * 每拍被动召回（【剧情记忆】块）：宿主未注入 recallMemory、开关关闭、查询过短、
-	 * 超时或报错，一律返回 undefined——该块不出现，扮演照常进行（降级不阻断）。
-	 */
-	async #recallForBeat(sessionId: string, query: string): Promise<string | undefined> {
-		const recall = this.#deps.recallMemory;
-		if (!recall || !query.trim()) return undefined;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		try {
-			const hits = await Promise.race([
-				recall(sessionId, query),
-				new Promise<null>((resolve) => {
-					timer = setTimeout(() => resolve(null), RECALL_TIMEOUT_MS);
-				}),
-			]);
-			if (hits === null) {
-				console.warn(`[stage] 剧情记忆召回超时（>${RECALL_TIMEOUT_MS}ms），本拍不注入【剧情记忆】`);
-				return undefined;
-			}
-			if (hits.length === 0) return undefined;
-			return hits
-				.map((h) => `- ${h.meta?.title ? `【${h.meta.title}】` : ""}${h.text.trim()}`)
-				.join("\n");
-		} catch (e) {
-			console.warn("[stage] 剧情记忆召回失败，本拍不注入【剧情记忆】", e);
-			return undefined;
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
 	}
 
 	// M-A 起 #revise 精修旁路退役（8/10 验收整体退役，revise.ts 已删除）。
@@ -2734,6 +3248,7 @@ export class StageEngine {
 		maxTokens?: number,
 		kind: SideTextStat["kind"] = "scribe",
 		reasoning: string | undefined = "off",
+		signal?: AbortSignal,
 	): Promise<string | { error: string }> {
 		/**
 		 * 旁路走哪条条目只有这一个主人：配了旁路条目就走它，没配就跟随剧情模型（入参那个）。
@@ -2768,11 +3283,12 @@ export class StageEngine {
 			typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0
 				? Math.floor(maxTokens)
 				: (modelMaxTokens ?? 8192);
+		const effectiveSignal = signal ?? this.#abort?.signal;
 		const options: Record<string, unknown> = {
 			apiKey: sideAuth.apiKey,
 			headers: sideAuth.headers,
 			maxTokens: resolvedMaxTokens,
-			signal: this.#abort?.signal,
+			signal: effectiveSignal,
 			...(level !== undefined ? { reasoning: level } : {}),
 		};
 		const t0 = Date.now();
@@ -2804,10 +3320,22 @@ export class StageEngine {
 		const baseDelayMs = retryCfg?.baseDelayMs ?? 2000;
 		const sideRelayFn = wrapSideRelayStreamFn(this.#deps.sideStreamFn, {
 			getPolicy: () => loadStageConfig(this.#deps.cwd).relayPolicy,
-			onRecoveryActivity: (detail) => this.#deps.events?.onActivity?.(detail),
+			onRecoveryActivity: (detail) => {
+				console.warn(`[stage-relay:side] ${chosen.provider ? `${chosen.provider}/` : ""}${chosen.id} ${detail}`);
+				this.#deps.events?.onActivity?.(detail);
+			},
 		});
+		const SIDE_FIRST_EVENT_TIMEOUT_MS = 90_000;
+		let sideTimeoutCount = 0;
 		for (let attempt = 0; ; attempt++) {
 			thinkChars = 0;
+			const attemptCtrl = new AbortController();
+			const onExtAbort = () => attemptCtrl.abort();
+			if (effectiveSignal?.aborted) {
+				attemptCtrl.abort();
+			} else {
+				effectiveSignal?.addEventListener("abort", onExtAbort, { once: true });
+			}
 			try {
 				const s = sideRelayFn(
 					chosen,
@@ -2815,29 +3343,60 @@ export class StageEngine {
 						systemPrompt,
 						messages: [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }],
 					},
-					options,
+					{ ...options, signal: attemptCtrl.signal },
 				);
 				let final: AssistantMsgLike | null = null;
 				let errMsg: string | undefined;
-				for await (const e of s) {
-					if (e.type === "thinking_delta") thinkChars += (e.delta ?? "").length;
-					else if (e.type === "done") final = e.message ?? null;
-					else if (e.type === "error") {
+				let timedOut = false;
+				let sawSideContent = false;
+				const iter = (s as AsyncIterable<StageStreamEvent>)[Symbol.asyncIterator]();
+				while (true) {
+					const waitMs = sawSideContent ? DEFAULT_STREAM_IDLE_TIMEOUT_MS : SIDE_FIRST_EVENT_TIMEOUT_MS;
+					const step = await nextStreamEventWithTimeout(iter, waitMs, effectiveSignal);
+					if (step.kind === "aborted") {
+						errMsg = "stopReason=aborted";
+						break;
+					}
+					if (step.kind === "timeout") {
+						timedOut = true;
+						sideTimeoutCount += 1;
+						attemptCtrl.abort();
+						try {
+							void iter.return?.()?.catch?.(() => {});
+						} catch {
+							// best-effort teardown
+						}
+						errMsg = t("流式响应空闲超时（{sec}s 无新数据），已自动断开", {
+							sec: Math.max(1, Math.round(waitMs / 1000)),
+						});
+						break;
+					}
+					if (step.result.done) break;
+					const e = step.result.value;
+					if (e.type === "thinking_delta") {
+						sawSideContent = true;
+						thinkChars += (e.delta ?? "").length;
+					} else if (e.type === "text_delta") {
+						sawSideContent = true;
+					} else if (e.type === "done") {
+						final = e.message ?? null;
+					} else if (e.type === "error") {
 						errMsg = e.error?.errorMessage || `stopReason=${e.error?.stopReason ?? "?"}`;
 						break;
 					}
 				}
 				if (errMsg !== undefined) {
-					if (
+					const canRetry =
 						attempt < maxRetries &&
-						!this.#abort?.signal.aborted &&
-						isRetryableAssistantError({ stopReason: "error", errorMessage: errMsg } as never)
-					) {
+						!effectiveSignal?.aborted &&
+						(timedOut
+							? sideTimeoutCount <= 2
+							: isRetryableAssistantError({ stopReason: "error", errorMessage: errMsg } as never));
+					if (canRetry) {
 						await new Promise<void>((resolve, reject) => {
-							const sig = this.#abort?.signal;
-							if (sig?.aborted) { reject(new Error("aborted")); return; }
+							if (effectiveSignal?.aborted) { reject(new Error("aborted")); return; }
 							const timer = setTimeout(resolve, baseDelayMs * 2 ** attempt);
-							sig?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
+							effectiveSignal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
 						});
 						continue;
 					}
@@ -2855,15 +3414,14 @@ export class StageEngine {
 				const errMsg = err instanceof Error ? err.message : String(err);
 				if (
 					attempt < maxRetries &&
-					!this.#abort?.signal.aborted &&
+					!effectiveSignal?.aborted &&
 					isRetryableAssistantError({ stopReason: "error", errorMessage: errMsg } as never)
 				) {
 					try {
 						await new Promise<void>((resolve, reject) => {
-							const sig = this.#abort?.signal;
-							if (sig?.aborted) { reject(new Error("aborted")); return; }
+							if (effectiveSignal?.aborted) { reject(new Error("aborted")); return; }
 							const timer = setTimeout(resolve, baseDelayMs * 2 ** attempt);
-							sig?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
+							effectiveSignal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
 						});
 						continue;
 					} catch {
@@ -2872,6 +3430,8 @@ export class StageEngine {
 				}
 				report(0);
 				return { error: errMsg };
+			} finally {
+				effectiveSignal?.removeEventListener("abort", onExtAbort);
 			}
 		}
 	}

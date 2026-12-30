@@ -205,6 +205,8 @@ export function FloatWindow({
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key !== "Escape") return;
 			if (hasHigherLayer()) return;
+			e.preventDefault();
+			e.stopPropagation();
 			onClose();
 		};
 		window.addEventListener("keydown", onKey);

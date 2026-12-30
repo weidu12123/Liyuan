@@ -21,27 +21,3 @@ export function isBackstageText(text: string): boolean {
 	const last = t[t.length - 1];
 	return (first === "(" || first === "（") && (last === ")" || last === "）");
 }
-
-/**
- * 剥掉场外标记，取用户真正想说的话（旧会话里被改道的戏外轮用）：
- * `//text`、`((text))`、`（（text））`、整条 `(text)` / `（text）` → text。
- * 剥完为空时返回原文（防御畸形输入）。
- */
-export function stripBackstageMarker(text: string): string {
-	const t = text.trim();
-	if (!t) return t;
-	let out = t;
-	if (t.startsWith("//")) {
-		out = t.slice(2);
-	} else if (t.startsWith("((") || t.startsWith("（（")) {
-		out = t.slice(2);
-		const tail = out.trimEnd();
-		if (tail.endsWith("))") || tail.endsWith("））")) out = tail.slice(0, -2);
-	} else {
-		const first = t[0];
-		const last = t[t.length - 1];
-		if ((first === "(" || first === "（") && (last === ")" || last === "）")) out = t.slice(1, -1);
-	}
-	const clean = out.trim();
-	return clean || t;
-}

@@ -199,6 +199,11 @@ test("Issue #23：<body> 省壳远程加载器不套双层 <body> 且注入 Muta
 test("Issue #23：htmlDeclaresDarkColorScheme 与暗色模式兜底样式", () => {
 	assert.equal(htmlDeclaresDarkColorScheme('<meta name="color-scheme" content="dark"><div>hi</div>'), true);
 	assert.equal(htmlDeclaresDarkColorScheme('<style>:root{color-scheme:dark}</style><div>hi</div>'), true);
+	assert.equal(htmlDeclaresDarkColorScheme('<style>html[data-theme="dark"]{color-scheme:dark}</style><div>hi</div>'), false);
+	assert.equal(
+		htmlDeclaresDarkColorScheme('<style>@media (prefers-color-scheme: dark){:root{color-scheme:dark}}</style><div>hi</div>'),
+		false,
+	);
 	assert.equal(htmlDeclaresDarkColorScheme('<meta name="color-scheme" content="light dark"><div>hi</div>'), false);
 	assert.equal(htmlDeclaresDarkColorScheme("<div>plain</div>"), false);
 

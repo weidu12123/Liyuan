@@ -172,7 +172,7 @@ test("normalizeAgentConfig：同 id 的多条条目一条都不丢，label 各�
 	const cfg = normalizeAgentConfig({
 		version: 1,
 		providers: {
-			opencode: {
+			myproxy: {
 				models: [
 					{ id: "flash", label: "flash high", thinkingLevel: "high" },
 					{ id: "flash", label: "flash off", thinkingLevel: "off" },
@@ -181,7 +181,7 @@ test("normalizeAgentConfig：同 id 的多条条目一条都不丢，label 各�
 			},
 		},
 	});
-	const list = cfg.providers.opencode.models!;
+	const list = cfg.providers.myproxy.models!;
 	assert.equal(list.length, 3, "三条条目全在——同 id 不许被并掉");
 	assert.deepEqual(list.map((m) => modelEntryKey(m)), ["flash high", "flash off", "pro"]);
 	assert.equal(findModelEntry(list, "flash off")!.thinkingLevel, "off");
@@ -232,11 +232,11 @@ test("syncAgentConfigToRuntime：写进 models.json 的清单已按 id 收敛，
 		mkdirSync(agentDir, { recursive: true });
 		const config: LiyuanAgentConfig = {
 			version: 1,
-			defaultProvider: "opencode",
+			defaultProvider: "myproxy",
 			defaultModel: "flash",
 			defaultModelEntry: "flash off",
 			providers: {
-				opencode: {
+				myproxy: {
 					baseUrl: "https://example.com",
 					api: "openai-completions",
 					apiKey: "sk-test",
@@ -251,10 +251,10 @@ test("syncAgentConfigToRuntime：写进 models.json 的清单已按 id 收敛，
 		const runtime = JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")) as {
 			providers: Record<string, { models: Array<{ id: string }> }>;
 		};
-		assert.equal(runtime.providers.opencode.models.length, 1, "运行时清单里一个 id 只能有一条");
+		assert.equal(runtime.providers.myproxy.models.length, 1, "运行时清单里一个 id 只能有一条");
 		// 梨园自己那份配置仍是两条
 		saveAgentConfig(cwd, config);
-		assert.equal(loadAgentConfig(cwd).config.providers.opencode.models!.length, 2);
+		assert.equal(loadAgentConfig(cwd).config.providers.myproxy.models!.length, 2);
 		assert.equal(loadAgentConfig(cwd).config.defaultModelEntry, "flash off", "剧情模型指向哪条条目要存得住");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
@@ -292,4 +292,28 @@ test("modelsForRuntime：未显式配置 input 的模型默认补齐 ['text', 'i
 	assert.deepEqual(runtimeModels[0]!.input, ["text", "image"]);
 	assert.deepEqual(runtimeModels[1]!.input, ["text"]);
 });
+
+test("mergeModelEntries：表单清空 contextWindow/maxTokens 时不复活旧值，但保留 thinkingLevel/compat/cost/thinkingLevelMap", () => {
+	const old = [
+		{
+			id: "m1",
+			contextWindow: 128000,
+			maxTokens: 8192,
+			thinkingLevel: "high",
+			compat: { supportsDeveloperRole: false },
+			cost: { input: 0.1, output: 0.2 },
+			thinkingLevelMap: { off: "none" },
+		},
+	];
+	const incoming = [{ id: "m1" }];
+	const merged = mergeModelEntries(old, incoming);
+	assert.equal(merged.length, 1);
+	assert.equal(merged[0]!.contextWindow, undefined, "清空的 contextWindow 不得被复活");
+	assert.equal(merged[0]!.maxTokens, undefined, "清空的 maxTokens 不得被复活");
+	assert.equal(merged[0]!.thinkingLevel, "high", "未显式修改的 thinkingLevel 应保留");
+	assert.deepEqual(merged[0]!.compat, { supportsDeveloperRole: false });
+	assert.deepEqual(merged[0]!.cost, { input: 0.1, output: 0.2 });
+	assert.deepEqual(merged[0]!.thinkingLevelMap, { off: "none" });
+});
+
 

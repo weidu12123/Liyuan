@@ -12,14 +12,23 @@ import { join } from "node:path";
 
 import { getUiLocale, t } from "../i18n/index.ts";
 import { CHAT_HISTORY_DIR, CHAT_STORY_DIR } from "../paths.ts";
+import { isV3WorkspaceDir } from "../workspace.ts";
+import { WS_HISTORY_DIR, WS_META_DIR, WS_STORY_DIR } from "../workspace-types.ts";
 
 const HISTORY_OBJECTS_DIR = "对象";
 const HISTORY_LOG_FILE = "检查点.jsonl";
 /** 会话树上的检查点留痕（讨论区卡片、「文件和对话一起恢复」的对应关系）；真相在 检查点.jsonl，这只是投影 */
 export const STORY_CHECKPOINT_TYPE = "liyuan-story-checkpoint";
 
-export const storyDirectory = (chatDir: string): string => join(chatDir, CHAT_STORY_DIR);
-const historyDirectory = (chatDir: string): string => join(chatDir, CHAT_HISTORY_DIR);
+export const storyDirectory = (chatDir: string): string =>
+	isV3WorkspaceDir(chatDir) ? join(chatDir, WS_STORY_DIR) : join(chatDir, CHAT_STORY_DIR);
+const historyDirectory = (chatDir: string): string => {
+	if (!isV3WorkspaceDir(chatDir)) return join(chatDir, CHAT_HISTORY_DIR);
+	const primary = join(chatDir, WS_META_DIR, WS_HISTORY_DIR, "story");
+	if (existsSync(primary)) return primary;
+	const legacy = join(chatDir, WS_META_DIR, WS_HISTORY_DIR, "legacy-story");
+	return existsSync(legacy) ? legacy : primary;
+};
 
 /** 稿子里的一个文件（一章） */
 export interface StoryFile {
@@ -53,9 +62,9 @@ export function chapterTitle(name: string): string {
 }
 
 /** 项目状态块里的【正文目录】：数据，不带正文，不带指令。 */
-export function formatStoryIndex(files: StoryFile[]): string {
+export function formatStoryIndex(files: StoryFile[], dirName: string = CHAT_STORY_DIR): string {
 	const en = getUiLocale() === "en";
-	if (!files.length) return en ? `[Manuscript Index] ${CHAT_STORY_DIR}/ has no files yet.` : `【正文目录】${CHAT_STORY_DIR}/ 尚无文件。`;
+	if (!files.length) return en ? `[Manuscript Index] ${dirName}/ has no files yet.` : `【正文目录】${dirName}/ 尚无文件。`;
 	const total = files.reduce((n, f) => n + f.chars, 0);
 	const fmt = (ms: number) => {
 		const d = new Date(ms);
@@ -64,11 +73,11 @@ export function formatStoryIndex(files: StoryFile[]): string {
 	};
 	return en
 		? [
-				`[Manuscript Index] ${CHAT_STORY_DIR}/ — ${files.length} file(s), ${total} chars (sorted by filename)`,
+				`[Manuscript Index] ${dirName}/ — ${files.length} file(s), ${total} chars (sorted by filename)`,
 				...files.map((f) => `${f.name}  ${f.chars} chars  ${fmt(f.mtime)}`),
 			].join("\n")
 		: [
-				`【正文目录】${CHAT_STORY_DIR}/ 共 ${files.length} 个文件 ${total} 字（按文件名排序）`,
+				`【正文目录】${dirName}/ 共 ${files.length} 个文件 ${total} 字（按文件名排序）`,
 				...files.map((f) => `${f.name}　${f.chars} 字　${fmt(f.mtime)}`),
 			].join("\n");
 }
@@ -89,7 +98,7 @@ export interface ChangeSet {
 export interface Checkpoint {
 	id: string;
 	ts: number;
-	author: "agent" | "user";
+	author: "agent" | "roleplay" | "user";
 	/** 这轮 user 条目的 id：讨论与文件之间唯一的对应关系；用户手改没有 */
 	turnId?: string;
 	message: string;

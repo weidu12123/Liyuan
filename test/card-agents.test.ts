@@ -70,7 +70,7 @@ test("AGENTS.md 在场 ⇒ 注入侧卡末端指令让位（B8）", () => {
 	assert.ok(noFile.includes("【卡作者末端指令】"), "无档案时注入照旧");
 });
 
-test("端到端：AGENTS.md 文件存在 ⇒ materials 读到 + system 投影让位；指纹变化即失效", () => {
+test("端到端：loadStageMaterials 不再读取根目录旧 AGENTS.md，始终直读角色卡本体设定", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "liyuan-agents-"));
 	process.env.LIYUAN_CODING_AGENT_DIR = join(cwd, "agentDir");
 	try {
@@ -78,18 +78,17 @@ test("端到端：AGENTS.md 文件存在 ⇒ materials 读到 + system 投影让
 		writeFileSync(join(cwd, "liyuan.config.json"), JSON.stringify({ card: "card.json", userName: "怀瑾" }));
 		mkdirSync(join(cwd, "agentDir"), { recursive: true });
 
-		// 无档案：投影路径
 		const m1 = loadStageMaterials(cwd);
 		assert.equal(m1.cardAgents, "");
 		const sp1 = buildStageSystemPrompt({ card: m1.card, config: m1.config, constantLore: [], cardAgents: m1.cardAgents, tools: false });
-		assert.ok(sp1.includes("公房里的院使"), "无档案时卡描述投影在场");
+		assert.ok(sp1.includes("公房里的院使"), "卡描述投影在场");
 
-		// 建档案：文件为准
+		// 即使磁盘存在旧 AGENTS.md，也不再被 loadStageMaterials 读入覆盖角色卡
 		writeFileSync(cardAgentsPath(cwd), "# 你扮演的角色：冷鹰\n档案版。", "utf8");
 		const m2 = loadStageMaterials(cwd);
-		assert.ok(m2.cardAgents.includes("档案版。"), "档案读到");
+		assert.equal(m2.cardAgents, "", "旧 AGENTS.md 不再读入送模");
 		const sp2 = buildStageSystemPrompt({ card: m2.card, config: m2.config, constantLore: [], cardAgents: m2.cardAgents, tools: false });
-		assert.ok(sp2.includes("档案版。") && !sp2.includes("公房里的院使"), "档案在场时卡投影让位（不双份）");
+		assert.ok(sp2.includes("公房里的院使") && !sp2.includes("档案版。"));
 	} finally {
 		delete process.env.LIYUAN_CODING_AGENT_DIR;
 		rmSync(cwd, { recursive: true, force: true });
@@ -140,7 +139,7 @@ test("世界书镜像同步（syncLorebookMirror）：挂上就有、卸下就�
 		assert.ok(!t1.includes("只检索不常驻"), "绿灯不进档案");
 		assert.ok(t1.startsWith(mine.trimEnd()), "用户内容原样在前");
 		assert.equal(syncLorebookMirror(cwd).state, "unchanged", "再跑幂等");
-		assert.ok(loadStageMaterials(cwd).cardAgents.includes("门派设定。"), "送模看得到");
+		assert.equal(loadStageMaterials(cwd).cardAgents, "", "materials 不再读取旧 AGENTS.md 镜像");
 
 		// 新增蓝灯 ⇒ 跟着来
 		book([

@@ -7,8 +7,13 @@
 
 ## 0. 会话文件位置
 
-```
-~/.liyuan/agent/sessions/<工作区>/*.jsonl
+V3 明文工作区与独立会话架构下的实际落盘路径如下（均位于项目数据目录下）：
+
+```text
+cards/<workspaceId>/.liyuan/sessions/*.jsonl          # V3 工作区 · 扮演模式会话
+cards/<workspaceId>/.liyuan/agent-sessions/*.jsonl    # V3 工作区 · 写作（Agent）模式会话
+.liyuan-global/sessions/*.jsonl                       # 无工作区独立全局会话
+~/.liyuan/agent/sessions/<工作区>/*.jsonl              # 早期非 V3 老卡回落路径
 ```
 
 每个文件 = 一个会话。文件名 `2026-08-08T11-37-40-681Z_<sessionId>.jsonl` 里

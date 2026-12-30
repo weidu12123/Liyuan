@@ -7,7 +7,7 @@ export function projectToolContext(messages: unknown[]): {
 	const latestDraft = new Map<string, number>();
 	let prunedChars = 0, prunedResults = 0, toolChars = 0;
 	const out = messages.slice();
-	const eligible = new Set(["draft_read", "draft_search", "lorebook_read", "lorebook_search", "memory_read", "memory_search", "skill_read", "world_state_get"]);
+	const eligible = new Set(["read", "grep", "find", "ls", "draft_read", "draft_search", "memory_search", "skill_read", "world_state_get"]);
 	for (let i = out.length - 1; i >= 0; i--) {
 		const m = out[i] as { role?: string; toolName?: string; content?: unknown; details?: { version?: number; draftId?: string }; isError?: boolean };
 		if (m?.role !== "toolResult" || !eligible.has(m.toolName ?? "") || m.isError || !Array.isArray(m.content)) continue;

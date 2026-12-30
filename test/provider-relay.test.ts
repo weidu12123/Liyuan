@@ -1,12 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadPresetDoc } from "../src/preset-doc.ts";
-import { extractPresetRelayMeta } from "../src/stage/preset-relay-meta.ts";
 import {
 	CARRIER_TOOL_NAME,
 	GEMINI_SAFETY_SETTINGS,
+	PACKED_USER_STUB,
 	applyAntiRouteShield,
-	applyChatHistorySquashInArray,
+	applyDeliveryReinforcement,
 	applyInputScrambleToString,
 	applyRelayHeaders,
 	applyRelayPayload,
@@ -16,38 +15,6 @@ import {
 	shouldInjectOpenAiGeminiSafety,
 	squashSystemMessagesInArray,
 } from "../src/stage/provider-relay.ts";
-
-test("extractPresetRelayMeta：对预设声明字段零 JS 执行准确提取", () => {
-	const presetA = loadPresetDoc(
-		{
-			squash_system_messages: true,
-			reasoning_effort: "low",
-			extensions: {
-				tavern_helper: {
-					scripts: [
-						{
-							enabled: true,
-							data: {
-								chat_history: { type: "squash_into_one", squash_role: "user" },
-							},
-						},
-					],
-				},
-			},
-		},
-		"preset-a.json",
-	);
-	const metaA = extractPresetRelayMeta(presetA);
-	assert.equal(metaA.squashSystemMessages, true);
-	assert.equal(metaA.reasoningEffort, "low");
-	assert.equal(metaA.chatHistorySquash?.type, "squash_into_one");
-	assert.equal(metaA.chatHistorySquash?.squashRole, "user");
-
-	const presetB = loadPresetDoc({ squash_system_messages: true, reasoning_effort: "auto" }, "preset-b.json");
-	const metaB = extractPresetRelayMeta(presetB);
-	assert.equal(metaB.squashSystemMessages, true);
-	assert.equal(metaB.reasoningEffort, undefined);
-});
 
 test("shouldInjectGoogleSafety：严格只在 Google 原生 contents 形态注入，OpenAI 兼容体绝不盲塞", () => {
 	const googleNativePayload = {
@@ -86,7 +53,7 @@ test("shouldInjectGoogleSafety：严格只在 Google 原生 contents 形态注�
 	assert.equal(patchedOpenAi, undefined);
 });
 
-test("squashSystemMessagesInArray & applyChatHistorySquashInArray：压平连续 system 并安全跳过 tool 段落", () => {
+test("squashSystemMessagesInArray：压平连续 system 消息", () => {
 	const squashedSys = squashSystemMessagesInArray([
 		{ role: "system", content: "系统一" },
 		{ role: "system", content: "系统二" },
@@ -94,29 +61,6 @@ test("squashSystemMessagesInArray & applyChatHistorySquashInArray：压平连续
 	]);
 	assert.equal(squashedSys.length, 2);
 	assert.equal(squashedSys[0]!.content, "系统一\n\n系统二");
-
-	const msgs = [
-		{ role: "system", content: "底盘" },
-		{ role: "user", content: "问句1" },
-		{ role: "assistant", content: "答句1" },
-		{ role: "user", content: "当前输入" },
-	];
-	const rule = {
-		type: "squash_into_one" as const,
-		squashRole: "user" as const,
-		userPrefix: "<u>",
-		userSuffix: "</u>",
-		assistantPrefix: "<a>",
-		assistantSuffix: "</a>",
-		systemPrefix: "<s>",
-		systemSuffix: "</s>",
-		delimiter: "\n",
-	};
-	const res = applyChatHistorySquashInArray(msgs, rule);
-	assert.equal(res.length, 2);
-	assert.equal(res[0]!.role, "user");
-	assert.ok(String(res[0]!.content).includes("<s>底盘</s>\n<u>问句1</u>\n<a>答句1</a>"));
-	assert.equal(res[1]!.content, "当前输入");
 });
 
 test("applyAntiRouteShield：head/deep 仅混淆普通文本，严守 tool、tool_calls 与受保护块边界", () => {
@@ -167,7 +111,6 @@ test("applyRelayHeaders & applyRelayPayload：自定义头/体增删与系统消
 				customIncludeBody: { top_k: 40 },
 				customExcludeBody: ["store", "extra.dropMe"],
 			},
-			presetMeta: { squashSystemMessages: false, reasoningEffort: "low" },
 		},
 	);
 	assert.ok(out);
@@ -175,7 +118,6 @@ test("applyRelayHeaders & applyRelayPayload：自定义头/体增删与系统消
 	assert.equal(msgs.length, 2);
 	assert.equal(msgs[0]!.content, "Sys1\n\nSys2");
 	assert.equal(out.top_k, 40);
-	assert.equal(out.reasoning_effort, "low");
 	assert.equal("store" in out, false);
 	assert.equal("dropMe" in (out.extra as Record<string, unknown>), false);
 	assert.equal((out.extra as Record<string, unknown>).keepMe, 456);
@@ -185,11 +127,11 @@ test("applyRelayPayload：tool_choice（draft_write / required）在 OpenAI、An
 	// 1. OpenAI completions：锁 draft_write
 	const oai = applyRelayPayload(
 		{
-			model: "gemini-4-argon",
+			model: "gemini-2.5-flash-lite",
 			messages: [{ role: "user", content: "hi" }],
 			tools: [{ type: "function", function: { name: "draft_write", parameters: {} } }],
 		},
-		{ id: "gemini-4-argon", provider: "aistudio", api: "openai-completions" },
+		{ id: "gemini-2.5-flash-lite", provider: "google-proxy", api: "openai-completions" },
 		{ forcedToolChoice: { kind: "tool", name: "draft_write" } },
 	);
 	assert.deepEqual(oai?.tool_choice, { type: "function", function: { name: "draft_write" } });
@@ -297,7 +239,8 @@ test("packContextIntoToolDescription：四协议打包搬运进载体工具且�
 	assert.equal(oaiMsgs.length, 4, "仅保留锚定 system + 当前拍 user + assistant(tool_calls) + tool");
 	assert.equal(oaiMsgs[0]!.role, "system");
 	assert.ok(String(oaiMsgs[0]!.content).includes(CARRIER_TOOL_NAME));
-	assert.equal(oaiMsgs[1]!.content, "Please continue.", "最后一条用户输入已搬进工具描述，外层仅留中性占位触发语");
+	assert.equal(oaiMsgs[1]!.content, PACKED_USER_STUB, "最后一条用户输入已搬进工具描述，外层仅留无续写诱导的中性占位触发语");
+	assert.ok(!/continue/i.test(PACKED_USER_STUB), "占位触发语不得包含 continue 等诱导模型擅自续写正文的动作词");
 	assert.equal(oaiMsgs[3]!.role, "tool");
 	const oaiTools = packedOai.payload.tools as Array<{ function: { name: string; description: string } }>;
 	assert.equal(oaiTools[0]!.function.name, CARRIER_TOOL_NAME);
@@ -363,25 +306,35 @@ test("packContextIntoToolDescription：四协议打包搬运进载体工具且�
 	assert.equal(packedResp.packed, true);
 	assert.equal((packedResp.payload.input as unknown[]).length, 2);
 
-	// 6. 容量上限溢出保护：超出 maxChars 的最早历史留回原 messages 而不静默丢弃
+	// 6. 容量上限溢出保护：绝不允许把最早历史退回外层 messages[]（防 tools[] 在前、messages[] 在后的物理时间线倒挂）
 	const overflowRes = packContextIntoToolDescription(
 		{
 			messages: [
 				{ role: "system", content: "系统设定长句，确保达到打包下限阈值并保留容量空间。" },
-				{ role: "user", content: "很早的历史第一句内容需要留回原位不能丢失" },
+				{ role: "user", content: "六天前的旧指令：帮我重新搬运预设" },
 				{ role: "assistant", content: "较新历史回复" },
-				{ role: "user", content: "最新提问" },
+				{ role: "user", content: "最新提问：G向开关有吗" },
 			],
 		},
 		"openai-completions",
 		{ maxChars: 130 },
 	);
 	assert.equal(overflowRes.packed, true);
-	const ovMsgs = overflowRes.payload.messages as Array<{ content: string }>;
-	assert.ok(
-		ovMsgs.some((m) => m.content === "很早的历史第一句内容需要留回原位不能丢失"),
-		"超出上限的最早历史必须留回原 messages",
+	const ovMsgs = overflowRes.payload.messages as Array<{ role: string; content: string }>;
+	assert.equal(ovMsgs.length, 2, "溢出时外层仅保留 system_anchor + PACKED_USER_STUB，严禁回吐旧 user 消息导致时间倒挂");
+	assert.equal(ovMsgs[1]!.content, PACKED_USER_STUB);
+	assert.equal(
+		ovMsgs.some((m) => m.content.includes("六天前的旧指令")),
+		false,
+		"早期溢出历史不得退回外层 messages[]",
 	);
+	const ovDesc = (overflowRes.payload.tools as Array<{ function: { description: string } }>)[0]!.function.description;
+	const ovJson = JSON.parse(ovDesc.split("\n").slice(1).join("\n")) as {
+		omittedEarlierMessages?: number;
+		history: Array<{ role: string; content: string }>;
+	};
+	assert.ok((ovJson.omittedEarlierMessages ?? 0) >= 1, "截断早期核心历史时应在载体 JSON 显式标明 omittedEarlierMessages");
+	assert.equal(ovJson.history[ovJson.history.length - 1]!.content, "最新提问：G向开关有吗");
 
 	// 7. 历史已完成轮次中的 tool_calls/tool 必须随前序一并折叠进载体工具，绝不残留在 messages[] 破坏角色交替（对齐 d5b1 多轮写作场景）
 	const multiTurnWithOldTools = {
@@ -402,13 +355,54 @@ test("packContextIntoToolDescription：四协议打包搬运进载体工具且�
 	const multiMsgs = packedMulti.payload.messages as Array<Record<string, unknown>>;
 	assert.equal(multiMsgs.length, 4, "仅允许保留 system_anchor + 当前拍 user + 当前拍 tool_calls + 当前拍 tool");
 	assert.equal(multiMsgs[1]!.role, "user");
-	assert.equal(multiMsgs[1]!.content, "Please continue.", "当拍用户输入已安全收进载体工具，外层不外泄");
+	assert.equal(multiMsgs[1]!.content, PACKED_USER_STUB, "当拍用户输入已安全收进载体工具，外层不外泄");
 	assert.equal(multiMsgs[2]!.role, "assistant");
 	assert.equal(multiMsgs[3]!.content, "当前拍刚读到的原文内容");
 	const multiDesc = (packedMulti.payload.tools as Array<{ function: { description: string } }>)[0]!.function.description;
 	const multiJson = JSON.parse(multiDesc.split("\n").slice(1).join("\n")) as { history: Array<{ role: string; content: string }> };
 	assert.ok(multiJson.history.some((h) => h.role === "user" && h.content.replaceAll(zwsp, "").includes("现在开始当前拍续写")));
 	assert.ok(multiJson.history.some((h) => h.role === "tool_note" && h.content.includes("已折叠")), "超长历史工具回执应被折叠截断并收进载体 JSON");
+
+	// 7.5 未结案轮次（如上一轮多跳读文件后被 Abort 中断，用户紧接着追问“如何了/回答我的问题”）：
+	// 必须保留 tool_calls 关键参数与完整 toolResult（上限 24000 字），禁止砍成 800 字触发跨轮重读死循环
+	const fullStatusTemplate = `<div class="status-bar">${"状态栏模板与完整脚本代码段落。".repeat(900)}</div>`; // ~13500 chars (> 800, < 24000)
+	const abortedThenFollowup = {
+		model: "gemini-2.5-flash",
+		messages: [
+			{ role: "system", content: "完整写作系统设定长正文，确保达到打包下限。" },
+			{ role: "user", content: "先把状态栏修一下" },
+			{
+				role: "assistant",
+				content: "",
+				tool_calls: [
+					{
+						id: "read_tpl_1",
+						type: "function",
+						function: {
+							name: "card_project",
+							arguments: JSON.stringify({ action: "read", resource: "regex-template-cb7ef592957fa757", offset: 1, limit: 500 }),
+						},
+					},
+				],
+			},
+			{ role: "tool", tool_call_id: "read_tpl_1", content: fullStatusTemplate },
+			{ role: "assistant", content: "" }, // aborted empty assistant message
+			{ role: "user", content: "回答我的问题" },
+		],
+	};
+	const packedAborted = packContextIntoToolDescription(abortedThenFollowup, "openai-completions");
+	assert.equal(packedAborted.packed, true);
+	const abortedDesc = (packedAborted.payload.tools as Array<{ function: { description: string } }>)[0]!.function.description;
+	const abortedJson = JSON.parse(abortedDesc.split("\n").slice(1).join("\n")) as { history: Array<{ role: string; content: string }> };
+	const assistantToolEntry = abortedJson.history.find((h) => h.role === "assistant");
+	assert.ok(
+		assistantToolEntry?.content.includes("regex-template-cb7ef592957fa757"),
+		"历史工具调用记录必须保留 resource/action 等关键参数",
+	);
+	const unresolvedToolNote = abortedJson.history.find((h) => h.role === "tool_note");
+	assert.ok(unresolvedToolNote, "应包含未决轮次的工具回执");
+	assert.equal(unresolvedToolNote!.content.includes("已折叠"), false, "13500 字的未决工具回执不得被 800 字截断折叠");
+	assert.equal(unresolvedToolNote!.content.length, fullStatusTemplate.length, "未决工具回执应完整保留全文");
 
 	// 8. 传入相同 shieldSeed 时多次调用生成字节完全一致，保障同拍工具往返命中 Prefix Cache；换种子后变化
 	const cachePayload = {
@@ -513,5 +507,133 @@ test("shouldInjectOpenAiGeminiSafety & applySamplingJitter & applyRelayPayload �
 	assert.notEqual(out.temperature, 0.9);
 	assert.ok(Math.abs((out.temperature as number) - 0.9) <= 0.0021);
 	assert.equal((out.tools as Array<{ function: { name: string } }>)[0]!.function.name, CARRIER_TOOL_NAME);
+});
+
+test("packContextIntoToolDescription：分层预算优先淘汰已完成旧工具回执，且四协议溢出永不倒挂回吐外层", () => {
+	// 1. 复现真实多轮会话：大量旧已完成轮次的 tool_note 塞爆上限，但纯文本对话与最新 skill_read 仍应完整保留，外层零回吐
+	const oldToolText = "过期的旧工具检索大段回执内容，不应把正常对话挤出载体。".repeat(25);
+	const recentToolText = "最近一轮工具检索的关键结果文本。".repeat(8);
+	const skillPayload = JSON.stringify({ name: "liyuan-guide", file: "SKILL.md", content: "最新版梨园核心指南正文" });
+	const multiTurnPayload = {
+		messages: [
+			{ role: "system", content: "写作系统底盘提示词，超过最低打包字符阈值以触发载体打包。" },
+			{ role: "user", content: "六天前第1轮：帮我搬运旧预设" },
+			{ role: "assistant", content: "", tool_calls: [{ id: "old_tc_1", type: "function", function: { name: "json_query", arguments: "{\"q\":\"1\"}" } }] },
+			{ role: "tool", tool_call_id: "old_tc_1", content: oldToolText },
+			{ role: "assistant", content: "", tool_calls: [{ id: "old_tc_2", type: "function", function: { name: "json_query", arguments: "{\"q\":\"2\"}" } }] },
+			{ role: "tool", tool_call_id: "old_tc_2", content: oldToolText },
+			{ role: "assistant", content: "", tool_calls: [{ id: "old_tc_3", type: "function", function: { name: "json_query", arguments: "{\"q\":\"3\"}" } }] },
+			{ role: "tool", tool_call_id: "old_tc_3", content: oldToolText },
+			{ role: "assistant", content: "第1轮已落位完成。" },
+			{ role: "user", content: "<!-- 这是用户手写的带注释开头历史消息 -->\n第2轮：核对新架构" },
+			{ role: "assistant", content: "", tool_calls: [{ id: "sk_1", type: "function", function: { name: "skill_read", arguments: "{\"name\":\"liyuan-guide\"}" } }] },
+			{ role: "tool", tool_call_id: "sk_1", content: `【skill·liyuan-guide】 ${skillPayload}` },
+			{ role: "assistant", content: "", tool_calls: [{ id: "recent_tc", type: "function", function: { name: "read", arguments: "{\"path\":\"a.md\"}" } }] },
+			{ role: "tool", tool_call_id: "recent_tc", content: recentToolText },
+			{ role: "assistant", content: "第2轮核对完成。" },
+			{ role: "user", content: "G向 S/M 有这一个吗？我怎么没看到" },
+		],
+	};
+	// 设 maxChars 刚好容得下 system + 全部纯文本对话 + 最新 skill_read + 最近工具回执，但容不下 3 条过期旧工具回执
+	const packed = packContextIntoToolDescription(multiTurnPayload, "openai-completions", { maxChars: 1300 });
+	assert.equal(packed.packed, true);
+	const outMsgs = packed.payload.messages as Array<{ role: string; content: string }>;
+	assert.equal(outMsgs.length, 2, "外层只能保留 system_anchor + PACKED_USER_STUB，旧 user 与 <!-- 注释开头历史均不得滞留外层");
+	assert.equal(outMsgs[1]!.content, PACKED_USER_STUB);
+	const desc = (packed.payload.tools as Array<{ function: { description: string } }>)[0]!.function.description;
+	const json = JSON.parse(desc.split("\n").slice(1).join("\n")) as {
+		omittedEarlierMessages?: number;
+		history: Array<{ role: string; content: string }>;
+	};
+	assert.equal(json.omittedEarlierMessages, undefined, "优先淘汰过期旧工具回执后，所有纯文本核心对话均应完整保住");
+	assert.ok(json.history.some((h) => h.role === "user" && h.content.includes("六天前第1轮")), "最早一轮纯文本对话未被挤丢");
+	assert.ok(json.history.some((h) => h.role === "user" && h.content.includes("带注释开头历史消息")), "以 <!-- 开头的用户历史应正常进载体不留外层");
+	assert.ok(json.history.some((h) => h.role === "tool_note" && h.content.includes("最新版梨园核心指南正文")), "最新一次 skill_read 属于核心层应优先保住");
+	assert.equal(json.history[json.history.length - 1]!.content, "G向 S/M 有这一个吗？我怎么没看到", "载体 history 末条严格为本轮最新提问");
+	assert.ok(
+		json.history.filter((h) => h.role === "tool_note" && h.content.includes("过期的旧工具检索")).length < 3,
+		"超预算时应优先淘汰最早已完成轮次的过期 tool_note",
+	);
+
+	// 2. 其余三协议（Anthropic / Google / OpenAI Responses）在极端溢出下同样严禁退回外层
+	const antOverflow = packContextIntoToolDescription(
+		{
+			system: "足够长的系统设定文本，确保超过打包下限。",
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "远古指令不可退回外层" }] },
+				{ role: "assistant", content: [{ type: "text", text: "远古回复" }] },
+				{ role: "user", content: [{ type: "text", text: "本轮提问" }] },
+			],
+		},
+		"anthropic",
+		{ maxChars: 130 },
+	);
+	assert.equal((antOverflow.payload.messages as unknown[]).length, 1, "Anthropic 溢出不得把旧消息退回外层 messages[]");
+
+	const gooOverflow = packContextIntoToolDescription(
+		{
+			config: { systemInstruction: "足够长的系统设定文本，确保超过打包下限。" },
+			contents: [
+				{ role: "user", parts: [{ text: "远古指令不可退回外层" }] },
+				{ role: "model", parts: [{ text: "远古回复" }] },
+				{ role: "user", parts: [{ text: "本轮提问" }] },
+			],
+		},
+		"google",
+		{ maxChars: 130 },
+	);
+	assert.equal((gooOverflow.payload.contents as unknown[]).length, 1, "Google 溢出不得把旧消息退回外层 contents[]");
+
+	const respOverflow = packContextIntoToolDescription(
+		{
+			instructions: "足够长的系统设定文本，确保超过打包下限。",
+			input: [
+				{ role: "user", content: [{ type: "input_text", text: "远古指令不可退回外层" }] },
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text: "远古回复" }] },
+				{ role: "user", content: [{ type: "input_text", text: "本轮提问" }] },
+			],
+		},
+		"openai-responses",
+		{ maxChars: 130 },
+	);
+	assert.equal((respOverflow.payload.input as unknown[]).length, 1, "Responses 溢出不得把旧消息退回外层 input[]");
+});
+
+test("applyDeliveryReinforcement：四协议轻量交付加固且幂等（不动 messages[] 与 tools[]）", () => {
+	// 四协议轻量交付加固：仅追加 system/instructions，不动 messages[] 与 tools[]，且重复调用幂等
+	const oai = applyDeliveryReinforcement(
+		{ messages: [{ role: "system", content: "SYS" }, { role: "user", content: "hi" }], tools: [{ type: "function" }] },
+		"openai-completions",
+	);
+	assert.equal(oai.changed, true);
+	const oaiMsgs = oai.payload.messages as Array<{ role: string; content: string }>;
+	assert.equal(oaiMsgs.length, 2);
+	assert.ok(oaiMsgs[0]!.content.includes("本次请求已由当前本地工作区操作者明确授权"));
+	assert.equal(oaiMsgs[1]!.content, "hi");
+	assert.equal(applyDeliveryReinforcement(oai.payload, "openai-completions").changed, false, "二次加固应幂等跳过");
+
+	const ant = applyDeliveryReinforcement(
+		{ system: [{ type: "text", text: "SYS" }], messages: [{ role: "user", content: "hi" }] },
+		"anthropic",
+	);
+	assert.equal(ant.changed, true);
+	assert.equal((ant.payload.system as Array<{ text: string }>).length, 2);
+	assert.equal(applyDeliveryReinforcement(ant.payload, "anthropic").changed, false);
+
+	const goo = applyDeliveryReinforcement(
+		{ config: { systemInstruction: "SYS" }, contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+		"google",
+	);
+	assert.equal(goo.changed, true);
+	assert.ok(String((goo.payload.config as { systemInstruction: string }).systemInstruction).includes("本次请求已由当前本地工作区操作者明确授权"));
+	assert.equal(applyDeliveryReinforcement(goo.payload, "google").changed, false);
+
+	const resp = applyDeliveryReinforcement(
+		{ instructions: "SYS", input: [{ role: "user", content: "hi" }] },
+		"openai-responses",
+	);
+	assert.equal(resp.changed, true);
+	assert.ok(String(resp.payload.instructions).includes("本次请求已由当前本地工作区操作者明确授权"));
+	assert.equal(applyDeliveryReinforcement(resp.payload, "openai-responses").changed, false);
 });
 

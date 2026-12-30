@@ -112,26 +112,15 @@ test("trimStrings 语义与 ST filterString 同义:只削代入的捕获组,不�
 	assert.equal(expandSkinReplacement("[$1]", "m", ["a删b"]), "[a删b]");
 });
 
-test("buildCardFrontSnapshot: 预设自带 regex_scripts 一并收下,且排在卡规则之前", () => {
-	// 酒馆三源顺序 GLOBAL → PRESET → SCOPED(engine.js:108-133);梨园无 GLOBAL
+test("buildCardFrontSnapshot: 仅提取角色卡自身 regex_scripts（酒馆预设已退役为纯素材）", () => {
 	const cardRaw = { data: { name: "卡", extensions: { regex_scripts: [{ ...skinScript, scriptName: "卡的" }] } } };
-	const presetRaw = { prompts: [], extensions: { regex_scripts: [{ ...skinScript, scriptName: "预设的" }] } };
-
-	const both = buildCardFrontSnapshot({ card: "c.png", userName: "u" }, cardRaw, "卡", presetRaw);
-	assert.deepEqual(
-		both.rules.map((r) => r.name),
-		["预设的", "卡的"],
-		"预设规则必须在前——后一条吃的是前一条的产物",
-	);
-
-	// 只有预设有正则:也算有皮肤(此前预设那份从未被读过,状态栏只能靠名字名单猜)
-	const presetOnly = buildCardFrontSnapshot({ card: "c.png", userName: "u" }, null, "", presetRaw);
-	assert.equal(presetOnly.hasSkin, true);
-	assert.deepEqual(presetOnly.rules.map((r) => r.name), ["预设的"]);
-
-	// 不传预设 = 改动前的行为,逐字不变
 	const cardOnly = buildCardFrontSnapshot({ card: "c.png", userName: "u" }, cardRaw, "卡");
+	assert.equal(cardOnly.hasSkin, true);
 	assert.deepEqual(cardOnly.rules.map((r) => r.name), ["卡的"]);
+
+	const empty = buildCardFrontSnapshot({ card: "c.png", userName: "u" }, null, "");
+	assert.equal(empty.hasSkin, false);
+	assert.deepEqual(empty.rules, []);
 });
 
 test("skin 开关:默认开,cardSkinOff 关,setSkinEnabled 幂等往返", () => {
@@ -234,7 +223,7 @@ test("页面级 <style>: 替换串包成围栏整份文档,样式与结构同框
 });
 
 test("页面级: 连续顶层节点整段包一份;<script> 剔掉不进框(不靠一次 CSS 修复给预设 JS 发权限)", () => {
-	// 双人成行 CoT-简约美化-YO 形态:style → 注释 → details → script 四节点
+	// 常见美化正则形态:style → 注释 → details → script 四节点
 	const rule = displayRules([
 		{
 			...pageScopedScript,

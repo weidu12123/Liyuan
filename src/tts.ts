@@ -65,6 +65,7 @@ export async function synthesizeSpeech(
 			input,
 			response_format: "mp3",
 		}),
+		signal: AbortSignal.timeout(60_000),
 	});
 	if (!res.ok) {
 		const errText = await res.text().catch(() => "");

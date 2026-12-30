@@ -3245,21 +3245,8 @@ try{
     if(out.length===1)out.push("default");
     return out;
   };
-  function apiFetchJson(url,init){
-    var f=(g.fetch)||(presetHost&&presetHost.fetch);
-    if(typeof f!=="function")return Promise.resolve(null);
-    return f(url,init).then(function(r){return r.ok?r.json().catch(function(){return null;}):null;}).catch(function(){return null;});
-  }
-  g.loadPreset=function(name){
-    if(isPresetFrameNow())return Promise.resolve(false);
-    var nm=String(name||"").trim();
-    if(!nm)return Promise.resolve(false);
-    return apiFetchJson("/api/presets").then(function(data){
-      var list=(data&&Array.isArray(data.presets))?data.presets:[];
-      var hit=list.find(function(x){return x&&(x.name===nm||x.file===nm);});
-      if(!hit)return false;
-      return apiFetchJson("/api/presets/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({file:hit.file})}).then(function(res){return Boolean(res&&res.ok);});
-    });
+  g.loadPreset=function(_name){
+    return Promise.resolve(false);
   };
   g.getPreset=function(name){
     var target=(!name||name==="in_use"||name===g.getLoadedPresetName())?"in_use":String(name);
@@ -3269,46 +3256,17 @@ try{
     }
     return deepClone(g.default_preset);
   };
-  g.createPreset=function(name,preset){
-    if(isPresetFrameNow())return Promise.resolve(false);
-    if(g.getPresetNames().indexOf(name)>=0)return Promise.resolve(false);
-    return g.createOrReplacePreset(name,preset);
+  g.createPreset=function(_name,_preset){
+    return Promise.resolve(false);
   };
-  g.createOrReplacePreset=function(name,preset,opts){
-    if(isPresetFrameNow())return Promise.resolve(false);
-    var target=(!name||name==="in_use"||name===g.getLoadedPresetName())?"in_use":String(name);
-    var shared=getSharedPresetRaw();
-    if(target==="in_use"){
-      var nextOrig=fromPreset(preset||g.default_preset,shared);
-      mutateObjectInPlace(shared,nextOrig);
-      if(!opts||opts.render!=="none")syncPromptManagerDom(shared);
-      return commitPresetFromSharedState().then(function(){return true;});
-    }
-    var rawToSave=fromPreset(preset||g.default_preset,{});
-    return apiFetchJson("/api/presets/saveas",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:String(name),raw:rawToSave})}).then(function(r){return r?Boolean(r.ok!==false):true;});
+  g.createOrReplacePreset=function(_name,_preset,_opts){
+    return Promise.resolve(false);
   };
-  g.deletePreset=function(name){
-    if(isPresetFrameNow())return Promise.resolve(false);
-    var nm=String(name||"").trim();
-    if(!nm)return Promise.resolve(true);
-    return apiFetchJson("/api/presets").then(function(data){
-      var list=(data&&Array.isArray(data.presets))?data.presets:[];
-      var hit=list.find(function(x){return x&&(x.name===nm||x.file===nm);});
-      if(!hit)return true;
-      return apiFetchJson("/api/presets?file="+encodeURIComponent(hit.file),{method:"DELETE"}).then(function(r){return r?Boolean(r.ok!==false):true;});
-    });
+  g.deletePreset=function(_name){
+    return Promise.resolve(false);
   };
-  g.renamePreset=function(oldName,newName){
-    if(isPresetFrameNow())return Promise.resolve(false);
-    var o=String(oldName||"").trim();
-    var n=String(newName||"").trim();
-    if(!o||!n)return Promise.resolve(false);
-    return apiFetchJson("/api/presets").then(function(data){
-      var list=(data&&Array.isArray(data.presets))?data.presets:[];
-      var hit=list.find(function(x){return x&&(x.name===o||x.file===o);});
-      if(!hit)return false;
-      return apiFetchJson("/api/presets/rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({file:hit.file,name:n})}).then(function(r){return r?Boolean(r.ok!==false):true;});
-    });
+  g.renamePreset=function(_oldName,_newName){
+    return Promise.resolve(false);
   };
   g.replacePreset=function(name,preset,opts){
     if(isPresetFrameNow())return Promise.resolve();

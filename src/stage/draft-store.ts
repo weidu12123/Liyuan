@@ -1,7 +1,8 @@
 /** A beat owns one atomic document. Revisions and the current text commit together. */
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { WS_DRAFTS_DIR, WS_META_DIR, WS_SESSIONS_DIR } from "../workspace-types.ts";
 import type { TurnWorkspace } from "./workspace.ts";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -11,7 +12,14 @@ const component = (s: string) => {
 };
 
 export function draftDirectory(cwd: string, sessionDir: string | undefined, sessionId: string): string {
-	// New card chats and legacy sessions both retain their own scope.
+	if (sessionDir) {
+		const norm = sessionDir.replace(/[\\/]+$/, "");
+		// V3 工作区：<ws>/.liyuan/sessions → <ws>/.liyuan/drafts/<sessionId>
+		if (basename(norm) === WS_SESSIONS_DIR && basename(dirname(norm)) === WS_META_DIR) {
+			return join(dirname(norm), WS_DRAFTS_DIR, component(sessionId));
+		}
+	}
+	// Legacy card chats and flat sessions retain their own scope.
 	return join(sessionDir ? dirname(sessionDir) : join(cwd, ".liyuan"), "稿件", component(sessionId));
 }
 

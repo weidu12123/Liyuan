@@ -1,1601 +1,1317 @@
 /**
- * 「提示词」面板（docs/PLAN-AGENT-SLOTS.md §七，2026-09-08 用户定名与分栏）：
- * - 全局系统提示词：SYSTEM.md（梨园扮演骨架，改后重启生效）+ APPEND_SYSTEM.md
- *   （全局，对所有卡生效——角色相当于原来的预设）+ AGENT_APPEND_SYSTEM.md（同一格的
- *   agent 模式版：扮演轮读前者，agent 轮读后者，二选一）
- * - 局部提示词：这张卡的 AGENTS.md（卡档案）+ 这张卡的 APPEND_SYSTEM.md
- * - 预设库（2026-09-12 用户定序）：导入原样复现 →「装载」设为活动预设 → 块开关拨选项
- *   （人称/基调/文风就是块的 enabled）。**装载即转译、拨开关即转译**：服务端按开关编译、
- *   分流成逐块（预设）条目落进这张卡的提示词文件，没有手动转译；卸载即剥净。
- * - 2026-09-14：① 预设库列表每行可展开块开关（不必装载即可编辑原版——活动预设进草稿，
- *   其余直接写文件），块编辑入口从「活动预设」栏挪进库列表行；② 机制按预设自选——
- *   快速处理（默认：分类照搬，30 秒级）｜深度处理（模型重组，分钟级，产物两条）。
- * - 条目来源标注：标题后缀 `（预设）` / `（世界书·书名）` 是数据（src/prompt-entries.ts），
- *   界面只挂徽标；来源书已卸载的条目标出来（送模时已不送，文件未动）。
+ * 提示词调用链面板（纵向 3 节点骨架 + 右侧编辑器）：
+ * 按真实 LLM 调用顺序从上到下排列 3 个板块：
+ *   1. 启动前加载（全局 SYSTEM.md → 当前模式 APPEND_SYSTEM.md / AGENT_APPEND_SYSTEM.md）
+ *   2. 幕后推演（主循环 skill_read 按需读取的分析文档，读写 /api/stage-skills）
+ *   3. 动笔写正文（当前模式 RP_WRITER.md / AGENT_WRITER.md 可开关条目 + 默认身份声明只读预览）
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-	apiDelete,
-	apiGet,
-	apiGetCacheClear,
-	apiPost,
-	apiPut,
-	downloadJson,
-	type CardAgentsResponse,
-	type CardAgentsSaveResponse,
-	type PresetBlockPatch,
-	type PresetBlockView,
-	type PresetBlocksResponse,
-	type PresetResponse,
-	type PresetsResponse,
-	type RelayPolicyView,
-	type RulesResponse,
-	type RulesSaveResponse,
-} from "../api.ts";
+import { createPortal } from "react-dom";
+import { apiDelete, apiGet, apiPost, apiPut, type RulesResponse, type RulesSaveResponse } from "../api.ts";
 import { renderMarkdown } from "./ArtifactPanel.tsx";
-import { IconChevronLeft, IconClose, IconPreset } from "./icons.tsx";
-import { bumpWatchPanels, ConfirmButton, PanelStatus, SliderField, Toggle, useAction, usePanelData } from "./kit.tsx";
-import { sortAssetItems, useAssetSort } from "../assetSort.ts";
-import { t } from "../i18n/index.ts";
+import {
+	IconChevronDown,
+	IconChevronLeft,
+	IconChevronRight,
+	IconClose,
+	IconPlus,
+} from "./icons.tsx";
+import { bumpWatchPanels, ConfirmButton, PanelStatus, Toggle, useAction, usePanelData } from "./kit.tsx";
+import { getLocale, t } from "../i18n/index.ts";
+import { detectRpUserCouplingMismatch } from "../prompt-coupling.ts";
 import {
 	appendEntry,
 	deleteEntry,
 	escapeEntryText,
 	parsePromptEntries,
+	renderSkillBodyForModel,
 	setEntryContent,
 	toggleEntry,
 	type PromptEntry,
 } from "../../../src/prompt-entries.ts";
 
-export type PromptScope = "system" | "global" | "agent" | "btw" | "card" | "agents";
+const SKILL_ENTRY_OPTS = { maxLevel: 2 } as const;
+const SKILL_WARN_CHARS = 5500;
+
+export type PromptScope = "system" | "global" | "agent" | "rpWriter" | "agentWriter";
+export type PipelineMode = "roleplay" | "agent";
+type PipelineNodeId = "preload" | "reasoning" | "drafting";
 
 export type PresetEditTarget =
-	| {
-			kind?: "prompt";
-			scope: PromptScope;
-			/**
-			 * entry = 查看/编辑指定条目（entryName === "" 表示开头无标题段）
-			 * full  = 查看/编辑整份文件全文
-			 * create = 在该提示词文件下添加新条目
-			 */
-			mode: "entry" | "full" | "create";
-			entryName?: string;
-	  }
-	| {
-			kind: "preset-block";
-			file: string;
-			presetName: string;
-			blockId: string;
-	  }
-	| {
-			kind: "preset-samplers";
-			file: string;
-			presetName: string;
-	  };
+	| { kind: "rule"; scope: PromptScope; mode: "entry" | "full" | "create"; entryName?: string }
+	| { kind: "skill"; dir: string; scope: "global" | "card"; mode?: "entry" | "full" | "create"; entryName?: string }
+	| { kind: "skill-create"; mode: PipelineMode }
+	| { kind: "composer-builtin"; mode: PipelineMode };
 
 interface PromptSlotMeta {
 	scope: PromptScope;
 	title: () => string;
 	file: string;
 	effect: "beat" | "restart";
+	orderTag: () => string;
 	hint: () => string;
 }
 
-const GLOBAL_PROMPT_SLOTS: PromptSlotMeta[] = [
-	{
-		scope: "system",
-		title: () => t("梨园系统提示词"),
-		file: "SYSTEM.md", // i18n-ignore
-		effect: "restart",
-		hint: () => t("梨园底层环境与工作区骨架说明（SYSTEM.md），修改后重启梨园生效。"),
-	},
-	{
-		scope: "global",
-		title: () => t("扮演模式系统提示词"),
-		file: "APPEND_SYSTEM.md", // i18n-ignore
-		effect: "beat",
-		hint: () => t("扮演模式全局常驻系统提示词（APPEND_SYSTEM.md），对所有角色卡的扮演会话生效。"),
-	},
-	{
-		scope: "agent",
-		title: () => t("写作模式系统提示词"),
-		file: "AGENT_APPEND_SYSTEM.md", // i18n-ignore
-		effect: "beat",
-		hint: () => t("写作模式全局常驻系统提示词（AGENT_APPEND_SYSTEM.md），对所有写作模式项目生效。"),
-	},
-	{
-		scope: "btw",
-		title: () => t("助手系统提示词"),
-		file: "BTW_APPEND_SYSTEM.md", // i18n-ignore
-		effect: "beat",
-		hint: () => t("扮演模式旁路助手的底层工作规则（BTW_APPEND_SYSTEM.md）；助手的性格设定请在「角色 → 助手」中修改。"),
-	},
+interface StageSkillItem {
+	dir: string;
+	name: string;
+	description: string;
+	chars: number;
+	enabledChars?: number;
+	hasBuiltinDefault?: boolean;
+	body: string;
+	disabled: boolean;
+	scope: "global" | "card";
+	shadowed?: boolean;
+	shadowedBy?: "global" | "card";
+	mode?: "roleplay" | "agent" | "authoring";
+	guard?: "new-story" | "rp-beat";
+	referenceFiles?: string[];
+}
+
+interface StageSkillsResponse {
+	defaultScope: "global" | "card";
+	skills: StageSkillItem[];
+}
+
+interface PromptPresetSummary {
+	id: string;
+	name: string;
+	mode: PipelineMode;
+	updatedAt: string;
+	skillCount: number;
+	enabledSkillCount: number;
+	enabledWriterCount: number;
+	totalWriterCount: number;
+}
+
+interface PromptPresetsResponse {
+	presets: PromptPresetSummary[];
+}
+
+/** 纯工程参考手册不混入「幕后推演」预设节点（仍在完整技能库管理） */
+const ENGINEERING_GUIDE_NAMES = new Set(["liyuan-guide", "card-authoring"]);
+
+const SYSTEM_SLOT: PromptSlotMeta = {
+	scope: "system",
+	title: () => t("梨园系统提示词"),
+	file: "SYSTEM.md", // i18n-ignore
+	effect: "restart",
+	orderTag: () => t("先加载"),
+	hint: () => t("扮演与写作模式共用的底层环境与工作区契约（SYSTEM.md），修改后重启梨园生效。"),
+};
+
+const ROLEPLAY_SLOT: PromptSlotMeta = {
+	scope: "global",
+	title: () => t("扮演模式系统提示词"),
+	file: "APPEND_SYSTEM.md", // i18n-ignore
+	effect: "beat",
+	orderTag: () => t("后加载"),
+	hint: () => t("扮演模式全局常驻系统提示词（APPEND_SYSTEM.md），对所有角色卡的扮演会话生效。"),
+};
+
+const AGENT_SLOT: PromptSlotMeta = {
+	scope: "agent",
+	title: () => t("写作模式系统提示词"),
+	file: "AGENT_APPEND_SYSTEM.md", // i18n-ignore
+	effect: "beat",
+	orderTag: () => t("后加载"),
+	hint: () => t("写作模式全局常驻系统提示词（AGENT_APPEND_SYSTEM.md），对所有写作模式项目生效。"),
+};
+
+const RP_WRITER_SLOT: PromptSlotMeta = {
+	scope: "rpWriter",
+	title: () => t("扮演动笔提示词"),
+	file: "RP_WRITER.md", // i18n-ignore
+	effect: "beat",
+	orderTag: () => t("起笔前生效"),
+	hint: () => t("扮演模式真正动笔写正文时直接附带的规则条目（如叙事人称、玩家控制、篇幅字数、输入转述、内心描写与去八股）；互斥组内开启一条时自动关闭同组其余。"),
+};
+
+const AGENT_WRITER_SLOT: PromptSlotMeta = {
+	scope: "agentWriter",
+	title: () => t("写作动笔提示词"),
+	file: "AGENT_WRITER.md", // i18n-ignore
+	effect: "beat",
+	orderTag: () => t("起笔前生效"),
+	hint: () => t("写作模式真正动笔写正文时直接附带的规则条目（如叙事人称、篇幅字数、内心描写与去八股）；互斥组内开启一条时自动关闭同组其余。"),
+};
+
+const ALL_SLOTS: PromptSlotMeta[] = [SYSTEM_SLOT, ROLEPLAY_SLOT, AGENT_SLOT, RP_WRITER_SLOT, AGENT_WRITER_SLOT];
+
+function slotsForMode(mode: PipelineMode): PromptSlotMeta[] {
+	return mode === "roleplay" ? [SYSTEM_SLOT, ROLEPLAY_SLOT] : [SYSTEM_SLOT, AGENT_SLOT];
+}
+
+function writerSlotForMode(mode: PipelineMode): PromptSlotMeta {
+	return mode === "roleplay" ? RP_WRITER_SLOT : AGENT_WRITER_SLOT;
+}
+
+/** 互斥单选前缀：同一文件内开启某一组条目（如叙事人称、玩家控制、篇幅字数、输入转述、内心描写）时，自动关闭该组其余条目避免冲突 */
+const MUTEX_GROUPS: ReadonlyArray<{ group: string; prefixes: readonly string[] }> = [
+	{ group: "narrative-person", prefixes: ["叙事人称：", "叙事人称:", "Narrative Person:"] }, // i18n-ignore：条目分组前缀匹配
+	{ group: "player-control", prefixes: ["玩家控制：", "玩家控制:", "Player Control:"] }, // i18n-ignore：条目分组前缀匹配
+	{ group: "prose-length", prefixes: ["篇幅字数：", "篇幅字数:", "Prose Length:"] }, // i18n-ignore：条目分组前缀匹配
+	{ group: "input-handling", prefixes: ["输入转述：", "输入转述:", "Input Handling:"] }, // i18n-ignore：条目分组前缀匹配
+	{ group: "inner-thoughts", prefixes: ["内心描写：", "内心描写:", "Inner Thoughts:"] }, // i18n-ignore：条目分组前缀匹配
 ];
 
-const LOCAL_PROMPT_SLOTS: PromptSlotMeta[] = [
-	{
-		scope: "card",
-		title: () => t("局部系统提示词"),
-		file: "APPEND_SYSTEM.md", // i18n-ignore
-		effect: "beat",
-		hint: () => t("当前角色卡的系统提示词（APPEND_SYSTEM.md），仅对本卡生效；预设转译的身份/破限条目也会落入此处。"),
-	},
-	{
-		scope: "agents",
-		title: () => t("提示词"),
-		file: "AGENTS.md", // i18n-ignore
-		effect: "beat",
-		hint: () => t("当前角色卡的常驻提示词档案（AGENTS.md），包含角色设定、预设写作规则与挂载世界书常驻条目。"),
-	},
-];
-
-const ALL_PROMPT_SLOTS: PromptSlotMeta[] = [...GLOBAL_PROMPT_SLOTS, ...LOCAL_PROMPT_SLOTS];
-
-function contentOfScope(
-	rulesData: RulesResponse | null,
-	agentsData: CardAgentsResponse | null,
-	scope: PromptScope,
-): string {
-	if (scope === "agents") {
-		if (!agentsData) return "";
-		return agentsData.content.trim() ? agentsData.content : agentsData.projection;
+function mutexGroupOfTitle(title: string): string | null {
+	const trimmed = title.trim();
+	for (const { group, prefixes } of MUTEX_GROUPS) {
+		for (const prefix of prefixes) {
+			if (trimmed.startsWith(prefix)) return group;
+		}
 	}
+	return null;
+}
+
+function builtinComposerIdentity(mode: PipelineMode): string {
+	const en = getLocale() === "en";
+	if (mode === "roleplay") {
+		return en
+			? "You are a fiction narrator performing this roleplay beat live. Write vivid, grounded story prose directly from the exact moment the player stopped. If the character card or its lore requests display blocks (such as a status panel, option card, or inner-thought block), output them naturally at the card's specified position and format alongside the prose; never output meta-analysis tags (such as `<descriptive_analysis>`), out-of-character commentary, outlines, tool notes, or wrapping code fences around the whole reply."
+			: "你是正在执笔演出的职业小说叙事者，直接承接玩家最后一刻写出本拍生动剧情正文。若角色卡设定或常驻规则要求附带前端展示块（如状态栏、选项框、内心卡等），按卡内约定位置与格式自然输出；除此之外严禁输出戏外分析标签（如 `<descriptive_analysis>`）、过程旁白、任务汇报或包裹整条回复的外层代码块围栏。"; // i18n-ignore：引擎内置原文镜像
+	}
+	return en
+		? "You are a fiction author currently drafting a story chapter. Write the complete chapter prose directly based on the provided setting, preceding chapters, discussion consensus, chapter notes, style references, and brief. Output story prose only — never output greetings, meta-commentary, outlines, tool notes, wrapping code fences, or closing summaries. Begin with the first line of the chapter and end with its final line."
+		: "你是正在执笔撰写的职业小说作者。请根据提供的作品设定、前文正文、讨论共识、水下推演笔记、文风参考与本章要求，直接写出本章完整正文。严禁输出任何开场寒暄、提纲说明、任务汇报、外层代码块围栏或结尾总结——从正文第一句开始，到本章最后一句结束。"; // i18n-ignore：引擎内置原文镜像
+}
+
+let activePromptEditorDirty = false;
+let promptEditorResetSeq = 0;
+const promptEditorResetListeners = new Set<() => void>();
+
+function bumpPromptEditorReset(): void {
+	promptEditorResetSeq += 1;
+	activePromptEditorDirty = false;
+	for (const fn of promptEditorResetListeners) fn();
+}
+
+function usePromptEditorResetSeq(): number {
+	const [seq, setSeq] = useState(promptEditorResetSeq);
+	useEffect(() => {
+		const onReset = () => setSeq(promptEditorResetSeq);
+		promptEditorResetListeners.add(onReset);
+		return () => {
+			promptEditorResetListeners.delete(onReset);
+		};
+	}, []);
+	return seq;
+}
+
+export function confirmDiscardPromptEditor(): boolean {
+	if (!activePromptEditorDirty) return true;
+	return window.confirm(t("当前编辑内容尚未保存，确定放弃修改并切换吗？"));
+}
+
+const confirmDiscardIfDirty = confirmDiscardPromptEditor;
+
+function contentOfScope(rulesData: RulesResponse | null, scope: PromptScope): string {
 	if (!rulesData) return "";
 	if (scope === "system") return rulesData.system?.content ?? "";
 	if (scope === "global") return rulesData.global?.content ?? "";
 	if (scope === "agent") return rulesData.agent?.content ?? "";
-	if (scope === "btw") return rulesData.btw?.content ?? "";
-	return rulesData.card?.content ?? "";
+	if (scope === "rpWriter") return rulesData.rpWriter?.content ?? "";
+	return rulesData.agentWriter?.content ?? "";
 }
 
-const CHANNEL_LABEL: Record<string, string> = {
-	system: "历史前", // i18n-ignore：用时 t()
-	postHistory: "历史后", // i18n-ignore：用时 t()
-};
-
-const SAMPLER_META: Array<{ key: string; min: number; max: number; step: number; hint: string }> = [
-	{ key: "temperature", min: 0, max: 2, step: 0.01, hint: "越高越随机发散，越低越确定" }, // i18n-ignore：用时 t()
-	{ key: "top_p", min: 0, max: 1, step: 0.01, hint: "核采样：只从累计概率 top_p 的词里选" }, // i18n-ignore：用时 t()
-	{ key: "top_k", min: 0, max: 200, step: 1, hint: "只从概率最高的 k 个词里选（0=不限）" }, // i18n-ignore：用时 t()
-	{ key: "frequency_penalty", min: -2, max: 2, step: 0.01, hint: "惩罚高频词，抑制复读" }, // i18n-ignore：用时 t()
-	{ key: "presence_penalty", min: -2, max: 2, step: 0.01, hint: "惩罚已出现词，鼓励换话题" }, // i18n-ignore：用时 t()
-	{ key: "repetition_penalty", min: 1, max: 2, step: 0.01, hint: "重复惩罚（1=不惩罚）" }, // i18n-ignore：用时 t()
-	{ key: "min_p", min: 0, max: 1, step: 0.01, hint: "过滤概率低于峰值 min_p 倍的词" }, // i18n-ignore：用时 t()
-];
-
-/** 行级对照（投影 vs 文件）：只给「差在哪」的直觉，不追求完整 diff 算法 */
-function diffPreview(base: string, mine: string): string {
-	const a = base.split("\n");
-	const b = mine.split("\n");
-	const setA = new Set(a);
-	const setB = new Set(b);
-	const out: string[] = [];
-	for (const l of a) if (!setB.has(l)) out.push(`- ${l.slice(0, 120)}`);
-	for (const l of b) if (!setA.has(l)) out.push(`+ ${l.slice(0, 120)}`);
-	if (out.length === 0) return t("（与投影无差异）");
-	return out.slice(0, 80).join("\n") + (out.length > 80 ? `\n${t("… 共 {n} 行差异", { n: out.length })}` : "");
+function filterReasoningSkills(skills: StageSkillItem[], mode: PipelineMode): StageSkillItem[] {
+	// 节点 2 只纳管带当前模式守卫的推演主文档（必定会被 guard 强制触发 skill_read）；
+	// 不带 guard 的普通技能不混入节点 2，统一归左侧「管理全部技能」，避免用户加了却不被模型读取。
+	const wantedGuard = mode === "roleplay" ? "rp-beat" : "new-story";
+	return skills.filter((s) => {
+		if (ENGINEERING_GUIDE_NAMES.has(s.name)) return false;
+		if (s.guard !== wantedGuard) return false;
+		if (mode === "roleplay") return s.mode !== "authoring" && s.mode !== "agent";
+		return s.mode !== "roleplay";
+	});
 }
 
-/** 条目来源徽标：只认标题后缀这一个协议（PromptEntry.source），不搜正文措辞。带来源的条目由服务端同步持有 */
-function SourceBadge({ entry }: { entry: PromptEntry }) {
-	const s = entry.source;
-	if (!s) return null;
-	if (s.kind === "preset") return <span className="preset-src-badge preset" title={t("预设转译条目：随预设装载/开关自动更新")}>{t("预设")}</span>;
-	return (
-		<span className="preset-src-badge lore" title={t("挂载书常驻条目的镜像：挂上就有、卸下就没、书改了跟着改")}>
-			{t("世界书·{book}", { book: s.book })}
-		</span>
-	);
+function guardLabel(guard?: "new-story" | "rp-beat"): string | null {
+	if (guard === "rp-beat") return t("演前守卫");
+	if (guard === "new-story") return t("新章守卫");
+	return null;
 }
 
 export function PresetPanel({
 	toast,
-	editorTarget = null,
+	activeMode = "roleplay",
+	editorTarget,
 	onChangeEditorTarget,
-	section = "all",
+	onOpenSkillLibrary,
 }: {
 	toast: (level: "info" | "warning" | "error", text: string) => void;
+	activeMode?: PipelineMode;
 	editorTarget?: PresetEditTarget | null;
 	onChangeEditorTarget?: (target: PresetEditTarget | null) => void;
-	section?: "all" | "prompts" | "library";
+	onOpenSkillLibrary?: () => void;
 }) {
-	const files = usePanelData(() => apiGet<PresetsResponse>("/api/presets"), { cacheKey: "/api/presets", watchAgent: true });
-	const [assetSort] = useAssetSort();
 	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true });
-	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
+	const skillData = usePanelData(() => apiGet<StageSkillsResponse>("/api/stage-skills", { bypassCache: true }), {
+		cacheKey: "/api/stage-skills",
+		watchAgent: true,
+	});
+	const presetsData = usePanelData(
+		() => apiGet<PromptPresetsResponse>("/api/prompt-presets", { bypassCache: true }),
+		{ cacheKey: "/api/prompt-presets", watchAgent: true },
+	);
 	const { busy, run } = useAction(toast);
 
-	const [tab, setTab] = useState<"global" | "local" | "library">(section === "library" ? "library" : "global");
-	const activeTab: "global" | "local" | "library" =
-		section === "library" ? "library" : section === "prompts" && tab === "library" ? "global" : tab;
-	const [showDiff, setShowDiff] = useState(false);
+	const [viewMode, setViewMode] = useState<PipelineMode>(activeMode);
+	useEffect(() => {
+		setViewMode(activeMode);
+	}, [activeMode]);
+	const [presetMenuOpen, setPresetMenuOpen] = useState(false);
+	const [saveModalOpen, setSaveModalOpen] = useState(false);
+	const [saveName, setSaveName] = useState("");
+	const presetMenuRef = useRef<HTMLDivElement | null>(null);
+	const saveInputRef = useRef<HTMLInputElement | null>(null);
+	const [openNodes, setOpenNodes] = useState<Record<PipelineNodeId, boolean>>({
+		preload: true,
+		reasoning: false,
+		drafting: false,
+	});
 	const [openScopes, setOpenScopes] = useState<Record<PromptScope, boolean>>({
 		system: false,
 		global: false,
 		agent: false,
-		btw: false,
-		card: false,
-		agents: false,
+		rpWriter: true,
+		agentWriter: true,
 	});
-	const [openAgentsCats, setOpenAgentsCats] = useState<Record<"preset" | "lorebook" | "custom", boolean>>({
-		preset: false,
-		lorebook: false,
-		custom: false,
-	});
+	const [openSkillKeys, setOpenSkillKeys] = useState<Record<string, boolean>>({});
 
-	const saveScopeContent = useCallback(
-		async (scope: PromptScope, content: string) => {
-			if (scope === "agents") {
-				const r = await apiPut<CardAgentsSaveResponse>("/api/card-agents", { content });
-				toast("info", t("卡档案已保存（{n} 字），下一拍生效", { n: r.chars.toLocaleString() }));
-				apiGetCacheClear("/api/presets");
-				apiGetCacheClear("/api/preset");
-				apiGetCacheClear("/api/lorebook");
-				files.reload();
-				agents.reload();
-				bumpWatchPanels();
-				return;
-			}
-			const r = await apiPut<RulesSaveResponse>("/api/rules", { scope, content });
-			if (scope === "system") {
-				toast("info", t("SYSTEM.md 已保存（{n} 字）——重启梨园后生效", { n: r.chars.toLocaleString() }));
-			} else {
-				toast("info", t("已保存（{n} 字），下一拍生效", { n: r.chars.toLocaleString() }));
-			}
-			if (scope === "card") {
-				apiGetCacheClear("/api/presets");
-				apiGetCacheClear("/api/preset");
-				files.reload();
-			}
-			rules.reload();
-			bumpWatchPanels();
-		},
-		[toast, rules, agents, files],
-	);
+	useEffect(() => {
+		setPresetMenuOpen(false);
+	}, [viewMode]);
 
-	const togglePromptEntry = (scope: PromptScope, rawText: string, entryName: string, enabled: boolean) =>
-		run(async () => {
-			const next = toggleEntry(rawText, entryName, enabled);
-			if (next === null) return;
-			await saveScopeContent(scope, next);
-		});
+	useEffect(() => {
+		if (!presetMenuOpen) return;
+		const onMouseDown = (ev: MouseEvent) => {
+			if (presetMenuRef.current && !presetMenuRef.current.contains(ev.target as Node)) {
+				setPresetMenuOpen(false);
+			}
+		};
+		const onKeyDown = (ev: KeyboardEvent) => {
+			if (ev.key === "Escape") {
+				ev.preventDefault();
+				ev.stopPropagation();
+				setPresetMenuOpen(false);
+			}
+		};
+		window.addEventListener("mousedown", onMouseDown);
+		window.addEventListener("keydown", onKeyDown);
+		return () => {
+			window.removeEventListener("mousedown", onMouseDown);
+			window.removeEventListener("keydown", onKeyDown);
+		};
+	}, [presetMenuOpen]);
 
-	const toggleScopeAccordion = (slot: PromptSlotMeta, entries: PromptEntry[]) => {
-		const willOpen = !openScopes[slot.scope];
-		setOpenScopes((prev) => ({ ...prev, [slot.scope]: willOpen }));
-		// 若该文件只有单段无标题正文（如 SYSTEM.md），展开时同步在右侧展开编辑器，免去二次点击
-		if (willOpen && entries.length <= 1 && (!entries[0] || !entries[0].name)) {
-			onChangeEditorTarget?.({
-				scope: slot.scope,
-				mode: entries.length === 1 ? "entry" : "full",
-				entryName: entries[0]?.name ?? "",
-			});
-		}
+	useEffect(() => {
+		if (!saveModalOpen) return;
+		const timer = window.setTimeout(() => saveInputRef.current?.focus(), 20);
+		const onKeyDown = (ev: KeyboardEvent) => {
+			if (ev.key === "Escape" && !busy) {
+				ev.preventDefault();
+				ev.stopPropagation();
+				setSaveModalOpen(false);
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => {
+			window.clearTimeout(timer);
+			window.removeEventListener("keydown", onKeyDown);
+		};
+	}, [saveModalOpen, busy]);
+
+	const toggleNode = (id: PipelineNodeId) => {
+		setOpenNodes((prev) => ({ ...prev, [id]: !prev[id] }));
 	};
 
-	// ---------------- 预设库：装载 / 保存（2026-09-14 用户定序：先编辑原版，再装载处理） ----------------
+	const openEditor = (next: PresetEditTarget | null) => {
+		if (!onChangeEditorTarget) return;
+		if (!confirmDiscardIfDirty()) return;
+		onChangeEditorTarget(next);
+	};
 
-	/** 装载：设为活动预设（config.preset）——服务端随即按开关转译进这张卡的提示词文件（首次约 30 秒，问一次模型）。
-	 *  重新装载（活动预设）：丢弃草稿与这份预设的声明缓存，全部重问一次模型后重落条目。 */
-	const loadPreset = (file: string, redeclare = false) =>
-		run(async () => {
-			await apiPost("/api/presets/select", { file, ...(redeclare ? { redeclare: true } : {}) });
+	const saveSlotRaw = async (scope: PromptScope, nextContent: string, okMsg: string) => {
+		await apiPut<RulesSaveResponse>("/api/rules", { scope, content: nextContent });
+		toast("info", okMsg);
+		rules.reload();
+		bumpWatchPanels();
+	};
+
+	const onResetSlot = (slot: PromptSlotMeta) => {
+		if (!confirmDiscardIfDirty()) return;
+		void run(async () => {
+			await apiPut<RulesSaveResponse>("/api/rules", { scope: slot.scope, reset: true });
 			toast(
 				"info",
-				redeclare
-					? t("已重新装载——重问一次模型（约 30 秒）后落新条目")
-					: t("已装载并转译——在上方预设库里展开该预设拨开关即自动更新"),
+				slot.effect === "restart"
+					? t("{title}已恢复默认——重启梨园后生效", { title: slot.title() })
+					: t("{title}已恢复默认", { title: slot.title() }),
 			);
-			if (editorTarget?.kind === "preset-samplers") {
-				const hit = files.data?.presets.find((f) => f.file === file);
-				onChangeEditorTarget?.(
-					hit ? { kind: "preset-samplers", file: hit.file, presetName: hit.name } : null,
-				);
+			bumpPromptEditorReset();
+			rules.reload();
+			bumpWatchPanels();
+			if (editorTarget?.kind === "rule" && editorTarget.scope === slot.scope && editorTarget.mode === "entry") {
+				onChangeEditorTarget?.({ kind: "rule", scope: slot.scope, mode: "full" });
 			}
-			apiGetCacheClear("/api/presets");
-			apiGetCacheClear("/api/rules");
-			apiGetCacheClear("/api/card-agents");
-			files.reload();
-			rules.reload();
-			agents.reload();
-			bumpWatchPanels();
 		});
-
-	/** 卸载：不再使用活动预设（文件保留在库里；卡文件里的预设条目由服务端剥净） */
-	const unloadPreset = () =>
-		run(async () => {
-			await apiPost("/api/presets/select", { file: null });
-			toast("info", t("已卸载——预设文件保留在库里"));
-			if (editorTarget?.kind === "preset-samplers") onChangeEditorTarget?.(null);
-			apiGetCacheClear("/api/presets");
-			apiGetCacheClear("/api/rules");
-			apiGetCacheClear("/api/card-agents");
-			files.reload();
-			rules.reload();
-			agents.reload();
-			bumpWatchPanels();
-		});
-
-	const [relayOverride, setRelayOverride] = useState<RelayPolicyView | null>(null);
-	const relayDraftRef = useRef<RelayPolicyView | null>(null);
-	const pendingRelaySavesRef = useRef(0);
-	const relaySaveChainRef = useRef<Promise<void>>(Promise.resolve());
-	useEffect(() => {
-		if (files.data?.relayPolicy && pendingRelaySavesRef.current === 0) {
-			relayDraftRef.current = files.data.relayPolicy;
-			setRelayOverride(null);
-		}
-	}, [files.data?.relayPolicy]);
-	const relayPolicy = relayOverride ?? files.data?.relayPolicy ?? {};
-
-	const updateRelayPolicy = (patch: Partial<RelayPolicyView>) => {
-		const nextPolicy: RelayPolicyView = {
-			...(relayDraftRef.current ?? files.data?.relayPolicy ?? {}),
-			...patch,
-		};
-		relayDraftRef.current = nextPolicy;
-		setRelayOverride(nextPolicy);
-		pendingRelaySavesRef.current += 1;
-		relaySaveChainRef.current = relaySaveChainRef.current
-			.then(async () => {
-				await apiPut("/api/config", { relayPolicy: nextPolicy });
-				toast("info", t("已更新发包中转设置"));
-				apiGetCacheClear("/api/presets");
-				bumpWatchPanels();
-			})
-			.catch((err) => {
-				toast("error", err instanceof Error ? err.message : String(err));
-			})
-			.finally(() => {
-				pendingRelaySavesRef.current = Math.max(0, pendingRelaySavesRef.current - 1);
-				if (pendingRelaySavesRef.current === 0) {
-					files.reload();
-				}
-			});
 	};
 
-	// ---------------- 库内任意预设：不装载也能展开拨开关（2026-09-14 用户点名） ----------------
+	const onResetMode = () => {
+		if (!confirmDiscardIfDirty()) return;
+		setPresetMenuOpen(false);
+		void run(async () => {
+			const res = await apiPost<{ ok: boolean; systemChanged?: boolean }>("/api/prompt-presets/reset", {
+				mode: viewMode,
+			});
+			const baseMsg =
+				viewMode === "roleplay" ? t("扮演模式已初始化为默认") : t("写作模式已初始化为默认");
+			toast("info", res.systemChanged ? t("{msg}（SYSTEM.md 有变动，重启梨园后生效）", { msg: baseMsg }) : baseMsg);
+			bumpPromptEditorReset();
+			rules.reload();
+			skillData.reload();
+			presetsData.reload();
+			bumpWatchPanels();
+			if (editorTarget?.kind === "rule" && editorTarget.mode === "entry") {
+				onChangeEditorTarget?.({ kind: "rule", scope: editorTarget.scope, mode: "full" });
+			} else if (editorTarget?.kind === "skill" && editorTarget.mode === "entry") {
+				onChangeEditorTarget?.({ kind: "skill", dir: editorTarget.dir, scope: editorTarget.scope, mode: "full" });
+			}
+		});
+	};
 
-	type BlockRow = PresetBlockView & { content: string };
-	const [openFile, setOpenFile] = useState<string | null>(null);
-	const [renamingFile, setRenamingFile] = useState<string | null>(null);
-	const [renameValue, setRenameValue] = useState("");
-	const [blockDetails, setBlockDetails] = useState<Record<string, { dirty: boolean; blocks: BlockRow[] } | undefined>>({});
-	const blockPatchQueue = useRef<Map<string, Map<string, boolean>>>(new Map());
-	const blockPatchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-	const loadBlocks = useCallback(async (file: string) => {
-		try {
-			const r = await apiGet<PresetBlocksResponse>(`/api/presets/blocks?file=${encodeURIComponent(file)}`);
-			setBlockDetails((prev) => ({
-				...prev,
-				[file]: {
-					dirty: r.dirty,
-					blocks: r.blocks.map((b) => ({ ...b, marker: b.marker === true, content: b.content ?? "" })),
-				},
-			}));
-		} catch (e) {
-			toast("error", e instanceof Error ? e.message : String(e));
-		}
-	}, [toast]);
-
-	const expandPreset = (file: string) => {
-		if (openFile === file) {
-			setOpenFile(null);
+	const onApplyPreset = (preset: PromptPresetSummary) => {
+		if (!confirmDiscardIfDirty()) return;
+		if (!window.confirm(t("应用预设「{name}」？这将替换当前模式的三个板块配置（系统提示词、推演技能与执笔规则）。", { name: preset.name }))) {
 			return;
 		}
-		setOpenFile(file);
-		void loadBlocks(file);
-	};
-
-	/** 拨开关：本地即时反馈＋280ms 合并写回。活动预设进草稿并即时重转译（刷新局部提示词）；其余直接写原版文件 */
-	const toggleLibraryBlock = (file: string, id: string, enabled: boolean) => {
-		setBlockDetails((prev) => {
-			const cur = prev[file];
-			if (!cur) return prev;
-			return { ...prev, [file]: { ...cur, blocks: cur.blocks.map((b) => (b.id === id ? { ...b, enabled } : b)) } };
-		});
-		const m = blockPatchQueue.current.get(file) ?? new Map<string, boolean>();
-		m.set(id, enabled);
-		blockPatchQueue.current.set(file, m);
-		if (blockPatchTimer.current) clearTimeout(blockPatchTimer.current);
-		blockPatchTimer.current = setTimeout(() => {
-			const batch = [...blockPatchQueue.current.entries()].map(([file, m]) => ({
-				file,
-				blocks: [...m.entries()].map(([id, enabled]) => ({ id, enabled })),
-			}));
-			blockPatchQueue.current.clear();
-			for (const b of batch) {
-				void apiPut("/api/presets/blocks", b)
-					.then(() => {
-						if (b.file === activeFile) {
-							setDirty(true);
-							apiGetCacheClear("/api/rules");
-							apiGetCacheClear("/api/card-agents");
-							rules.reload();
-							agents.reload();
-						}
-						bumpWatchPanels();
-					})
-					.catch((e) => toast("error", e instanceof Error ? e.message : String(e)));
-			}
-		}, 280);
-	};
-
-	/** 卡档案（刀3）：删除回投影 */
-	const deleteAgents = () =>
-		run(async () => {
-			await apiDelete("/api/card-agents");
-			toast("info", t("已删除卡档案——回到自动投影"));
-			if (editorTarget && (!editorTarget.kind || editorTarget.kind === "prompt") && editorTarget.scope === "agents") {
-				onChangeEditorTarget?.(null);
-			}
-			agents.reload();
-			bumpWatchPanels();
-		});
-
-	// ---------------- 活动预设草稿状态 ----------------
-
-	type FullPresetResponse = PresetResponse & {
-		dirty?: boolean;
-		preset: { name: string; samplers: Record<string, number>; blocks: Array<PresetBlockView & { content?: string }> } | null;
-	};
-	const PRESET_FULL_PATH = "/api/preset?full=1&working=1";
-
-	const [dirty, setDirty] = useState(false);
-	const [missing, setMissing] = useState<string | undefined>();
-	const activeFile = files.data?.active ?? null;
-
-	const loadFromDisk = useCallback(async () => {
-		try {
-			const r = await apiGet<FullPresetResponse>(PRESET_FULL_PATH);
-			setMissing(r.missing);
-			setDirty(r.dirty === true);
-		} catch {
-			// ignore
-		}
-	}, []);
-
-	useEffect(() => {
-		if (files.data === null) return;
-		if (activeFile) void loadFromDisk();
-		else {
-			setDirty(false);
-			setMissing(undefined);
-		}
-		if (openFile) void loadBlocks(openFile);
-	}, [activeFile, files.data, loadFromDisk, openFile, loadBlocks]);
-
-	const saveToDisk = () =>
-		run(async () => {
-			await apiPost("/api/preset/save", {});
-			setDirty(false);
-			files.reload();
-			if (openFile) void loadBlocks(openFile);
-			bumpWatchPanels();
-		}, t("预设已保存到文件"));
-
-	const revertDraft = () =>
-		run(async () => {
-			await apiPost("/api/preset/revert", {});
-			await loadFromDisk();
-			if (openFile) void loadBlocks(openFile);
-			apiGetCacheClear("/api/rules");
-			apiGetCacheClear("/api/card-agents");
-			rules.reload();
-			agents.reload();
-			bumpWatchPanels();
-		}, t("已恢复为文件中的版本"));
-
-	const doImport = async (file: File) => {
-		try {
-			const json = JSON.parse(await file.text()) as Record<string, unknown>;
-			const r = await apiPost<{ file: string; kind: "st" | "rp"; blockCount: number; enabledCount: number }>(
-				"/api/presets/import",
-				{ name: file.name.replace(/\.json$/i, ""), json },
-			);
-			toast("info", t("已导入预设库（{blocks} 条 · 启用 {enabled}）——已设为活动预设并转译", { blocks: r.blockCount, enabled: r.enabledCount }));
-			apiGetCacheClear("/api/presets");
-			apiGetCacheClear("/api/rules");
-			apiGetCacheClear("/api/card-agents");
-			files.reload();
-			rules.reload();
-			agents.reload();
-			bumpWatchPanels();
-		} catch (e) {
-			toast("error", e instanceof Error ? e.message : String(e));
-		}
-	};
-
-	const doExport = async (file: string) => {
-		try {
-			const r = await apiGet<{ name: string; json: unknown }>(`/api/presets/export?file=${encodeURIComponent(file)}`);
-			downloadJson(`${r.name}.json`, r.json);
-		} catch (e) {
-			toast("error", e instanceof Error ? e.message : String(e));
-		}
-	};
-
-	const removePreset = (file: string) =>
-		run(async () => {
-			await apiDelete(`/api/presets?file=${encodeURIComponent(file)}`);
-			if (openFile === file) setOpenFile(null);
-			if (
-				(editorTarget?.kind === "preset-block" || editorTarget?.kind === "preset-samplers") &&
-				editorTarget.file === file
-			) {
-				onChangeEditorTarget?.(null);
-			}
-			files.reload();
-		}, t("已从预设库删除"));
-
-	const submitRenamePreset = (file: string) => {
-		const nextName = renameValue.trim();
-		if (!nextName) return;
+		setPresetMenuOpen(false);
 		void run(async () => {
-			const r = await apiPost<{ ok: boolean; file: string }>("/api/presets/rename", {
-				file,
-				name: nextName,
+			const res = await apiPost<{ ok: boolean; systemChanged?: boolean }>("/api/prompt-presets/apply", {
+				id: preset.id,
 			});
-			setRenamingFile(null);
-			if (r.file && r.file !== file) {
-				setBlockDetails((prev) => {
-					const cur = prev[file];
-					if (!cur) return prev;
-					const copy = { ...prev, [r.file]: cur };
-					delete copy[file];
-					return copy;
-				});
-				if (openFile === file) setOpenFile(r.file);
-				if (
-					(editorTarget?.kind === "preset-block" || editorTarget?.kind === "preset-samplers") &&
-					editorTarget.file === file
-				) {
-					onChangeEditorTarget?.({ ...editorTarget, file: r.file, presetName: nextName });
+			const baseMsg = t("已切换预设「{name}」", { name: preset.name });
+			toast("info", res.systemChanged ? t("{msg}（SYSTEM.md 有变动，重启梨园后生效）", { msg: baseMsg }) : baseMsg);
+			bumpPromptEditorReset();
+			rules.reload();
+			skillData.reload();
+			presetsData.reload();
+			bumpWatchPanels();
+			if (editorTarget?.kind === "rule" && editorTarget.mode === "entry") {
+				onChangeEditorTarget?.({ kind: "rule", scope: editorTarget.scope, mode: "full" });
+			} else if (editorTarget?.kind === "skill" && editorTarget.mode === "entry") {
+				onChangeEditorTarget?.({ kind: "skill", dir: editorTarget.dir, scope: editorTarget.scope, mode: "full" });
+			}
+		});
+	};
+
+	const onDeletePreset = (preset: PromptPresetSummary) => {
+		void run(async () => {
+			await apiDelete(`/api/prompt-presets?id=${encodeURIComponent(preset.id)}`);
+			toast("info", t("已删除预设「{name}」", { name: preset.name }));
+			presetsData.reload();
+			bumpWatchPanels();
+		});
+	};
+
+	const onSavePreset = () => {
+		const trimmed = saveName.trim();
+		if (!trimmed) {
+			toast("warning", t("请填写预设名称"));
+			return;
+		}
+		const willOverwrite = modePresets.some((p) => p.name.trim().toLowerCase() === trimmed.toLowerCase());
+		if (willOverwrite && !window.confirm(t("已有同名预设「{name}」，确认覆盖保存吗？", { name: trimmed }))) {
+			return;
+		}
+		void run(async () => {
+			const res = await apiPost<{ ok: boolean; preset: PromptPresetSummary; overwritten?: boolean }>(
+				"/api/prompt-presets",
+				{ name: trimmed, mode: viewMode },
+			);
+			setSaveModalOpen(false);
+			setSaveName("");
+			toast(
+				"info",
+				res.overwritten
+					? t("已更新预设「{name}」", { name: res.preset.name })
+					: t("已保存预设「{name}」", { name: res.preset.name }),
+			);
+			presetsData.reload();
+			bumpWatchPanels();
+		});
+	};
+
+	const onToggleEntry = (slot: PromptSlotMeta, entry: PromptEntry, enabled: boolean) => {
+		let next = contentOfScope(rules.data, slot.scope);
+		if (enabled) {
+			const group = mutexGroupOfTitle(entry.title);
+			if (group) {
+				for (const other of parsePromptEntries(next)) {
+					if (other.name === entry.name || !other.enabled) continue;
+					if (mutexGroupOfTitle(other.title) === group) {
+						next = toggleEntry(next, other.name, false) ?? next;
+					}
 				}
 			}
-			files.reload();
-			rules.reload();
-			agents.reload();
-			bumpWatchPanels();
-		}, t("已重命名预设"));
+		}
+		const toggled = toggleEntry(next, entry.name, enabled);
+		if (toggled === null) return;
+		void run(() =>
+			saveSlotRaw(
+				slot.scope,
+				toggled,
+				t("{title}：{state}", {
+					title: entry.title || slot.title(),
+					state: enabled ? t("已开启") : t("已关闭"),
+				}),
+			),
+		);
 	};
 
-	const renderEntryRow = (
-		slot: PromptSlotMeta,
-		rawText: string,
-		entries: PromptEntry[],
-		e: PromptEntry,
-		hidePresetBadge = false,
-	) => {
-		const isSelected =
-			editorTarget !== null &&
-			(!editorTarget.kind || editorTarget.kind === "prompt") &&
-			editorTarget.scope === slot.scope &&
-			editorTarget.mode === "entry" &&
-			editorTarget.entryName === e.name;
-		const entryLabel = e.title || (entries.length === 1 ? slot.title() : t("（开头）"));
-		return (
-			<div
-				key={e.name || "__preamble__"}
-				className={`lore-item preset-block global-entry-row ${e.enabled ? "" : "off"} ${isSelected ? "active open" : ""}`}
-			>
-				<div className="lore-head">
-					<button
-						type="button"
-						className="preset-block-toggle"
-						aria-pressed={isSelected}
-						onClick={() =>
-							onChangeEditorTarget?.(
-								isSelected
-									? null
-									: {
-											scope: slot.scope,
-											mode: "entry",
-											entryName: e.name,
-										},
-							)
-						}
-					>
-						<div className="block-info">
-							<span className="lore-title">{entryLabel}</span>
-							{!(hidePresetBadge && e.source?.kind === "preset") && <SourceBadge entry={e} />}
-							<span className="lore-meta">
-								{e.name
-									? t("{n} 字 · {state}", {
-											n: e.content.length.toLocaleString(),
-											state: e.enabled ? t("开") : t("关"),
-										})
-									: t("{n} 字", {
-											n: e.content.length.toLocaleString(),
-										})}
-							</span>
-						</div>
-					</button>
-					{e.name !== "" && (
-						<div className="preset-block-acts">
-							<Toggle
-								checked={e.enabled}
-								disabled={busy}
-								onChange={(v) => void togglePromptEntry(slot.scope, rawText, e.name, v)}
-							/>
-						</div>
+	const onToggleSkill = (skill: StageSkillItem, enabled: boolean) => {
+		void run(async () => {
+			// 同模式下带同一 guard（如 rp-beat）的两份互斥推演文档，开启一份时自动关闭其余同 guard 文档，避免双读打架
+			if (enabled && skill.guard) {
+				const conflicting = reasoningSkills.filter(
+					(other) =>
+						!(other.dir === skill.dir && other.scope === skill.scope) &&
+						!other.disabled &&
+						other.guard === skill.guard,
+				);
+				for (const other of conflicting) {
+					await apiPost("/api/stage-skills", {
+						dir: other.dir,
+						scope: other.scope,
+						name: other.name,
+						description: other.description,
+						body: other.body,
+						disabled: true,
+					});
+				}
+			}
+			await apiPost("/api/stage-skills", {
+				dir: skill.dir,
+				scope: skill.scope,
+				name: skill.name,
+				description: skill.description,
+				body: skill.body,
+				disabled: !enabled,
+			});
+			toast(
+				"info",
+				t("{title}：{state}", {
+					title: skill.name,
+					state: enabled ? t("已开启") : t("已关闭"),
+				}),
+			);
+			skillData.reload();
+			bumpWatchPanels();
+		});
+	};
+
+	const onToggleSkillEntry = (skill: StageSkillItem, entry: PromptEntry, enabled: boolean) => {
+		const nextBody = toggleEntry(skill.body, entry.name, enabled, SKILL_ENTRY_OPTS);
+		if (nextBody === null) return;
+		void run(async () => {
+			await apiPost("/api/stage-skills", {
+				dir: skill.dir,
+				scope: skill.scope,
+				name: skill.name,
+				description: skill.description,
+				body: nextBody,
+				disabled: skill.disabled,
+			});
+			toast(
+				"info",
+				t("{title}：{state}", {
+					title: entry.title || skill.name,
+					state: enabled ? t("已开启") : t("已关闭"),
+				}),
+			);
+			skillData.reload();
+			bumpWatchPanels();
+		});
+	};
+
+	const onResetSkill = (skill: StageSkillItem) => {
+		if (!confirmDiscardIfDirty()) return;
+		void run(async () => {
+			await apiPost("/api/stage-skills", {
+				dir: skill.dir,
+				scope: skill.scope,
+				reset: true,
+			});
+			toast("info", t("{title}已恢复默认", { title: skill.name }));
+			bumpPromptEditorReset();
+			skillData.reload();
+			bumpWatchPanels();
+			if (
+				editorTarget?.kind === "skill" &&
+				editorTarget.dir === skill.dir &&
+				editorTarget.scope === skill.scope &&
+				editorTarget.mode === "entry"
+			) {
+				onChangeEditorTarget?.({ kind: "skill", dir: skill.dir, scope: skill.scope, mode: "full" });
+			}
+		});
+	};
+
+	const modeSlots = useMemo(() => slotsForMode(viewMode), [viewMode]);
+	const writerSlot = useMemo(() => writerSlotForMode(viewMode), [viewMode]);
+	const writerEntries = useMemo(
+		() => parsePromptEntries(contentOfScope(rules.data, writerSlot.scope)),
+		[rules.data, writerSlot.scope],
+	);
+	const writerEnabledCount = useMemo(() => writerEntries.filter((e) => e.enabled).length, [writerEntries]);
+	const reasoningSkills = useMemo(
+		() => filterReasoningSkills(skillData.data?.skills ?? [], viewMode),
+		[skillData.data, viewMode],
+	);
+	const activeReasoningSkill = useMemo(
+		() => reasoningSkills.find((s) => !s.disabled) ?? null,
+		[reasoningSkills],
+	);
+	const activeReasoningEntryStats = useMemo(() => {
+		if (!activeReasoningSkill) return null;
+		const entries = parsePromptEntries(activeReasoningSkill.body, SKILL_ENTRY_OPTS);
+		return {
+			enabled: entries.filter((e) => e.enabled).length,
+			total: entries.length,
+		};
+	}, [activeReasoningSkill]);
+	const modePresets = useMemo(
+		() => (presetsData.data?.presets ?? []).filter((p) => p.mode === viewMode),
+		[presetsData.data, viewMode],
+	);
+	const rpUserCoupling = useMemo(() => {
+		if (viewMode !== "roleplay") return null;
+		return detectRpUserCouplingMismatch(reasoningSkills, writerEntries);
+	}, [viewMode, reasoningSkills, writerEntries]);
+
+	const renderCouplingNotice = (location: "reasoning" | "drafting") => {
+		if (!rpUserCoupling) return null;
+		const { kind, activeSkill, activeWriterEntry, suggestedWriterEntry, suggestedSkill } = rpUserCoupling;
+		if (location === "reasoning") {
+			const msg =
+				kind === "skill-user-writer-off"
+					? t("节点 2 已开启扮演 {{user}} 推演，但节点 3 当前为「{entry}」，推演出的 {{user}} 心理在正文会被拦住。", {
+							entry: activeWriterEntry.title,
+						})
+					: t("节点 2 当前为不扮演 {{user}} 版，但节点 3 开启了「{entry}」，正文演 {{user}} 时会缺少演前推演。", {
+							entry: activeWriterEntry.title,
+						});
+			return (
+				<div className="pp-coupling-warn" role="status">
+					<span className="pp-coupling-warn-text">{msg}</span>
+					{suggestedWriterEntry && (
+						<button
+							type="button"
+							className="act pp-coupling-warn-act"
+							disabled={busy}
+							onClick={() => onToggleEntry(writerSlot, suggestedWriterEntry, true)}
+						>
+							{t("同步节点 3 为「{entry}」", { entry: suggestedWriterEntry.title })}
+						</button>
 					)}
 				</div>
+			);
+		}
+		const msg =
+			kind === "skill-user-writer-off"
+				? t("节点 3 当前为「{entry}」，但节点 2 开启了扮演 {{user}} 版（{skill}），多推演的 {{user}} 心理会被正文规则拦住。", {
+						entry: activeWriterEntry.title,
+						skill: activeSkill.name,
+					})
+				: t("节点 3 已开启「{entry}」，但节点 2 仍是不扮演 {{user}} 版（{skill}），演前不会为 {{user}} 做心理推演。", {
+						entry: activeWriterEntry.title,
+						skill: activeSkill.name,
+					});
+		return (
+			<div className="pp-coupling-warn" role="status">
+				<span className="pp-coupling-warn-text">{msg}</span>
+				{suggestedSkill && (
+					<button
+						type="button"
+						className="act pp-coupling-warn-act"
+						disabled={busy}
+						onClick={() => onToggleSkill(suggestedSkill, true)}
+					>
+						{t("同步节点 2 为「{skill}」", { skill: suggestedSkill.name })}
+					</button>
+				)}
 			</div>
 		);
 	};
 
-	const renderPromptSlot = (slot: PromptSlotMeta) => {
-		const rawText = contentOfScope(rules.data, agents.data, slot.scope);
-		const entries = parsePromptEntries(rawText);
-		const isOpen = openScopes[slot.scope];
-		const isPromptTarget =
-			editorTarget !== null &&
-			(!editorTarget.kind || editorTarget.kind === "prompt") &&
-			editorTarget.scope === slot.scope;
-		const isFullSelected = isPromptTarget && editorTarget.mode === "full";
-		const isCreateSelected = isPromptTarget && editorTarget.mode === "create";
-		const isProjection = slot.scope === "agents" && agents.data?.active === "projection";
+	const activeNode: PipelineNodeId | null = useMemo(() => {
+		if (!editorTarget) return null;
+		if (editorTarget.kind === "rule") {
+			if (editorTarget.scope === "global" || editorTarget.scope === "rpWriter") {
+				if (viewMode !== "roleplay") return null;
+			}
+			if (editorTarget.scope === "agent" || editorTarget.scope === "agentWriter") {
+				if (viewMode !== "agent") return null;
+			}
+			return editorTarget.scope === "rpWriter" || editorTarget.scope === "agentWriter" ? "drafting" : "preload";
+		}
+		if (editorTarget.kind === "skill-create") {
+			return editorTarget.mode === viewMode ? "reasoning" : null;
+		}
+		if (editorTarget.kind === "skill") {
+			return reasoningSkills.some((s) => s.dir === editorTarget.dir && s.scope === editorTarget.scope)
+				? "reasoning"
+				: null;
+		}
+		return editorTarget.mode === viewMode ? "drafting" : null;
+	}, [editorTarget, viewMode, reasoningSkills]);
+
+	const renderPreloadSlot = (slot: PromptSlotMeta) => {
+		const raw = contentOfScope(rules.data, slot.scope);
+		const entries = parsePromptEntries(raw);
+		const enabledCount = entries.filter((e) => e.enabled).length;
+		const totalCount = entries.length;
+		const expanded = openScopes[slot.scope];
+		const isFullActive =
+			editorTarget?.kind === "rule" && editorTarget.scope === slot.scope && editorTarget.mode === "full";
+
 		return (
-			<div
-				key={slot.scope}
-				className={`lore-item preset-block global-prompt-group ${isOpen ? "open" : ""}`}
-			>
-				<div className="lore-head global-prompt-head">
+			<div key={slot.scope} className={`global-prompt-group pp-doc-group ${expanded ? "open" : ""}`}>
+				<div className="global-prompt-head">
 					<button
 						type="button"
-						className="preset-block-toggle"
-						aria-expanded={isOpen}
-						onClick={() => toggleScopeAccordion(slot, entries)}
+						className="global-prompt-toggle"
+						onClick={() => setOpenScopes((prev) => ({ ...prev, [slot.scope]: !prev[slot.scope] }))}
 					>
-						<span className={`group-caret ${isOpen ? "open" : ""}`}>▸</span>
-						<div className="block-info">
-							<span className="lore-title">{slot.title()}</span>
-							<span className="preset-src-badge">{slot.file}</span>
-							{isProjection && <span className="preset-src-badge">{t("投影")}</span>}
-							<span className="lore-meta">
-								{entries.length > 1
-									? t("{count} 条 · {n} 字", {
-											count: entries.length,
-											n: rawText.length.toLocaleString(),
-										})
-									: t("{n} 字", { n: rawText.length.toLocaleString() })}
+						<span className="global-prompt-caret">
+							{expanded ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+						</span>
+						<span className="global-prompt-meta">
+							<span className="global-prompt-title-row">
+								<span className="global-prompt-title">{slot.title()}</span>
+								<span className="global-prompt-count">
+									{totalCount > 0 ? `${enabledCount}/${totalCount}` : t("空")}
+								</span>
 							</span>
-						</div>
+							<span className="pp-doc-file-line">
+								<span className="global-prompt-file">{slot.file}</span>
+								<span className="pp-mini-tag">{slot.orderTag()}</span>
+							</span>
+						</span>
 					</button>
-					<div className="preset-block-acts">
-						<button
-							type="button"
-							className={`act ${isFullSelected ? "active" : ""}`}
-							title={t("在右侧展开整份文件查看或编辑")}
-							onClick={() =>
-								onChangeEditorTarget?.(
-									isFullSelected ? null : { scope: slot.scope, mode: "full" },
-								)
-							}
-						>
-							{t("全文")}
-						</button>
-					</div>
+					<button
+						type="button"
+						className={`act ${isFullActive ? "primary" : ""}`}
+						onClick={() => openEditor({ kind: "rule", scope: slot.scope, mode: "full" })}
+					>
+						{t("全文")}
+					</button>
 				</div>
-				{isOpen && (
-					<div className="preset-block-body global-prompt-entries">
-						<div className="field-hint" style={{ marginBottom: 6 }}>
-							{slot.hint()}
-						</div>
-						{isProjection && (
-							<div className="field-hint" style={{ marginBottom: 6 }}>
-								{t("还没有卡档案——当前卡内容以自动投影提供。")}
-							</div>
-						)}
-						{slot.scope === "agents" ? (
-							<div className="agents-subcat-list">
-								{(
-									[
-										{
-											key: "preset" as const,
-											label: t("预设"),
-											items: entries.filter((e) => e.source?.kind === "preset"),
-											emptyHint: t("暂无预设转译条目。"),
-										},
-										{
-											key: "lorebook" as const,
-											label: t("世界书"),
-											items: entries.filter((e) => e.source?.kind === "lorebook"),
-											emptyHint: t("暂无挂载世界书常驻条目。"),
-										},
-										{
-											key: "custom" as const,
-											label: t("自定义"),
-											items: entries.filter((e) => !e.source),
-											emptyHint: t("暂无自定义条目，点击下方「＋ 添加条目」编写。"),
-										},
-									]
-								).map((cat) => {
-									const catOpen = openAgentsCats[cat.key];
-									const catChars = cat.items.reduce((sum, item) => sum + item.content.length, 0);
+				{expanded && (
+					<div className="global-prompt-body">
+						<div className="global-prompt-hint">{slot.hint()}</div>
+						{totalCount === 0 ? (
+							<div className="v3-np-empty">{t("暂无条目")}</div>
+						) : (
+							<div className="v3-np-rows">
+								{entries.map((entry) => {
+									const isActive =
+										editorTarget?.kind === "rule" &&
+										editorTarget.scope === slot.scope &&
+										editorTarget.mode === "entry" &&
+										(editorTarget.entryName ?? "") === entry.name;
 									return (
 										<div
-											key={cat.key}
-											className={`lore-item preset-block agents-subcat-group ${catOpen ? "open" : ""}`}
+											key={entry.name || "__lead__"}
+											className={`v3-np-row ${!entry.enabled ? "off" : ""} ${isActive ? "active" : ""}`}
 										>
-											<div className="lore-head agents-subcat-head">
-												<button
-													type="button"
-													className="preset-block-toggle"
-													aria-expanded={catOpen}
-													onClick={() =>
-														setOpenAgentsCats((prev) => ({
-															...prev,
-															[cat.key]: !prev[cat.key],
-														}))
-													}
-												>
-													<span className={`group-caret ${catOpen ? "open" : ""}`}>▸</span>
-													<div className="block-info">
-														<span className="lore-title">{cat.label}</span>
-														<span className="lore-meta">
-															{t("{count} 条 · {n} 字", {
-																count: cat.items.length,
-																n: catChars.toLocaleString(),
-															})}
-														</span>
-													</div>
-												</button>
-											</div>
-											{catOpen && (
-												<div className="preset-block-body agents-subcat-entries">
-													{cat.items.length === 0 ? (
-														<div className="sp-empty">{cat.emptyHint}</div>
-													) : (
-														cat.items.map((e) =>
-															renderEntryRow(slot, rawText, entries, e, cat.key === "preset"),
-														)
-													)}
-												</div>
-											)}
+											<button
+												type="button"
+												className="v3-np-row-main"
+												onClick={() =>
+													openEditor({
+														kind: "rule",
+														scope: slot.scope,
+														mode: "entry",
+														entryName: entry.name,
+													})
+												}
+											>
+												<span className="v3-np-row-name">{entry.title || t("（开头无标题段）")}</span>
+											</button>
+											<Toggle
+												checked={entry.enabled}
+												disabled={busy}
+												onChange={(v) => onToggleEntry(slot, entry, v)}
+											/>
 										</div>
 									);
 								})}
 							</div>
-						) : (
-							<>
-								{entries.length === 0 && (
-									<div className="sp-empty">{t("暂无条目，点击下方「＋ 添加条目」或右上角「全文」编写。")}</div>
-								)}
-								{entries.map((e) => renderEntryRow(slot, rawText, entries, e))}
-							</>
 						)}
-						<div className="panel-row" style={{ marginTop: 6 }}>
+						<div className="v3-np-inline-acts" style={{ marginTop: 4 }}>
 							<button
 								type="button"
-								className={`act ${isCreateSelected ? "active" : ""}`}
-								disabled={busy}
-								onClick={() => {
-									if (slot.scope === "agents") {
-										setOpenAgentsCats((prev) => ({ ...prev, custom: true }));
-									}
-									onChangeEditorTarget?.({
-										scope: slot.scope,
-										mode: "create",
-									});
-								}}
+								className="act"
+								onClick={() => openEditor({ kind: "rule", scope: slot.scope, mode: "create" })}
 							>
-								{t("＋ 添加条目")}
+								<IconPlus size={12} />
+								<span>{t("添加条目")}</span>
 							</button>
-							{slot.scope === "agents" && agents.data && (
-								<>
-									<button type="button" className="act" disabled={busy} onClick={() => setShowDiff((v) => !v)}>
-										{showDiff ? t("收起对照") : t("对照投影")}
-									</button>
-									{agents.data.exists && (
-										<ConfirmButton
-											className="act preset-del-btn"
-											disabled={busy}
-											confirmText={t("确认删除（回到投影）")}
-											onConfirm={() => void deleteAgents()}
-										>
-											{t("删除")}
-										</ConfirmButton>
-									)}
-								</>
-							)}
+							<ConfirmButton
+								className="act"
+								disabled={busy}
+								confirmText={t("确认恢复默认")}
+								onConfirm={() => onResetSlot(slot)}
+							>
+								{t("恢复默认")}
+							</ConfirmButton>
 						</div>
-						{slot.scope === "agents" && showDiff && agents.data && (
-							<pre className="field-hint" style={{ whiteSpace: "pre-wrap", maxHeight: 260, overflow: "auto", marginTop: 6 }}>
-								{diffPreview(agents.data.projection, agents.data.content || agents.data.projection)}
-							</pre>
-						)}
 					</div>
 				)}
 			</div>
 		);
 	};
 
-	return (
-		<div className="panel-body">
-			{section !== "library" && (
-				<div className="preset-tabs" role="tablist">
-					<button
-						type="button"
-						role="tab"
-						aria-selected={activeTab === "global"}
-						className={`preset-tab ${activeTab === "global" ? "active" : ""}`}
-						onClick={() => {
-							if (
-								editorTarget &&
-								(editorTarget.kind === "preset-block" ||
-									editorTarget.kind === "preset-samplers" ||
-									!GLOBAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
-							) {
-								onChangeEditorTarget?.(null);
-							}
-							setTab("global");
-						}}
-					>
-						{t("全局系统提示词")}
-					</button>
-					<button
-						type="button"
-						role="tab"
-						aria-selected={activeTab === "local"}
-						className={`preset-tab ${activeTab === "local" ? "active" : ""}`}
-						onClick={() => {
-							if (
-								editorTarget &&
-								(editorTarget.kind === "preset-block" ||
-									editorTarget.kind === "preset-samplers" ||
-									!LOCAL_PROMPT_SLOTS.some((s) => s.scope === editorTarget.scope))
-							) {
-								onChangeEditorTarget?.(null);
-							}
-							setTab("local");
-						}}
-					>
-						{t("局部提示词")}
-						{agents.data?.active === "projection" ? <span className="preset-tab-count">{t("投影")}</span> : null}
-					</button>
-					{section === "all" && (
-						<button
-							type="button"
-							role="tab"
-							aria-selected={activeTab === "library"}
-							className={`preset-tab ${activeTab === "library" ? "active" : ""}`}
-							onClick={() => {
-								if (editorTarget && editorTarget.kind !== "preset-block" && editorTarget.kind !== "preset-samplers") {
-									onChangeEditorTarget?.(null);
-								}
-								setTab("library");
-							}}
-						>
-							{t("预设库")}
-							{activeFile ? <span className="preset-tab-count">{t("已装载")}</span> : null}
-						</button>
-					)}
+	const renderReasoningBody = () => {
+		const isCreateActive = editorTarget?.kind === "skill-create" && editorTarget.mode === viewMode;
+		return (
+			<div className="pp-node-body">
+				<div className="global-prompt-hint">
+					{t("仅显示当前模式带守卫的推演主文档（单选生效）；展开文档可像节点 1、3 一样增删或开关条目，模型 skill_read 时仅读取开启条目。")}
 				</div>
-			)}
-
-			{activeTab === "global" && (
-				<>
-					<PanelStatus loading={rules.loading} error={rules.error} hasData={!!rules.data} />
-					{rules.data && (
-						<div className="global-prompt-list">
-							{GLOBAL_PROMPT_SLOTS.map((slot) => renderPromptSlot(slot))}
+				{renderCouplingNotice("reasoning")}
+				{skillData.error && <div className="panel-error">{skillData.error}</div>}
+				{reasoningSkills.length === 0 ? (
+					<div className="pp-placeholder-slot">
+						<div className="pp-placeholder-head">
+							<span className="pp-placeholder-title">{t("暂无推演文档")}</span>
+							<span className="pp-mini-tag">{t("空")}</span>
 						</div>
-					)}
-				</>
-			)}
-
-			{activeTab === "local" && (
-				<>
-					<PanelStatus
-						loading={rules.loading || agents.loading}
-						error={rules.error || agents.error}
-						hasData={Boolean(rules.data && agents.data)}
-					/>
-					{rules.data && agents.data && (
-						<div className="global-prompt-list">
-							{LOCAL_PROMPT_SLOTS.map((slot) => renderPromptSlot(slot))}
-						</div>
-					)}
-				</>
-			)}
-
-			{activeTab === "library" && (
-				<>
-					<section className="sp-section">
-						<div className="preset-chan-head">
-							<h4>{t("中转设置")}</h4>
-						</div>
-						<div className="preset-chan-head" style={{ marginTop: 8 }}>
-							<span style={{ fontSize: 12, color: "var(--ink-2)" }}>{t("工具交稿")}</span>
-							<div className="seg-row" role="group" aria-label={t("工具交稿")}>
-								<button
-									type="button"
-									className={`seg ${(relayPolicy.toolOutputMode ?? "auto") === "auto" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ toolOutputMode: "auto" })}
+						<p className="pp-placeholder-desc">
+							{t("当前模式下没有带守卫的推演主文档，可点击下方按钮新建，或前往全部技能库为已有技能开启守卫。")}
+						</p>
+					</div>
+				) : (
+					<div className="global-prompt-list">
+						{reasoningSkills.map((skill) => {
+							const skillKey = `${skill.scope}:${skill.dir}`;
+							const expanded =
+								openSkillKeys[skillKey] !== undefined ? openSkillKeys[skillKey] : !skill.disabled;
+							const entries = parsePromptEntries(skill.body, SKILL_ENTRY_OPTS);
+							const enabledCount = entries.filter((e) => e.enabled).length;
+							const totalCount = entries.length;
+							const effectiveChars =
+								typeof skill.enabledChars === "number"
+									? skill.enabledChars
+									: renderSkillBodyForModel(skill.body).length;
+							const overBudget = effectiveChars > SKILL_WARN_CHARS;
+							const gLabel = guardLabel(skill.guard);
+							const isFullActive =
+								editorTarget?.kind === "skill" &&
+								editorTarget.dir === skill.dir &&
+								editorTarget.scope === skill.scope &&
+								(editorTarget.mode ?? "full") === "full";
+							return (
+								<div
+									key={skillKey}
+									className={`global-prompt-group pp-doc-group ${expanded ? "open" : ""} ${skill.disabled ? "off" : ""}`}
 								>
-									{t("自动恢复")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.toolOutputMode === "on" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ toolOutputMode: "on" })}
-								>
-									{t("强制工具")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.toolOutputMode === "off" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ toolOutputMode: "off" })}
-								>
-									{t("不启用")}
-								</button>
-							</div>
-						</div>
-						<div className="preset-chan-head" style={{ marginTop: 8 }}>
-							<span style={{ fontSize: 12, color: "var(--ink-2)" }}>{t("输入搬运")}</span>
-							<div className="seg-row" role="group" aria-label={t("输入搬运")}>
-								<button
-									type="button"
-									className={`seg ${(relayPolicy.contextPackMode ?? "auto") === "auto" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ contextPackMode: "auto" })}
-								>
-									{t("自动重试")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.contextPackMode === "tool-desc" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ contextPackMode: "tool-desc" })}
-								>
-									{t("工具打包")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.contextPackMode === "off" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ contextPackMode: "off" })}
-								>
-									{t("不启用")}
-								</button>
-							</div>
-						</div>
-						<div className="preset-chan-head" style={{ marginTop: 8 }}>
-							<span style={{ fontSize: 12, color: "var(--ink-2)" }}>{t("防路由护盾")}</span>
-							<div className="seg-row" role="group" aria-label={t("防路由护盾")}>
-								<button
-									type="button"
-									className={`seg ${(relayPolicy.antiRouteShield ?? "off") === "off" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ antiRouteShield: "off" })}
-								>
-									{t("不启用")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.antiRouteShield === "head" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ antiRouteShield: "head" })}
-								>
-									{t("首尾")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.antiRouteShield === "deep" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ antiRouteShield: "deep" })}
-								>
-									{t("深度")}
-								</button>
-								<button
-									type="button"
-									className={`seg ${relayPolicy.antiRouteShield === "scramble" ? "active" : ""}`}
-									onClick={() => updateRelayPolicy({ antiRouteShield: "scramble" })}
-								>
-									{t("强混淆")}
-								</button>
-							</div>
-						</div>
-					</section>
-					<section className="sp-section">
-						<div className="preset-chan-head">
-							<h4>{t("预设库")}</h4>
-							<label className="drawer-btn" title={t("导入酒馆预设 JSON（原文存档，导入后自动装载）")}>
-								{t("导入")}
-								<input
-									type="file"
-									accept=".json,application/json"
-									hidden
-									onChange={(e) => {
-										const f = e.target.files?.[0];
-										if (f) void doImport(f);
-										e.target.value = "";
-									}}
-								/>
-							</label>
-						</div>
-						<PanelStatus loading={files.loading} error={files.error} hasData={!!files.data} />
-						<div className="global-prompt-list">
-							{sortAssetItems(files.data?.presets ?? [], assetSort, {
-								isActive: (p) => activeFile === p.file,
-								lastUsedAt: (p) => p.lastUsedAt ?? 0,
-								mtimeMs: (p) => p.mtimeMs ?? 0,
-								name: (p) => p.name,
-							}).map((p) => {
-								const isActive = activeFile === p.file;
-								const detail = blockDetails[p.file];
-								const isExpanded = openFile === p.file;
-								const isDirtyPreset = Boolean((isActive && dirty) || detail?.dirty);
-								const isSamplersSelected =
-									editorTarget?.kind === "preset-samplers" && editorTarget.file === p.file;
-								const visibleBlocks = detail ? detail.blocks.filter((b) => !b.marker) : [];
-								return (
-									<div
-										key={p.file}
-										className={`lore-item preset-block global-prompt-group ${isExpanded ? "open" : ""}`}
-									>
-										<div className="lore-head global-prompt-head">
+									<div className="global-prompt-head">
+										<button
+											type="button"
+											className="global-prompt-toggle"
+											onClick={() =>
+												setOpenSkillKeys((prev) => ({ ...prev, [skillKey]: !expanded }))
+											}
+										>
+											<span className="global-prompt-caret">
+												{expanded ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+											</span>
+											<span className="global-prompt-meta">
+												<span className="global-prompt-title-row">
+													<span className="global-prompt-title">{skill.name}</span>
+													<span className="global-prompt-count">
+														{totalCount > 0 ? `${enabledCount}/${totalCount}` : t("空")}
+													</span>
+												</span>
+												<span className="pp-doc-file-line">
+													<span className={`global-prompt-file ${overBudget ? "pp-char-warn" : ""}`}>
+														{t("{n} 字", { n: effectiveChars.toLocaleString() })}
+													</span>
+													{gLabel && <span className="pp-mini-tag accent">{gLabel}</span>}
+													{skill.scope === "card" && <span className="pp-mini-tag">{t("当前工作区")}</span>}
+													{skill.shadowed && <span className="pp-mini-tag">{t("被覆盖")}</span>}
+												</span>
+											</span>
+										</button>
+										<div className="pp-doc-head-acts">
 											<button
 												type="button"
-												className="preset-block-toggle"
-												aria-expanded={isExpanded}
-												title={t("展开块开关（不必装载即可编辑原版）")}
-												onClick={() => expandPreset(p.file)}
+												className={`act ${isFullActive ? "primary" : ""}`}
+												onClick={() =>
+													openEditor({ kind: "skill", dir: skill.dir, scope: skill.scope, mode: "full" })
+												}
 											>
-												<span className={`group-caret ${isExpanded ? "open" : ""}`}>▸</span>
-												<div className="block-info">
-													<span className="lore-title">{p.name}</span>
-													{isActive && <span className="preset-src-badge preset">{t("活动预设")}</span>}
-													{detail && (
-														<span className="lore-meta">
-															{t("{count} 条", { count: visibleBlocks.length })}
-														</span>
-													)}
-												</div>
+												{t("全文")}
 											</button>
-											<div className="preset-block-acts">
+											<Toggle
+												checked={!skill.disabled}
+												disabled={busy}
+												onChange={(v) => onToggleSkill(skill, v)}
+											/>
+										</div>
+									</div>
+									{expanded && (
+										<div className="global-prompt-body">
+											<div className="global-prompt-hint">
+												{skill.description || t("（无触发说明）")}
+											</div>
+											{overBudget && (
+												<div className="pp-skill-budget-warn">
+													{t("当前生效字数：{n} 字（接近 6,000 字跨轮保留上限，超长范例建议拆至 references/）", {
+														n: effectiveChars.toLocaleString(),
+													})}
+												</div>
+											)}
+											{totalCount === 0 ? (
+												<div className="v3-np-empty">{t("暂无条目")}</div>
+											) : (
+												<div className="v3-np-rows">
+													{entries.map((entry) => {
+														const isActive =
+															editorTarget?.kind === "skill" &&
+															editorTarget.dir === skill.dir &&
+															editorTarget.scope === skill.scope &&
+															editorTarget.mode === "entry" &&
+															(editorTarget.entryName ?? "") === entry.name;
+														return (
+															<div
+																key={entry.name || "__lead__"}
+																className={`v3-np-row ${!entry.enabled ? "off" : ""} ${isActive ? "active" : ""}`}
+															>
+																<button
+																	type="button"
+																	className="v3-np-row-main"
+																	onClick={() =>
+																		openEditor({
+																			kind: "skill",
+																			dir: skill.dir,
+																			scope: skill.scope,
+																			mode: "entry",
+																			entryName: entry.name,
+																		})
+																	}
+																>
+																	<span className="v3-np-row-name">
+																		{entry.title || t("（开头无标题段）")}
+																	</span>
+																</button>
+																<Toggle
+																	checked={entry.enabled}
+																	disabled={busy}
+																	onChange={(v) => onToggleSkillEntry(skill, entry, v)}
+																/>
+															</div>
+														);
+													})}
+												</div>
+											)}
+											<div className="v3-np-inline-acts" style={{ marginTop: 4 }}>
 												<button
 													type="button"
 													className="act"
-													disabled={busy}
-													title={
-														isActive
-															? t("丢弃草稿与声明缓存，重新编译并重问一次模型（约 30 秒）")
-															: undefined
+													onClick={() =>
+														openEditor({ kind: "skill", dir: skill.dir, scope: skill.scope, mode: "create" })
 													}
-													onClick={() => void loadPreset(p.file, isActive)}
 												>
-													{isActive ? t("重新装载") : t("装载")}
+													<IconPlus size={12} />
+													<span>{t("添加条目")}</span>
 												</button>
-												{isActive && (
+												{skill.hasBuiltinDefault && (
 													<ConfirmButton
 														className="act"
 														disabled={busy}
-														confirmText={t("确认卸载（卡文件里的预设条目一并移除，预设文件保留）")}
-														onConfirm={() => void unloadPreset()}
+														confirmText={t("确认恢复默认")}
+														onConfirm={() => onResetSkill(skill)}
 													>
-														{t("卸载")}
+														{t("恢复默认")}
 													</ConfirmButton>
 												)}
 											</div>
 										</div>
-										{isExpanded && (
-											<div className="preset-block-body global-prompt-entries">
-												<div className="panel-row" style={{ marginBottom: 4 }}>
-													{isActive && (
-														<>
-															<button
-																type="button"
-																className="act"
-																disabled={busy || !isDirtyPreset}
-																title={t("把未落盘的改动写回预设文件")}
-																onClick={() => void saveToDisk()}
-															>
-																{isDirtyPreset ? t("保存 *") : t("保存")}
-															</button>
-															<button
-																type="button"
-																className="act"
-																disabled={busy || !isDirtyPreset}
-																onClick={() => void revertDraft()}
-															>
-																{t("还原")}
-															</button>
-															<button
-																type="button"
-																className={`act ${isSamplersSelected ? "active" : ""}`}
-																disabled={busy}
-																onClick={() =>
-																	onChangeEditorTarget?.(
-																		isSamplersSelected
-																			? null
-																			: {
-																					kind: "preset-samplers",
-																					file: p.file,
-																					presetName: p.name,
-																				},
-																	)
-																}
-															>
-																{t("采样参数")}
-															</button>
-														</>
-													)}
-													<button
-														type="button"
-														className={`act ${renamingFile === p.file ? "active" : ""}`}
-														disabled={busy}
-														onClick={() => {
-															if (renamingFile === p.file) {
-																setRenamingFile(null);
-															} else {
-																setRenamingFile(p.file);
-																setRenameValue(p.name);
-															}
-														}}
-													>
-														{t("重命名")}
-													</button>
-													<button type="button" className="act" disabled={busy} onClick={() => void doExport(p.file)}>
-														{t("导出")}
-													</button>
-													<ConfirmButton
-														className="act preset-del-btn"
-														disabled={busy}
-														confirmText={t("确认删除")}
-														onConfirm={() => void removePreset(p.file)}
-													>
-														{t("删除")}
-													</ConfirmButton>
-												</div>
-												{renamingFile === p.file && (
-													<div className="panel-row" style={{ marginBottom: 6 }}>
-														<input
-															className="panel-search"
-															style={{ flex: 1, minWidth: 0 }}
-															value={renameValue}
-															disabled={busy}
-															autoFocus
-															placeholder={t("输入新预设名…")}
-															onChange={(ev) => setRenameValue(ev.target.value)}
-															onKeyDown={(ev) => {
-																if (ev.key === "Enter") submitRenamePreset(p.file);
-																if (ev.key === "Escape") setRenamingFile(null);
-															}}
-														/>
-														<button
-															type="button"
-															className="act"
-															disabled={busy || !renameValue.trim() || renameValue.trim() === p.name}
-															onClick={() => submitRenamePreset(p.file)}
-														>
-															{t("确定")}
-														</button>
-														<button
-															type="button"
-															className="act"
-															disabled={busy}
-															onClick={() => setRenamingFile(null)}
-														>
-															{t("取消")}
-														</button>
-													</div>
-												)}
-												{!detail && <div className="field-hint">{t("读取中…")}</div>}
-												{detail && (
-													<>
-														{isDirtyPreset && (
-															<div className="field-hint preset-dirty-hint">
-																{t("有未保存修改：已转译、已用于对话；点「保存」写回预设文件。")}
-															</div>
-														)}
-														{visibleBlocks.length === 0 && (
-															<div className="sp-empty">{t("该预设没有可拨的块。")}</div>
-														)}
-														{visibleBlocks.map((b) => {
-															const isSelected =
-																editorTarget?.kind === "preset-block" &&
-																editorTarget.file === p.file &&
-																editorTarget.blockId === b.id;
-															return (
-																<div
-																	key={b.id}
-																	className={`lore-item preset-block global-entry-row ${b.enabled ? "" : "off"} ${isSelected ? "active open" : ""}`}
-																>
-																	<div className="lore-head">
-																		<button
-																			type="button"
-																			className="preset-block-toggle"
-																			aria-pressed={isSelected}
-																			onClick={() =>
-																				onChangeEditorTarget?.(
-																					isSelected
-																						? null
-																						: {
-																								kind: "preset-block",
-																								file: p.file,
-																								presetName: p.name,
-																								blockId: b.id,
-																							},
-																				)
-																			}
-																		>
-																			<div className="block-info">
-																				<span className="lore-title">{b.name || b.id}</span>
-																				<span className="lore-meta">
-																					{t("{n} 字 · {channel}", {
-																						n: b.content.length.toLocaleString(),
-																						channel: CHANNEL_LABEL[b.channel] ? t(CHANNEL_LABEL[b.channel]) : b.channel,
-																					})}
-																					{b.depth !== undefined ? t(" · 深度{depth}", { depth: b.depth }) : ""}
-																				</span>
-																			</div>
-																		</button>
-																		<div className="preset-block-acts">
-																			<Toggle
-																				checked={b.enabled}
-																				disabled={busy}
-																				onChange={(v) => toggleLibraryBlock(p.file, b.id, v)}
-																			/>
-																		</div>
-																	</div>
-																</div>
-															);
-														})}
-														<div className="field-hint">
-															{t("拨开关＝编辑这份预设的原版选项：活动预设进草稿（「保存」落盘）并即时重转译；未装载的直接写文件，装载时生效。")}
-														</div>
-													</>
-												)}
-											</div>
-										)}
+									)}
+								</div>
+							);
+						})}
+					</div>
+				)}
+				<div className="v3-np-inline-acts pp-node-foot">
+					<button
+						type="button"
+						className={`act ${isCreateActive ? "primary" : ""}`}
+						onClick={() => openEditor({ kind: "skill-create", mode: viewMode })}
+					>
+						<IconPlus size={12} />
+						<span>{t("新建推演文档")}</span>
+					</button>
+					{onOpenSkillLibrary && (
+						<button type="button" className="act" onClick={onOpenSkillLibrary}>
+							{t("管理全部技能")}
+						</button>
+					)}
+				</div>
+			</div>
+		);
+	};
+
+	const renderDraftingBody = () => {
+		const isBuiltinActive = editorTarget?.kind === "composer-builtin" && editorTarget.mode === viewMode;
+		return (
+			<div className="pp-node-body">
+				<div className="global-prompt-hint">
+					{viewMode === "roleplay"
+						? t("真正写本拍正文的那一次调用（stage_perform）。下面开启的条目会在起笔前直接送给模型，可随时开关、修改或新增。")
+						: t("真正写本章正文的那一次调用（story_compose）。下面开启的条目会在起笔前直接送给模型，可随时开关、修改或新增。")}
+				</div>
+				{renderCouplingNotice("drafting")}
+				<div className="global-prompt-list">{renderPreloadSlot(writerSlot)}</div>
+				<button
+					type="button"
+					className={`pp-builtin-row ${isBuiltinActive ? "active" : ""}`}
+					onClick={() => openEditor({ kind: "composer-builtin", mode: viewMode })}
+				>
+					<span className="pp-builtin-meta">
+						<span className="pp-skill-title-row">
+							<span className="pp-skill-name">{t("默认执笔身份")}</span>
+							<span className="pp-mini-tag">{t("引擎内置")}</span>
+						</span>
+						<span className="pp-builtin-hint">{t("只读查看默认附带在顶部的基础身份声明")}</span>
+					</span>
+					<span className="global-prompt-caret">
+						<IconChevronRight size={12} />
+					</span>
+				</button>
+			</div>
+		);
+	};
+
+	const nodes: Array<{
+		id: PipelineNodeId;
+		step: number;
+		title: string;
+		subtitle: string;
+		badge: string;
+		renderBody: () => React.ReactNode;
+	}> = [
+		{
+			id: "preload",
+			step: 1,
+			title: t("启动前加载"),
+			subtitle: t("调用前静态拼入 System Prompt"),
+			badge: t("{n} 份文档", { n: modeSlots.length }),
+			renderBody: () => (
+				<div className="pp-node-body">
+					<div className="global-prompt-list">{modeSlots.map(renderPreloadSlot)}</div>
+				</div>
+			),
+		},
+		{
+			id: "reasoning",
+			step: 2,
+			title: t("幕后推演"),
+			subtitle: t("主循环 skill_read 读文档写笔记"),
+			badge: activeReasoningEntryStats
+				? t("{on}/{total} 生效", {
+						on: activeReasoningEntryStats.enabled,
+						total: activeReasoningEntryStats.total,
+					})
+				: reasoningSkills.length > 0
+					? t("已关闭")
+					: t("空"),
+			renderBody: renderReasoningBody,
+		},
+		{
+			id: "drafting",
+			step: 3,
+			title: t("动笔写正文"),
+			subtitle: t("直接写出正文 · 固定 1 次调用"),
+			badge:
+				writerEntries.length > 0
+					? t("{on}/{total} 生效", { on: writerEnabledCount, total: writerEntries.length })
+					: t("空"),
+			renderBody: renderDraftingBody,
+		},
+	];
+
+	const switchViewMode = (next: PipelineMode) => {
+		if (next === viewMode) return;
+		if (!confirmDiscardIfDirty()) return;
+		onChangeEditorTarget?.(null);
+		setPresetMenuOpen(false);
+		setViewMode(next);
+	};
+
+	return (
+		<div className="panel-body">
+			<div className="pp-mode-bar" role="tablist" aria-label={t("调用流程模式")}>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={viewMode === "roleplay"}
+					className={`pp-mode-tab ${viewMode === "roleplay" ? "active" : ""}`}
+					onClick={() => switchViewMode("roleplay")}
+				>
+					{t("扮演模式")}
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={viewMode === "agent"}
+					className={`pp-mode-tab ${viewMode === "agent" ? "active" : ""}`}
+					onClick={() => switchViewMode("agent")}
+				>
+					{t("写作模式")}
+				</button>
+			</div>
+
+			<div className="pp-preset-bar-wrap" ref={presetMenuRef}>
+				<div className="pp-preset-bar">
+					<ConfirmButton
+						className="pp-preset-btn"
+						disabled={busy}
+						confirmText={t("确认初始化")}
+						onConfirm={onResetMode}
+					>
+						{t("初始化")}
+					</ConfirmButton>
+					<button
+						type="button"
+						className={`pp-preset-btn ${presetMenuOpen ? "open" : ""}`}
+						disabled={busy}
+						aria-expanded={presetMenuOpen}
+						onClick={() => setPresetMenuOpen((v) => !v)}
+					>
+						<span>{t("预设")}</span>
+						{modePresets.length > 0 && <span className="pp-preset-count">{modePresets.length}</span>}
+						<IconChevronDown size={11} />
+					</button>
+					<button
+						type="button"
+						className="pp-preset-btn primary"
+						disabled={busy}
+						onClick={() => {
+							if (!confirmDiscardIfDirty()) return;
+							setPresetMenuOpen(false);
+							setSaveName("");
+							setSaveModalOpen(true);
+						}}
+					>
+						{t("保存")}
+					</button>
+				</div>
+
+				{presetMenuOpen && (
+					<div className="pp-preset-popover" role="menu">
+						{modePresets.length === 0 ? (
+							<div className="pp-preset-empty">
+								{t("暂无已保存预设，点击右侧「保存」可将当前三板块存为预设")}
+							</div>
+						) : (
+							<div className="pp-preset-list">
+								{modePresets.map((preset) => (
+									<div key={preset.id} className="pp-preset-item">
+										<button
+											type="button"
+											className="pp-preset-item-main"
+											disabled={busy}
+											onClick={() => onApplyPreset(preset)}
+										>
+											<span className="pp-preset-item-name">{preset.name}</span>
+											<span className="pp-preset-item-meta">
+												{t("{on}/{total} 执笔 · {skills} 推演", {
+													on: preset.enabledWriterCount,
+													total: preset.totalWriterCount,
+													skills: preset.enabledSkillCount,
+												})}
+											</span>
+										</button>
+										<ConfirmButton
+											className="pp-preset-item-del"
+											disabled={busy}
+											confirmText={t("确认删除")}
+											onConfirm={() => onDeletePreset(preset)}
+										>
+											{t("删除")}
+										</ConfirmButton>
 									</div>
-								);
-							})}
-						</div>
-						{files.data && files.data.presets.length === 0 && (
-							<div className="sp-empty">{t("预设库是空的。")}</div>
+								))}
+							</div>
 						)}
-						{missing && <div className="panel-error">{t("配置指向的预设文件不存在：{file}", { file: missing })}</div>}
-					</section>
-				</>
-			)}
+					</div>
+				)}
+			</div>
+
+			{saveModalOpen &&
+				createPortal(
+					<div
+						className="pp-modal-backdrop"
+						role="presentation"
+						onMouseDown={(ev) => {
+							if (ev.target === ev.currentTarget && !busy) setSaveModalOpen(false);
+						}}
+					>
+						<div className="pp-modal" role="dialog" aria-modal="true" aria-labelledby="pp-save-preset-title">
+							<div className="pp-modal-head">
+								<h3 id="pp-save-preset-title" className="pp-modal-title">
+									{viewMode === "roleplay" ? t("保存为扮演预设") : t("保存为写作预设")}
+								</h3>
+								<button
+									type="button"
+									className="icon-btn"
+									disabled={busy}
+									aria-label={t("关闭")}
+									onClick={() => setSaveModalOpen(false)}
+								>
+									<IconClose size={14} />
+								</button>
+							</div>
+							<p className="pp-modal-desc">
+								{t("将当前模式的三板块（启动前加载、幕后推演与动笔规则）保存为独立预设；同名将直接更新原预设。")}
+							</p>
+							<form
+								onSubmit={(ev) => {
+									ev.preventDefault();
+									onSavePreset();
+								}}
+							>
+								<input
+									ref={saveInputRef}
+									type="text"
+									className="pp-modal-input"
+									maxLength={60}
+									value={saveName}
+									placeholder={t("输入自定义预设名（如：默认黑箱 / 允许扮演玩家）")}
+									onChange={(ev) => setSaveName(ev.target.value)}
+								/>
+								{modePresets.length > 0 && (
+									<div className="pp-modal-existing">
+										<span className="pp-modal-existing-label">{t("覆盖已有预设：")}</span>
+										<div className="pp-modal-chips">
+											{modePresets.map((p) => (
+												<button
+													key={p.id}
+													type="button"
+													className={`pp-modal-chip ${saveName.trim() === p.name ? "active" : ""}`}
+													onClick={() => setSaveName(p.name)}
+												>
+													{p.name}
+												</button>
+											))}
+										</div>
+									</div>
+								)}
+								<div className="pp-modal-foot">
+									<button
+										type="button"
+										className="act"
+										disabled={busy}
+										onClick={() => setSaveModalOpen(false)}
+									>
+										{t("取消")}
+									</button>
+									<button
+										type="submit"
+										className="act primary"
+										disabled={busy || !saveName.trim()}
+									>
+										{t("保存预设")}
+									</button>
+								</div>
+							</form>
+						</div>
+					</div>,
+					document.body,
+				)}
+
+			<PanelStatus loading={rules.loading} error={rules.error} hasData={Boolean(rules.data)} />
+
+			<ol className="pp-pipeline" aria-label={t("提示词调用链")}>
+				{nodes.map((node, idx) => {
+					const expanded = openNodes[node.id];
+					const isNodeActive = activeNode === node.id;
+					const isLast = idx === nodes.length - 1;
+					return (
+						<li
+							key={node.id}
+							className={`pp-step ${expanded ? "open" : ""} ${isNodeActive ? "active" : ""} ${isLast ? "last" : ""}`}
+						>
+							<div className="pp-rail" aria-hidden="true">
+								<span className="pp-step-num">{node.step}</span>
+								{!isLast && <span className="pp-rail-line" />}
+							</div>
+							<div className="pp-node-card">
+								<button
+									type="button"
+									className="pp-node-head"
+									aria-expanded={expanded}
+									onClick={() => toggleNode(node.id)}
+								>
+									<span className="pp-node-head-meta">
+										<span className="pp-node-title-row">
+											<span className="pp-node-title">{node.title}</span>
+											<span
+												className={`pp-node-badge ${
+													(node.id === "drafting" && writerEnabledCount === 0) ||
+													(node.id === "reasoning" && !activeReasoningSkill)
+														? "muted"
+														: ""
+												}`}
+											>
+												{node.badge}
+											</span>
+											{rpUserCoupling && (node.id === "reasoning" || node.id === "drafting") && (
+												<span className="pp-node-badge warn">{t("未对齐")}</span>
+											)}
+										</span>
+										<span className="pp-node-sub">{node.subtitle}</span>
+									</span>
+									<span className="global-prompt-caret">
+										{expanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+									</span>
+								</button>
+								{expanded && node.renderBody()}
+							</div>
+						</li>
+					);
+				})}
+			</ol>
 		</div>
 	);
 }
 
-/**
- * 右侧扩出的全局提示词编辑器副栏（420px，与 ConnectEditorPane 同级）：
- * 分两种阅读模式：「观看模式」（Markdown 渲染）与「Markdown 原文」（源码查看与编辑）。
- */
-export function PresetEditorPane({
+// ---------------- 右栏 420px 编辑器（支持节点 1 规则 / 节点 2 推演文档 / 节点 3 内置壳预览） ----------------
+
+function RuleEditorPane({
 	target,
 	onChangeTarget,
 	onClose,
 	toast,
 }: {
-	target: PresetEditTarget;
-	onChangeTarget: (target: PresetEditTarget | null) => void;
-	onClose: () => void;
-	toast: (level: "info" | "warning" | "error", text: string) => void;
-}) {
-	if (target.kind === "preset-block") {
-		return <PresetBlockEditorSubPane target={target} onClose={onClose} toast={toast} />;
-	}
-	if (target.kind === "preset-samplers") {
-		return <PresetSamplersSubPane target={target} onClose={onClose} toast={toast} />;
-	}
-	return <PromptSlotEditorSubPane target={target} onChangeTarget={onChangeTarget} onClose={onClose} toast={toast} />;
-}
-
-function PresetBlockEditorSubPane({
-	target,
-	onClose,
-	toast,
-}: {
-	target: Extract<PresetEditTarget, { kind: "preset-block" }>;
-	onClose: () => void;
-	toast: (level: "info" | "warning" | "error", text: string) => void;
-}) {
-	const blockPath = `/api/presets/blocks?file=${encodeURIComponent(target.file)}`;
-	const blocksData = usePanelData(() => apiGet<PresetBlocksResponse>(blockPath), {
-		cacheKey: blockPath,
-		watchAgent: true,
-	});
-	const { busy, run } = useAction(toast);
-
-	const block = useMemo(
-		() => blocksData.data?.blocks.find((b) => b.id === target.blockId) ?? null,
-		[blocksData.data, target.blockId],
-	);
-	const sourceContent = block?.content ?? "";
-
-	const [viewMode, setViewMode] = useState<"preview" | "raw">("preview");
-	const [draft, setDraft] = useState(sourceContent);
-	const [dirty, setDirty] = useState(false);
-
-	const targetKey = `${target.file}::${target.blockId}`;
-	const lastTargetKey = useRef(targetKey);
-	const lastSource = useRef(sourceContent);
-
-	useEffect(() => {
-		if (targetKey !== lastTargetKey.current) {
-			lastTargetKey.current = targetKey;
-			lastSource.current = sourceContent;
-			setDraft(sourceContent);
-			setDirty(false);
-			return;
-		}
-		if (!dirty && sourceContent !== lastSource.current) {
-			setDraft(sourceContent);
-		}
-		lastSource.current = sourceContent;
-	}, [targetKey, sourceContent, dirty]);
-
-	const patchBlock = useCallback(
-		async (patch: PresetBlockPatch) => {
-			await apiPut("/api/presets/blocks", {
-				file: target.file,
-				blocks: [patch],
-			});
-			blocksData.reload();
-			bumpWatchPanels();
-		},
-		[target.file, blocksData],
-	);
-
-	const handleSave = useCallback(() => {
-		if (!block) return;
-		void run(async () => {
-			await patchBlock({ id: block.id, content: draft });
-			setDirty(false);
-		}, t("已保存（{n} 字），下一拍生效", { n: draft.length.toLocaleString() }));
-	}, [block, draft, patchBlock, run]);
-
-	const handleToggle = (enabled: boolean) => {
-		if (!block) return;
-		void run(async () => {
-			await patchBlock({ id: block.id, enabled });
-		});
-	};
-
-	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key === "Escape" && !dirty) {
-				onClose();
-			} else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-				if (!busy && dirty) {
-					e.preventDefault();
-					handleSave();
-				}
-			}
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [onClose, handleSave, dirty, busy]);
-
-	const headerTitle = block?.name || block?.id || target.blockId;
-	const channelText = block
-		? CHANNEL_LABEL[block.channel]
-			? t(CHANNEL_LABEL[block.channel])
-			: block.channel
-		: "";
-
-	return (
-		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
-			<div className="panel-head rc-lore-picker-head">
-				<span className="panel-head-title" title={headerTitle}>
-					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
-						<IconChevronLeft size={16} />
-					</button>
-					<IconPreset size={15} />
-					<span>{headerTitle}</span>
-				</span>
-				<span className="panel-head-actions">
-					<div className="preset-tabs preset-sub-tabs" role="tablist">
-						<button
-							type="button"
-							role="tab"
-							aria-selected={viewMode === "preview"}
-							className={`preset-tab ${viewMode === "preview" ? "active" : ""}`}
-							onClick={() => setViewMode("preview")}
-						>
-							{t("观看模式")}
-						</button>
-						<button
-							type="button"
-							role="tab"
-							aria-selected={viewMode === "raw"}
-							className={`preset-tab ${viewMode === "raw" ? "active" : ""}`}
-							onClick={() => setViewMode("raw")}
-						>
-							{t("Markdown 原文")}
-						</button>
-					</div>
-					<button type="button" className="icon-btn" onClick={onClose} title={t("关闭")} aria-label={t("关闭")}>
-						<IconClose size={15} />
-					</button>
-				</span>
-			</div>
-
-			<div className="panel-body conn-editor-sub-body preset-editor-sub-body">
-				<div className="preset-sub-toolbar">
-					<div className="preset-sub-meta">
-						<span className="preset-src-badge preset">{target.presetName}</span>
-						<span className="field-hint" style={{ margin: 0 }}>
-							{block
-								? t("{n} 字 · {channel}", {
-										n: draft.length.toLocaleString(),
-										channel: channelText,
-									}) + (block.depth !== undefined ? t(" · 深度{depth}", { depth: block.depth }) : "")
-								: t("{n} 字", { n: draft.length.toLocaleString() })}
-							{dirty ? t(" · 未保存") : ""}
-						</span>
-					</div>
-					<div className="preset-block-acts">
-						{block && (
-							<Toggle checked={block.enabled} disabled={busy} onChange={(v) => handleToggle(v)} />
-						)}
-						<button
-							type="button"
-							className="drawer-btn save-btn"
-							disabled={busy || !dirty}
-							onClick={handleSave}
-						>
-							{dirty ? t("保存 *") : t("保存")}
-						</button>
-					</div>
-				</div>
-
-				{viewMode === "preview" ? (
-					draft.trim().length > 0 ? (
-						<article
-							className="chat-asset-readme artifact-md preset-sub-readme"
-							onDoubleClick={() => setViewMode("raw")}
-						>
-							{renderMarkdown(draft)}
-						</article>
-					) : (
-						<div className="chat-asset-empty">
-							{t("无正文（求值后零字或 setvar 类块：装配时会被丢弃，开关无效果）")}
-						</div>
-					)
-				) : (
-					<textarea
-						className="panel-search ta preset-block-ta preset-sub-textarea"
-						rows={20}
-						spellCheck={false}
-						value={draft}
-						disabled={busy}
-						placeholder={t("写给模型的常驻提示词（markdown）…")}
-						onChange={(e) => {
-							setDraft(e.target.value);
-							setDirty(true);
-						}}
-					/>
-				)}
-			</div>
-		</aside>
-	);
-}
-
-function PresetSamplersSubPane({
-	target,
-	onClose,
-	toast,
-}: {
-	target: Extract<PresetEditTarget, { kind: "preset-samplers" }>;
-	onClose: () => void;
-	toast: (level: "info" | "warning" | "error", text: string) => void;
-}) {
-	type FullPresetResponse = PresetResponse & {
-		dirty?: boolean;
-		preset: { name: string; samplers: Record<string, number>; blocks: Array<PresetBlockView & { content?: string }> } | null;
-	};
-	const PRESET_FULL_PATH = "/api/preset?full=1&working=1";
-	const presetData = usePanelData(() => apiGet<FullPresetResponse>(PRESET_FULL_PATH), {
-		cacheKey: PRESET_FULL_PATH,
-		watchAgent: true,
-	});
-	const { busy, run } = useAction(toast);
-	const [samplers, setSamplers] = useState<Record<string, number>>({});
-	const [dirty, setDirty] = useState(false);
-	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-	useEffect(() => {
-		if (presetData.data?.preset) {
-			setSamplers({ ...presetData.data.preset.samplers });
-			setDirty(presetData.data.dirty === true);
-		}
-	}, [presetData.data]);
-
-	const patchSampler = (key: string, value: number) => {
-		const next = { ...samplers, [key]: value };
-		setSamplers(next);
-		setDirty(true);
-		if (timerRef.current) clearTimeout(timerRef.current);
-		timerRef.current = setTimeout(() => {
-			void apiPut("/api/preset", { blocks: [], samplers: next })
-				.then(() => bumpWatchPanels())
-				.catch((e) => toast("error", e instanceof Error ? e.message : String(e)));
-		}, 280);
-	};
-
-	const saveToDisk = () =>
-		run(async () => {
-			await apiPost("/api/preset/save", {});
-			setDirty(false);
-			presetData.reload();
-			bumpWatchPanels();
-		}, t("预设已保存到文件"));
-
-	const headerTitle = `${target.presetName} · ${t("采样参数")}`;
-
-	return (
-		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
-			<div className="panel-head rc-lore-picker-head">
-				<span className="panel-head-title" title={headerTitle}>
-					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
-						<IconChevronLeft size={16} />
-					</button>
-					<IconPreset size={15} />
-					<span>{headerTitle}</span>
-				</span>
-				<span className="panel-head-actions">
-					<button
-						type="button"
-						className="drawer-btn save-btn"
-						disabled={busy || !dirty}
-						onClick={() => void saveToDisk()}
-					>
-						{dirty ? t("保存 *") : t("保存")}
-					</button>
-					<button type="button" className="icon-btn" onClick={onClose} title={t("关闭")} aria-label={t("关闭")}>
-						<IconClose size={15} />
-					</button>
-				</span>
-			</div>
-			<div className="panel-body conn-editor-sub-body preset-editor-sub-body">
-				<PanelStatus loading={presetData.loading} error={presetData.error} hasData={!!presetData.data} />
-				{presetData.data?.preset && (
-					<>
-						{Object.keys(samplers).length === 0 && (
-							<div className="sp-empty">{t("该预设未带采样参数。")}</div>
-						)}
-						{SAMPLER_META.filter((m) => m.key in samplers).map((m) => (
-							<SliderField
-								key={m.key}
-								label={m.key}
-								hint={t(m.hint)}
-								value={samplers[m.key]}
-								min={m.min}
-								max={m.max}
-								step={m.step}
-								onChange={(nv) => patchSampler(m.key, nv)}
-							/>
-						))}
-					</>
-				)}
-			</div>
-		</aside>
-	);
-}
-
-function PromptSlotEditorSubPane({
-	target,
-	onChangeTarget,
-	onClose,
-	toast,
-}: {
-	target: Extract<PresetEditTarget, { scope: PromptScope }>;
+	target: Extract<PresetEditTarget, { kind: "rule" }>;
 	onChangeTarget: (target: PresetEditTarget | null) => void;
 	onClose: () => void;
 	toast: (level: "info" | "warning" | "error", text: string) => void;
 }) {
 	const rules = usePanelData(() => apiGet<RulesResponse>("/api/rules"), { cacheKey: "/api/rules", watchAgent: true });
-	const agents = usePanelData(() => apiGet<CardAgentsResponse>("/api/card-agents"), { cacheKey: "/api/card-agents", watchAgent: true });
 	const { busy, run } = useAction(toast);
 
-	const slot = ALL_PROMPT_SLOTS.find((s) => s.scope === target.scope) ?? ALL_PROMPT_SLOTS[0];
-	const rawFile = contentOfScope(rules.data, agents.data, slot.scope);
+	const slot = ALL_SLOTS.find((s) => s.scope === target.scope) ?? SYSTEM_SLOT;
+	const rawFile = contentOfScope(rules.data, slot.scope);
 	const entries = useMemo(() => parsePromptEntries(rawFile), [rawFile]);
 
 	const entry = useMemo(() => {
@@ -1612,21 +1328,34 @@ function PromptSlotEditorSubPane({
 		return "";
 	}, [target.mode, target.entryName, rawFile, entry, entries.length]);
 
-	const [viewMode, setViewMode] = useState<"preview" | "raw">(
-		target.mode === "create" ? "raw" : "preview",
-	);
+	const [viewMode, setViewMode] = useState<"preview" | "raw">(target.mode === "create" ? "raw" : "preview");
 	const [draft, setDraft] = useState(sourceContent);
 	const [dirty, setDirty] = useState(false);
 	const [newName, setNewName] = useState("");
 	const [createError, setCreateError] = useState<string | null>(null);
 
-	const targetKey = `${target.scope}::${target.mode}::${target.entryName ?? ""}`;
+	useEffect(() => {
+		activePromptEditorDirty = dirty;
+		return () => {
+			activePromptEditorDirty = false;
+		};
+	}, [dirty]);
+
+	const safeClose = useCallback(() => {
+		if (dirty && !window.confirm(t("当前编辑内容尚未保存，确定放弃修改并关闭吗？"))) return;
+		onClose();
+	}, [dirty, onClose]);
+
+	const resetSeq = usePromptEditorResetSeq();
+	const targetKey = `rule::${target.scope}::${target.mode}::${target.entryName ?? ""}`;
 	const lastTargetKey = useRef(targetKey);
+	const lastResetSeq = useRef(resetSeq);
 	const lastSource = useRef(sourceContent);
 
 	useEffect(() => {
-		if (targetKey !== lastTargetKey.current) {
+		if (targetKey !== lastTargetKey.current || resetSeq !== lastResetSeq.current) {
 			lastTargetKey.current = targetKey;
+			lastResetSeq.current = resetSeq;
 			lastSource.current = sourceContent;
 			setDraft(sourceContent);
 			setDirty(false);
@@ -1639,139 +1368,101 @@ function PromptSlotEditorSubPane({
 			setDraft(sourceContent);
 		}
 		lastSource.current = sourceContent;
-	}, [targetKey, sourceContent, dirty, target.mode]);
+	}, [targetKey, resetSeq, sourceContent, dirty, target.mode]);
 
 	const saveRawFile = useCallback(
 		async (nextFileText: string) => {
-			if (slot.scope === "agents") {
-				const r = await apiPut<CardAgentsSaveResponse>("/api/card-agents", {
-					content: nextFileText,
-				});
-				toast("info", t("卡档案已保存（{n} 字），下一拍生效", { n: r.chars.toLocaleString() }));
-				apiGetCacheClear("/api/presets");
-				apiGetCacheClear("/api/preset");
-				apiGetCacheClear("/api/lorebook");
-				agents.reload();
-				bumpWatchPanels();
-				return;
-			}
-			const r = await apiPut<RulesSaveResponse>("/api/rules", {
-				scope: slot.scope,
-				content: nextFileText,
-			});
+			const r = await apiPut<RulesSaveResponse>("/api/rules", { scope: slot.scope, content: nextFileText });
 			if (slot.effect === "restart") {
 				toast("info", t("SYSTEM.md 已保存（{n} 字）——重启梨园后生效", { n: r.chars.toLocaleString() }));
 			} else {
 				toast("info", t("已保存（{n} 字），下一拍生效", { n: r.chars.toLocaleString() }));
 			}
-			if (slot.scope === "card") {
-				apiGetCacheClear("/api/presets");
-				apiGetCacheClear("/api/preset");
-			}
 			rules.reload();
 			bumpWatchPanels();
 		},
-		[slot.scope, slot.effect, toast, rules, agents],
+		[slot.scope, slot.effect, toast, rules],
 	);
 
 	const handleSave = useCallback(() => {
-		if (target.mode === "create") {
-			const name = newName.trim();
-			if (!name) return;
-			if (entries.some((e) => e.name === name)) {
-				setCreateError(t("已有同名条目「{name}」", { name }));
-				return;
-			}
-			const next = appendEntry(rawFile, name, escapeEntryText(draft));
-			if (next === null) return;
-			void run(async () => {
-				await saveRawFile(next);
-				setDirty(false);
-				setViewMode("preview");
-				onChangeTarget({ scope: slot.scope, mode: "entry", entryName: name });
-			});
-			return;
-		}
-		if (target.mode === "full" || (!entry?.name && entries.length <= 1)) {
-			void run(async () => {
+		void run(async () => {
+			if (target.mode === "full") {
 				await saveRawFile(draft);
 				setDirty(false);
-			});
-			return;
-		}
-		if (!entry) return;
-		const next = setEntryContent(rawFile, entry.name, escapeEntryText(draft));
-		if (next === null) return;
-		void run(async () => {
-			await saveRawFile(next);
-			setDirty(false);
-		});
-	}, [target.mode, newName, entries, rawFile, draft, entry, run, saveRawFile, onChangeTarget, slot.scope]);
-
-	const handleToggleEntry = (enabled: boolean) => {
-		if (!entry || !entry.name) return;
-		const next = toggleEntry(rawFile, entry.name, enabled);
-		if (next === null) return;
-		void run(async () => {
-			await saveRawFile(next);
-		});
-	};
-
-	const handleDeleteEntry = () => {
-		if (!entry || !entry.name) return;
-		const next = deleteEntry(rawFile, entry.name);
-		if (next === null) return;
-		void run(async () => {
-			await saveRawFile(next);
-			onClose();
-		});
-	};
-
-	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key === "Escape" && !dirty) {
-				onClose();
-			} else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-				if (!busy && (target.mode === "create" ? Boolean(newName.trim()) : dirty)) {
-					e.preventDefault();
-					handleSave();
-				}
+				return;
 			}
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [onClose, handleSave, dirty, busy, target.mode, newName]);
+			if (target.mode === "create") {
+				const clean = newName.trim();
+				if (!clean) {
+					setCreateError(t("请填写条目标题"));
+					return;
+				}
+				const next = appendEntry(rawFile, clean, escapeEntryText(draft));
+				if (next === null) {
+					setCreateError(t("已存在同名条目"));
+					return;
+				}
+				setCreateError(null);
+				await saveRawFile(next);
+				setDirty(false);
+				onChangeTarget({ kind: "rule", scope: slot.scope, mode: "entry", entryName: clean });
+				return;
+			}
+			if (entry) {
+				const next = setEntryContent(rawFile, entry.name, escapeEntryText(draft));
+				if (next !== null) {
+					await saveRawFile(next);
+					setDirty(false);
+				}
+			} else if (target.mode === "entry") {
+				setDirty(false);
+				toast("warning", t("该条目已不存在，请重新选择"));
+			}
+		});
+	}, [run, target.mode, draft, newName, rawFile, entry, saveRawFile, onChangeTarget, slot.scope, toast]);
 
-	const headerTitle =
+	const heading =
 		target.mode === "create"
-			? t("添加条目")
+			? t("新建条目")
 			: target.mode === "full"
-				? t("{title} · 全文", { title: slot.title() })
-				: entry?.title || (entries.length <= 1 ? slot.title() : t("（开头）"));
-
-	const effectNote = slot.effect === "restart" ? t("保存后重启生效") : t("保存后下一拍生效");
-	const canSave = target.mode === "create" ? Boolean(newName.trim()) : dirty;
-	const previewMd =
-		target.mode === "create" && newName.trim()
-			? `## ${newName.trim()}\n\n${draft}`
-			: draft;
+				? slot.file
+				: entry?.title || target.entryName || slot.title();
 
 	return (
-		<aside className="rc-lore-picker conn-editor-sub preset-editor-sub" aria-label={headerTitle}>
-			<div className="panel-head rc-lore-picker-head">
-				<span className="panel-head-title" title={headerTitle}>
-					<button type="button" className="subpane-mobile-back" onClick={onClose} title={t("返回")} aria-label={t("返回")}>
-						<IconChevronLeft size={16} />
-					</button>
-					<IconPreset size={15} />
-					<span>{headerTitle}</span>
-				</span>
-				<span className="panel-head-actions">
-					<div className="preset-tabs preset-sub-tabs" role="tablist">
+		<aside
+			tabIndex={-1}
+			className="rc-lore-picker conn-editor-sub preset-editor-sub"
+			onKeyDown={(e) => {
+				if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+					e.preventDefault();
+					handleSave();
+				} else if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					safeClose();
+				}
+			}}
+		>
+			<div className="v3-np-sub-head">
+				<button type="button" className="icon-btn subpane-mobile-back" onClick={safeClose} aria-label={t("返回")}>
+					<IconChevronLeft size={16} />
+				</button>
+				<div className="v3-np-sub-title">
+					<strong>{heading}</strong>
+					<span>
+						{`${slot.scope === "rpWriter" || slot.scope === "agentWriter" ? t("3. 动笔写正文") : t("1. 启动前加载")} · ${slot.title()}`}
+					</span>
+				</div>
+				<button type="button" className="icon-btn" onClick={safeClose} aria-label={t("关闭")}>
+					<IconClose size={15} />
+				</button>
+			</div>
+
+			<div className="v3-np-sub-toolbar">
+				{target.mode !== "create" && (
+					<div className="preset-tabs preset-sub-tabs">
 						<button
 							type="button"
-							role="tab"
-							aria-selected={viewMode === "preview"}
 							className={`preset-tab ${viewMode === "preview" ? "active" : ""}`}
 							onClick={() => setViewMode("preview")}
 						>
@@ -1779,104 +1470,68 @@ function PromptSlotEditorSubPane({
 						</button>
 						<button
 							type="button"
-							role="tab"
-							aria-selected={viewMode === "raw"}
 							className={`preset-tab ${viewMode === "raw" ? "active" : ""}`}
 							onClick={() => setViewMode("raw")}
 						>
 							{t("Markdown 原文")}
 						</button>
 					</div>
+				)}
+				<div className="v3-np-inline-acts">
+					{target.mode === "entry" && entry && (
+						<ConfirmButton
+							className="act danger"
+							disabled={busy}
+							confirmText={t("确认删除")}
+							onConfirm={() =>
+								void run(async () => {
+									const next = deleteEntry(rawFile, entry.name);
+									if (next !== null) {
+										await saveRawFile(next);
+										setDirty(false);
+										onClose();
+									}
+								})
+							}
+						>
+							{t("删除")}
+						</ConfirmButton>
+					)}
 					<button
 						type="button"
-						className="icon-btn"
-						onClick={onClose}
-						title={t("关闭")}
-						aria-label={t("关闭")}
+						className="act primary"
+						disabled={busy || (!dirty && target.mode !== "create")}
+						onClick={handleSave}
 					>
-						<IconClose size={15} />
+						{dirty ? `${t("保存")} *` : t("保存")}
 					</button>
-				</span>
+				</div>
 			</div>
 
-			<div className="panel-body conn-editor-sub-body preset-editor-sub-body">
-				<div className="preset-sub-toolbar">
-					<div className="preset-sub-meta">
-						<span className="preset-src-badge">{slot.file}</span>
-						<span className="field-hint" style={{ margin: 0 }}>
-							{t("{n} 字", { n: draft.length.toLocaleString() })}
-							{dirty ? t(" · 未保存") : ""} · {effectNote}
-						</span>
-					</div>
-					<div className="preset-block-acts">
-						{target.mode === "entry" && entry && entry.name !== "" && (
-							<>
-								<Toggle
-									checked={entry.enabled}
-									disabled={busy}
-									onChange={(v) => handleToggleEntry(v)}
-								/>
-								<ConfirmButton
-									className="act preset-del-btn"
-									disabled={busy}
-									confirmText={t("确认删除")}
-									onConfirm={handleDeleteEntry}
-								>
-									{t("删除")}
-								</ConfirmButton>
-							</>
-						)}
-						<button
-							type="button"
-							className="drawer-btn save-btn"
-							disabled={busy || !canSave}
-							onClick={handleSave}
-						>
-							{dirty ? t("保存 *") : t("保存")}
-						</button>
-					</div>
-				</div>
-
+			<div className="v3-np-sub-body">
 				{target.mode === "create" && (
-					<div className="preset-sub-create-head">
+					<div className="v3-np-ctrl-row">
+						<div className="v3-np-ctrl-label">{t("条目标题")}</div>
 						<input
+							type="text"
 							className="panel-search"
-							placeholder={t("条目名（## 小节标题）")}
+							placeholder={t("输入小节标题")}
 							value={newName}
-							disabled={busy}
-							autoFocus
-							onChange={(ev) => {
-								setNewName(ev.target.value);
-								setCreateError(null);
+							onChange={(e) => {
+								setNewName(e.target.value);
+								setDirty(true);
 							}}
 						/>
-						{createError && (
-							<div className="field-hint" style={{ color: "var(--danger, #e07a5f)" }}>
-								{createError}
-							</div>
-						)}
+						{createError && <div className="panel-error">{createError}</div>}
 					</div>
 				)}
-
-				{viewMode === "preview" ? (
-					previewMd.trim().length > 0 ? (
-						<article
-							className="chat-asset-readme artifact-md preset-sub-readme"
-							onDoubleClick={() => setViewMode("raw")}
-						>
-							{renderMarkdown(previewMd)}
-						</article>
-					) : (
-						<div className="chat-asset-empty">{t("暂无内容")}</div>
-					)
+				{viewMode === "preview" && target.mode !== "create" ? (
+					<div className="preset-sub-readme">{renderMarkdown(draft || t("*（暂无内容）*"))}</div>
 				) : (
 					<textarea
-						className="panel-search ta preset-block-ta preset-sub-textarea"
-						rows={20}
-						spellCheck={false}
+						className="preset-sub-textarea"
 						value={draft}
-						disabled={busy}
-						placeholder={t("写给模型的常驻提示词（markdown）…")}
+						placeholder={t("输入提示词内容（支持 Markdown）…")}
 						onChange={(e) => {
 							setDraft(e.target.value);
 							setDirty(true);
@@ -1888,3 +1543,575 @@ function PromptSlotEditorSubPane({
 	);
 }
 
+function SkillNodeEditorPane({
+	target,
+	onChangeTarget,
+	onClose,
+	toast,
+}: {
+	target: Extract<PresetEditTarget, { kind: "skill" | "skill-create" }>;
+	onChangeTarget: (target: PresetEditTarget | null) => void;
+	onClose: () => void;
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+}) {
+	const skillData = usePanelData(() => apiGet<StageSkillsResponse>("/api/stage-skills", { bypassCache: true }), {
+		cacheKey: "/api/stage-skills",
+		watchAgent: true,
+	});
+	const { busy, run } = useAction(toast);
+
+	const isCreateDoc = target.kind === "skill-create";
+	const skillEditMode: "entry" | "full" | "create" =
+		target.kind === "skill" ? (target.mode ?? "full") : "full";
+	const isEntryEdit = target.kind === "skill" && skillEditMode === "entry";
+	const isEntryCreate = target.kind === "skill" && skillEditMode === "create";
+	const currentSkill = useMemo(() => {
+		if (target.kind !== "skill") return null;
+		return (skillData.data?.skills ?? []).find((s) => s.dir === target.dir && s.scope === target.scope) ?? null;
+	}, [target, skillData.data]);
+
+	const entries = useMemo(
+		() => (currentSkill ? parsePromptEntries(currentSkill.body, SKILL_ENTRY_OPTS) : []),
+		[currentSkill],
+	);
+	const currentEntry = useMemo(() => {
+		if (!isEntryEdit || target.kind !== "skill") return null;
+		const wanted = target.entryName ?? "";
+		return entries.find((e) => e.name === wanted) ?? null;
+	}, [isEntryEdit, target, entries]);
+
+	const defaultGuard: "" | "rp-beat" | "new-story" =
+		target.kind === "skill-create" ? (target.mode === "roleplay" ? "rp-beat" : "new-story") : currentSkill?.guard ?? "";
+
+	const [viewMode, setViewMode] = useState<"preview" | "raw">(isCreateDoc || isEntryCreate ? "raw" : "preview");
+	const [name, setName] = useState(currentSkill?.name ?? "");
+	const [description, setDescription] = useState(currentSkill?.description ?? "");
+	const [guard, setGuard] = useState<"" | "rp-beat" | "new-story">(defaultGuard);
+	const [body, setBody] = useState(
+		isEntryCreate ? "" : isEntryEdit ? (currentEntry?.content ?? "") : (currentSkill?.body ?? ""),
+	);
+	const [newEntryName, setNewEntryName] = useState("");
+	const [dirty, setDirty] = useState(false);
+	const [formError, setFormError] = useState<string | null>(null);
+
+	useEffect(() => {
+		activePromptEditorDirty = dirty;
+		return () => {
+			activePromptEditorDirty = false;
+		};
+	}, [dirty]);
+
+	const resetSeq = usePromptEditorResetSeq();
+	const targetKey =
+		target.kind === "skill"
+			? `skill::${target.scope}::${target.dir}::${skillEditMode}::${target.entryName ?? ""}`
+			: `skill-create::${target.mode}`;
+	const lastTargetKey = useRef(targetKey);
+	const lastResetSeq = useRef(resetSeq);
+	const sourceBody = isEntryCreate ? "" : isEntryEdit ? (currentEntry?.content ?? "") : (currentSkill?.body ?? "");
+	const skillStamp = currentSkill
+		? `${currentSkill.name}\0${currentSkill.description}\0${currentSkill.guard ?? ""}\0${sourceBody}`
+		: "";
+	const lastSkillStamp = useRef(skillStamp);
+
+	useEffect(() => {
+		if (targetKey !== lastTargetKey.current || resetSeq !== lastResetSeq.current) {
+			lastTargetKey.current = targetKey;
+			lastResetSeq.current = resetSeq;
+			lastSkillStamp.current = skillStamp;
+			setName(currentSkill?.name ?? "");
+			setDescription(currentSkill?.description ?? "");
+			setGuard(
+				target.kind === "skill-create"
+					? target.mode === "roleplay"
+						? "rp-beat"
+						: "new-story"
+					: (currentSkill?.guard ?? ""),
+			);
+			setBody(sourceBody);
+			setNewEntryName("");
+			setDirty(false);
+			setFormError(null);
+			setViewMode(target.kind === "skill-create" || isEntryCreate ? "raw" : "preview");
+			return;
+		}
+		if (!dirty && currentSkill && skillStamp !== lastSkillStamp.current) {
+			setName(currentSkill.name);
+			setDescription(currentSkill.description);
+			setGuard(currentSkill.guard ?? "");
+			setBody(sourceBody);
+		}
+		lastSkillStamp.current = skillStamp;
+	}, [targetKey, resetSeq, target, currentSkill, skillStamp, sourceBody, dirty, isEntryCreate]);
+
+	const safeClose = useCallback(() => {
+		if (dirty && !window.confirm(t("当前编辑内容尚未保存，确定放弃修改并关闭吗？"))) return;
+		onClose();
+	}, [dirty, onClose]);
+
+	const handleSave = useCallback(() => {
+		void run(async () => {
+			if (isEntryCreate && target.kind === "skill" && currentSkill) {
+				const cleanTitle = newEntryName.trim();
+				if (!cleanTitle) {
+					setFormError(t("请填写条目标题"));
+					return;
+				}
+				const nextBody = appendEntry(
+					currentSkill.body,
+					cleanTitle,
+					escapeEntryText(body, SKILL_ENTRY_OPTS),
+					SKILL_ENTRY_OPTS,
+				);
+				if (nextBody === null) {
+					setFormError(t("已存在同名条目"));
+					return;
+				}
+				setFormError(null);
+				await apiPost("/api/stage-skills", {
+					dir: currentSkill.dir,
+					scope: currentSkill.scope,
+					name: currentSkill.name,
+					description: currentSkill.description,
+					body: nextBody,
+					disabled: currentSkill.disabled,
+				});
+				toast("info", t("已保存，下一拍装载即生效"));
+				setDirty(false);
+				skillData.reload();
+				bumpWatchPanels();
+				onChangeTarget({
+					kind: "skill",
+					dir: currentSkill.dir,
+					scope: currentSkill.scope,
+					mode: "entry",
+					entryName: cleanTitle,
+				});
+				return;
+			}
+			if (isEntryEdit && target.kind === "skill" && currentSkill) {
+				if (!currentEntry) {
+					setDirty(false);
+					toast("warning", t("该条目已不存在，请重新选择"));
+					return;
+				}
+				const nextBody = setEntryContent(
+					currentSkill.body,
+					currentEntry.name,
+					escapeEntryText(body, SKILL_ENTRY_OPTS),
+					SKILL_ENTRY_OPTS,
+				);
+				if (nextBody !== null) {
+					await apiPost("/api/stage-skills", {
+						dir: currentSkill.dir,
+						scope: currentSkill.scope,
+						name: currentSkill.name,
+						description: currentSkill.description,
+						body: nextBody,
+						disabled: currentSkill.disabled,
+					});
+					toast("info", t("已保存，下一拍装载即生效"));
+					setDirty(false);
+					skillData.reload();
+					bumpWatchPanels();
+				}
+				return;
+			}
+			const cleanName = name.trim();
+			const cleanDesc = description.trim();
+			if (!cleanName) {
+				setFormError(t("请填写文档名称"));
+				return;
+			}
+			if (!cleanDesc) {
+				setFormError(t("请填写触发简介（模型靠它决定何时读取）"));
+				return;
+			}
+			setFormError(null);
+			const saveScope: "global" | "card" = target.kind === "skill" ? target.scope : "global";
+			const saveMode: "roleplay" | "authoring" | undefined =
+				target.kind === "skill-create"
+					? target.mode === "roleplay"
+						? "roleplay"
+						: "authoring"
+					: undefined;
+			const r = await apiPost<{ ok: boolean; dir: string }>("/api/stage-skills", {
+				...(target.kind === "skill" ? { dir: target.dir } : {}),
+				scope: saveScope,
+				name: cleanName,
+				description: cleanDesc,
+				body,
+				...(saveMode ? { mode: saveMode } : {}),
+				guard: guard || null,
+			});
+			// 新建带守卫（rp-beat/new-story）的节点 2 文档默认启用，须自动关闭同 guard 其他已开启文档保持互斥单选
+			if (target.kind === "skill-create" && (guard === "rp-beat" || guard === "new-story")) {
+				const sameGuardActive = (skillData.data?.skills ?? []).filter(
+					(s) =>
+						s.guard === guard &&
+						!s.disabled &&
+						!s.shadowed &&
+						!(s.scope === saveScope && s.dir === r.dir),
+				);
+				for (const other of sameGuardActive) {
+					await apiPost("/api/stage-skills", {
+						dir: other.dir,
+						scope: other.scope,
+						name: other.name,
+						description: other.description,
+						body: other.body,
+						disabled: true,
+					});
+				}
+			}
+			toast("info", t("已保存，下一拍装载即生效"));
+			setDirty(false);
+			skillData.reload();
+			bumpWatchPanels();
+			if (target.kind === "skill-create") {
+				onChangeTarget({ kind: "skill", dir: r.dir, scope: saveScope, mode: "full" });
+			}
+		});
+	}, [
+		run,
+		isEntryCreate,
+		isEntryEdit,
+		currentSkill,
+		currentEntry,
+		newEntryName,
+		name,
+		description,
+		body,
+		guard,
+		target,
+		toast,
+		skillData,
+		onChangeTarget,
+	]);
+
+	const heading = isCreateDoc
+		? t("新建推演文档")
+		: isEntryCreate
+			? t("新建条目")
+			: isEntryEdit
+				? currentEntry?.title || (target.kind === "skill" ? target.entryName : "") || currentSkill?.name || ""
+				: currentSkill?.name || (target.kind === "skill" ? target.dir : "");
+
+	const previewEffectiveChars = useMemo(() => {
+		if (isEntryEdit || isEntryCreate) {
+			if (!currentSkill) return body.length;
+			const simulated = isEntryCreate
+				? `${currentSkill.body}\n\n## ${newEntryName.trim() || "new"}\n${body}`
+				: currentEntry
+					? (setEntryContent(
+							currentSkill.body,
+							currentEntry.name,
+							escapeEntryText(body, SKILL_ENTRY_OPTS),
+							SKILL_ENTRY_OPTS,
+						) ?? currentSkill.body)
+					: currentSkill.body;
+			return renderSkillBodyForModel(simulated).length;
+		}
+		return renderSkillBodyForModel(body).length;
+	}, [isEntryEdit, isEntryCreate, currentSkill, currentEntry, newEntryName, body]);
+
+	const overBudget = previewEffectiveChars > SKILL_WARN_CHARS;
+	const showTabs = !isCreateDoc && !isEntryCreate;
+
+	return (
+		<aside
+			tabIndex={-1}
+			className="rc-lore-picker conn-editor-sub preset-editor-sub"
+			onKeyDown={(e) => {
+				if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+					e.preventDefault();
+					handleSave();
+				} else if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					safeClose();
+				}
+			}}
+		>
+			<div className="v3-np-sub-head">
+				<button type="button" className="icon-btn subpane-mobile-back" onClick={safeClose} aria-label={t("返回")}>
+					<IconChevronLeft size={16} />
+				</button>
+				<div className="v3-np-sub-title">
+					<strong>{heading}</strong>
+					<span>
+						{t("2. 幕后推演")}
+						{isEntryEdit || isEntryCreate
+							? ` · ${currentSkill?.name || (target.kind === "skill" ? target.dir : "")}`
+							: !isCreateDoc && target.kind === "skill"
+								? ` · skills/${target.dir}/SKILL.md`
+								: ""}
+					</span>
+				</div>
+				<button type="button" className="icon-btn" onClick={safeClose} aria-label={t("关闭")}>
+					<IconClose size={15} />
+				</button>
+			</div>
+
+			<div className="v3-np-sub-toolbar">
+				{showTabs && (
+					<div className="preset-tabs preset-sub-tabs">
+						<button
+							type="button"
+							className={`preset-tab ${viewMode === "preview" ? "active" : ""}`}
+							onClick={() => setViewMode("preview")}
+						>
+							{t("观看模式")}
+						</button>
+						<button
+							type="button"
+							className={`preset-tab ${viewMode === "raw" ? "active" : ""}`}
+							onClick={() => setViewMode("raw")}
+						>
+							{t("Markdown 原文")}
+						</button>
+					</div>
+				)}
+				<div className="v3-np-inline-acts">
+					{isEntryEdit && currentSkill && currentEntry && (
+						<ConfirmButton
+							className="act danger"
+							disabled={busy}
+							confirmText={t("确认删除")}
+							onConfirm={() =>
+								void run(async () => {
+									const nextBody = deleteEntry(currentSkill.body, currentEntry.name, SKILL_ENTRY_OPTS);
+									if (nextBody !== null) {
+										await apiPost("/api/stage-skills", {
+											dir: currentSkill.dir,
+											scope: currentSkill.scope,
+											name: currentSkill.name,
+											description: currentSkill.description,
+											body: nextBody,
+											disabled: currentSkill.disabled,
+										});
+										toast("info", t("已删除「{name}」", { name: currentEntry.title || currentEntry.name }));
+										setDirty(false);
+										skillData.reload();
+										bumpWatchPanels();
+										onClose();
+									}
+								})
+							}
+						>
+							{t("删除")}
+						</ConfirmButton>
+					)}
+					{!isCreateDoc && !isEntryEdit && !isEntryCreate && currentSkill && (
+						<ConfirmButton
+							className="act danger"
+							disabled={busy}
+							confirmText={t("确认删除")}
+							onConfirm={() =>
+								void run(async () => {
+									await apiDelete(
+										`/api/stage-skills?dir=${encodeURIComponent(currentSkill.dir)}&scope=${currentSkill.scope}`,
+									);
+									toast("info", t("已删除「{name}」", { name: currentSkill.name }));
+									setDirty(false);
+									skillData.reload();
+									bumpWatchPanels();
+									onClose();
+								})
+							}
+						>
+							{t("删除")}
+						</ConfirmButton>
+					)}
+					<button
+						type="button"
+						className="act primary"
+						disabled={busy || (!dirty && !isCreateDoc && !isEntryCreate)}
+						onClick={handleSave}
+					>
+						{dirty ? `${t("保存")} *` : t("保存")}
+					</button>
+				</div>
+			</div>
+
+			<div className="v3-np-sub-body">
+				{formError && <div className="panel-error">{formError}</div>}
+
+				{isEntryCreate && (
+					<div className="v3-np-ctrl-row">
+						<div className="v3-np-ctrl-label">{t("条目标题")}</div>
+						<input
+							type="text"
+							className="panel-search"
+							placeholder={t("输入小节标题")}
+							value={newEntryName}
+							onChange={(e) => {
+								setNewEntryName(e.target.value);
+								setDirty(true);
+							}}
+						/>
+					</div>
+				)}
+
+				{!isEntryEdit && !isEntryCreate && (isCreateDoc || viewMode === "raw") && (
+					<div className="pp-skill-meta-form">
+						<div className="v3-np-ctrl-row">
+							<div className="v3-np-ctrl-label">{t("文档名称（name）")}</div>
+							<input
+								type="text"
+								className="panel-search"
+								placeholder={t("例如：rp-scene-analysis")}
+								value={name}
+								onChange={(e) => {
+									setName(e.target.value);
+									setDirty(true);
+								}}
+							/>
+						</div>
+						<div className="v3-np-ctrl-row">
+							<div className="v3-np-ctrl-label">{t("触发简介（description）")}</div>
+							<textarea
+								className="pp-desc-textarea"
+								rows={2}
+								placeholder={t("写清什么场景下触发 skill_read（模型靠这一行判断何时来读）")}
+								value={description}
+								onChange={(e) => {
+									setDescription(e.target.value);
+									setDirty(true);
+								}}
+							/>
+						</div>
+						<div className="pp-guard-row">
+							<span className="v3-np-ctrl-label">{t("推演守卫")}</span>
+							<div className="pp-guard-pills">
+								{(
+									[
+										{ v: "", label: t("无") },
+										{ v: "rp-beat", label: t("演前守卫") },
+										{ v: "new-story", label: t("新章守卫") },
+									] as const
+								).map((opt) => (
+									<button
+										key={opt.v || "none"}
+										type="button"
+										className={`pp-guard-pill ${guard === opt.v ? "active" : ""}`}
+										onClick={() => {
+											setGuard(opt.v);
+											setDirty(true);
+										}}
+									>
+										{opt.label}
+									</button>
+								))}
+							</div>
+						</div>
+					</div>
+				)}
+
+				<div className="pp-char-bar">
+					<span>
+						{!isEntryEdit && !isEntryCreate && previewEffectiveChars !== body.length
+							? t("生效 {enabled} 字 / 全文 {total} 字", {
+									enabled: previewEffectiveChars.toLocaleString(),
+									total: body.length.toLocaleString(),
+								})
+							: t("生效字数：{n} 字", { n: previewEffectiveChars.toLocaleString() })}
+					</span>
+					{overBudget && (
+						<span className="pp-char-warn">{t("接近 6,000 字跨轮截断红线，超长示范建议拆到 references/")}</span>
+					)}
+				</div>
+
+				{!isEntryEdit && !isEntryCreate && currentSkill?.referenceFiles && currentSkill.referenceFiles.length > 0 && (
+					<div className="pp-ref-files">
+						<span className="pp-ref-label">{t("附属参考文件")}</span>
+						{currentSkill.referenceFiles.map((rf) => (
+							<span key={rf} className="pp-mini-tag">
+								{rf}
+							</span>
+						))}
+					</div>
+				)}
+
+				{viewMode === "preview" && showTabs ? (
+					<div className="preset-sub-readme">{renderMarkdown(body || t("*（暂无内容）*"))}</div>
+				) : (
+					<textarea
+						className="preset-sub-textarea"
+						value={body}
+						placeholder={
+							isEntryEdit || isEntryCreate
+								? t("输入提示词内容（支持 Markdown）…")
+								: t("输入推演文档正文（支持 Markdown）…")
+						}
+						onChange={(e) => {
+							setBody(e.target.value);
+							setDirty(true);
+						}}
+					/>
+				)}
+			</div>
+		</aside>
+	);
+}
+
+function ComposerBuiltinPreviewPane({
+	mode,
+	onClose,
+}: {
+	mode: PipelineMode;
+	onClose: () => void;
+}) {
+	const text = builtinComposerIdentity(mode);
+	return (
+		<aside
+			tabIndex={-1}
+			className="rc-lore-picker conn-editor-sub preset-editor-sub"
+			onKeyDown={(e) => {
+				if (e.key === "Escape") onClose();
+			}}
+		>
+			<div className="v3-np-sub-head">
+				<button type="button" className="icon-btn subpane-mobile-back" onClick={onClose} aria-label={t("返回")}>
+					<IconChevronLeft size={16} />
+				</button>
+				<div className="v3-np-sub-title">
+					<strong>{t("默认执笔身份")}</strong>
+					<span>
+						{t("3. 动笔写正文")} · {mode === "roleplay" ? t("扮演模式") : t("写作模式")}
+					</span>
+				</div>
+				<button type="button" className="icon-btn" onClick={onClose} aria-label={t("关闭")}>
+					<IconClose size={15} />
+				</button>
+			</div>
+
+			<div className="v3-np-sub-body">
+				<div className="pp-readonly-banner">
+					{t("默认由引擎固定附带在动笔请求顶部（src/stage/chapter-writer.ts），暂为只读预览。")}
+				</div>
+				<div className="preset-sub-readme">{renderMarkdown(text)}</div>
+			</div>
+		</aside>
+	);
+}
+
+export function PresetEditorPane({
+	target,
+	onChangeTarget,
+	onClose,
+	toast,
+}: {
+	target: PresetEditTarget;
+	onChangeTarget: (target: PresetEditTarget | null) => void;
+	onClose: () => void;
+	toast: (level: "info" | "warning" | "error", text: string) => void;
+}) {
+	if (target.kind === "rule") {
+		return <RuleEditorPane target={target} onChangeTarget={onChangeTarget} onClose={onClose} toast={toast} />;
+	}
+	if (target.kind === "skill" || target.kind === "skill-create") {
+		return <SkillNodeEditorPane target={target} onChangeTarget={onChangeTarget} onClose={onClose} toast={toast} />;
+	}
+	return <ComposerBuiltinPreviewPane mode={target.mode} onClose={onClose} />;
+}

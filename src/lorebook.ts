@@ -5,11 +5,9 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 import { readJsonFile } from "./jsonio.ts";
-import { resolveCardSpace } from "./cardspace.ts";
-import { CARD_OVERLAY_FILE, dir, nameSafe } from "./paths.ts";
 import type { LorebookEntry } from "./types.ts";
 
 /**
@@ -19,25 +17,6 @@ import type { LorebookEntry } from "./types.ts";
  */
 export function loreFingerprint(content: string): string {
 	return createHash("md5").update(content.trim()).digest("hex").slice(0, 12);
-}
-
-/**
- * 标题派生检索关键词：没给 keys 的条目至少能被标题及其分词命中，
- * 否则写进去就永远检索不到。整串标题恒为第一个关键词，最多 8 个。
- * （原住 src/codex.ts；知识库退役后搬来世界书族——它本就是世界书条目的助手函数。）
- */
-export function keysFromTitle(title: string): string[] {
-	const t = title.trim();
-	if (!t) return [];
-	const parts = t
-		.split(/[\s·•,，、/|｜\-—_]+/)
-		.map((s) => s.trim())
-		.filter((s) => s.length >= 1);
-	const out: string[] = [t];
-	for (const p of parts) {
-		if (p !== t && !out.some((x) => x.toLowerCase() === p.toLowerCase())) out.push(p);
-	}
-	return out.slice(0, 8);
 }
 
 /** 应用用户停用清单：命中指纹的条目 enabled 置 false（不修改原数组） */
@@ -473,60 +452,6 @@ export function exportStLorebook(name: string, entries: LorebookEntry[]): Record
 // 删得了用户自己的书，寻址见 server/rest.ts 的 loreWriteTargets）。overlay 仍是**缺省**落点：
 // 没指定 book 的写入落这里，与用户的原书分开存放，便于分辨哪些是 agent 写的。
 
-/** 补充设定集条目的 uid 起点（避开常见世界书的 uid 空间，别名缓存按 uid 键控） */
-const OVERLAY_UID_BASE = 9000;
-
-/**
- * 补充设定集文件路径（按卡分文件；扩展与 server 面板共用此推导）。
- * 两层布局：先认卡文件夹里的 `补充设定集.json`（迁移落点）；没有再回落
- * `.liyuan-lore/<卡名>.json`（迁移前/还没迁移的项目，行为不变）。
- */
-export function overlayPathFor(cwd: string, cardName: string, configCard?: string): string {
-	const legacy = join(dir(cwd, "lore"), `${nameSafe(cardName)}.json`);
-	if (!configCard) return legacy;
-	const space = resolveCardSpace(cwd, configCard);
-	if (space && !existsSync(join(space.dir, CARD_OVERLAY_FILE))) return legacy;
-	return space ? join(space.dir, CARD_OVERLAY_FILE) : legacy;
-}
-
-interface OverlayEntryInput {
-	title: string;
-	keys: string[];
-	content: string;
-	constant?: boolean;
-}
-
-/**
- * 向补充设定集文件追加一条条目（文件不存在则创建；卡内嵌数组格式，loadLorebookFile 可直接读）。
- * 返回归一化后的新条目；与文件内既有条目内容重复（指纹一致）时返回 null。
- */
-export function appendOverlayEntry(path: string, input: OverlayEntryInput): LorebookEntry | null {
-	let existing: Record<string, unknown>[] = [];
-	if (existsSync(path)) {
-		const json = readJsonFile(path) as Record<string, unknown>;
-		if (Array.isArray(json.entries)) {
-			existing = json.entries.filter((e): e is Record<string, unknown> => !!e && typeof e === "object");
-		}
-	}
-	const fp = loreFingerprint(input.content);
-	for (const e of existing) {
-		if (typeof e.content === "string" && loreFingerprint(e.content) === fp) return null;
-	}
-	const raw = {
-		uid: OVERLAY_UID_BASE + existing.length,
-		keys: input.keys.map((k) => k.trim()).filter(Boolean),
-		secondary_keys: [],
-		comment: input.title.trim(),
-		content: input.content,
-		constant: input.constant === true,
-		enabled: true,
-		insertion_order: 100,
-	};
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, JSON.stringify({ entries: [...existing, raw] }, null, "\t") + "\n", "utf8");
-	return normalizeEntries([raw])[0];
-}
-
 /** 合并多来源条目，按 content 去重（卡内嵌书与独立世界书常常内容相同） */
 export function mergeEntries(...sources: LorebookEntry[][]): LorebookEntry[] {
 	const seen = new Set<string>();
@@ -547,24 +472,11 @@ export function constantEntries(entries: LorebookEntry[]): LorebookEntry[] {
 	return entries.filter((e) => e.enabled && e.constant).sort((a, b) => a.order - b.order);
 }
 
-/** 合并检索别名（scribe 生成的中文别名等）到条目关键词，去重、不修改原数组 */
-export function withAliases(entries: LorebookEntry[], aliases: Map<number, string[]>): LorebookEntry[] {
-	return entries.map((e) => {
-		const extra = aliases.get(e.uid);
-		if (!extra || extra.length === 0) return e;
-		const keys = [...e.keys];
-		for (const a of extra) {
-			if (!keys.some((k) => k.toLowerCase() === a.toLowerCase())) keys.push(a);
-		}
-		return { ...e, keys };
-	});
-}
-
 function keyMatches(key: string, textLower: string): boolean {
 	const k = key.toLowerCase().trim();
 	if (!k) return false;
-	if (k.length <= 2) {
-		// 极短关键词用词边界匹配，避免误触发
+	if (k.length <= 2 && /^[a-z0-9_]+$/i.test(k)) {
+		// 极短纯 ASCII 关键词用词边界匹配，避免误触发（JS 的 \b 仅识别 ASCII，CJK 短词须直接子串匹配）
 		return new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(textLower);
 	}
 	return textLower.includes(k);

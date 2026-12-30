@@ -112,6 +112,10 @@ if "%EC%"=="87" (
   if exist ".liyuan-cache\update\pending.json" node scripts\apply-update.mjs
   if exist ".liyuan-cache\needs-npm-install" (
     call npm install
+    if errorlevel 1 (
+      echo [ERROR] npm install failed after update.
+      goto :fail
+    )
     del /q ".liyuan-cache\needs-npm-install" >nul 2>&1
   )
   goto :serve
